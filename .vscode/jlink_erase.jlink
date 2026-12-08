@@ -1,0 +1,10 @@
+// J-Link Commander script: STM32F103C8 (c8t6) 全片擦除
+EoE 1
+si SWD
+speed 4000
+device STM32F103C8
+connect
+r
+h
+erase
+qc

@@ -1,0 +1,140 @@
+C8T6 VVVF Android 上位机
+========================
+
+一、工程定位
+------------
+本目录是原 PC 上位机的 Android 原生功能移植工程，不是只提供频率/方向的简化串口遥控器。
+Android 客户端和 PC 上位机共用 STM32 固件 UART 文本协议、PARAM 分组事务协议、CRC16 二进制波形帧和 10 字段遥测数据格式。
+界面按手机/平板触控重新布局，但保留控制、参数编辑、实时监视、波形采集、导出和日志功能。
+
+电压显示计算边界：STM32 只发送原始调制比 m、调制模式 ID 和参考波形 ID；不在固件中换算 100% 基准或电压百分比。Windows PC 与 Android 分别在各自客户端实现显示换算，公式和边界规则一致。
+
+开关角模型的唯一数据源仍然是工程中的 Core/Inc/poly_model.h 与 Core/Src/poly_model.c。
+本工程没有修改这两个文件。Android assets/poly_model.h/.c 是从固件源文件复制的原始只读副本，PolyModelCatalog 在运行时解析它们；固件策略目录通过串口回报 ID 和模型维度，应用再用本地原始模型文件补充名称。不要在 Kotlin 文件中手工维护 L2Chm 模型名称，也不要修改 poly_model.c/.h 来配合 Android。
+
+二、Android 页面及功能
+----------------------
+1. 运行与级位
+   - 16 级牵引/制动手柄：0 紧急制动、B8～B1 制动、滑行、惰行、P1～P5 牵引。
+   - 每个级位配置独立的基波频率变化率（Hz/s）和等效车辆加速度（m/s²）；修改任一侧会按车辆速度模型自动换算另一侧。
+   - 滑行级位的调制比下降/恢复斜坡可单独设置。
+   - 列车速度表根据基波频率、极数、转差率、齿轮比和轮径计算；速度模型参数可保存。
+   - 基波频率设置、停止输出、前进/反转、GAIN 数值与滑块实时设置/读取（无「应用」按钮；拖动 120 ms 节流、输入 350 ms 防抖，发送端只保留最新值）。
+   - 实时状态显示基波频率、电压、模式/参考波形/载波、三相电流、母线电压、温度、方向和估算速度。
+
+2. 实时波形
+   - 从 STM32 接收 CRC16 校验的二进制 PWM 占空比帧或引脚事件帧。
+   - 按 U/V 实际开关状态重建 U-V 线电压阶梯波形，不使用软件合成正弦曲线代替硬件采样。
+   - 根据固件相位标记锁定显示窗口；触发等待按当前基波周期保留低频历史数据。
+   - 绘制终点不超过最新真实采样点，采样中断时右侧留白标注「等待采样」，不再把最后电平外推成假的长脉冲；丢帧与 RESET 以橙色虚线标出断口；RESET mode=0 归零电平基线。
+   - 可设显示窗口、启动/停止采集，导出 U-V 波形 CSV（含 duty_w_x255 列）与磁链轨迹 CSV；波形页状态行显示丢帧、断口、CRC 错误与轨迹点数。
+
+3. 三相电流
+   - 从固件 10 字段遥测流读取 Iu、Iv、Iw 和直流母线 Vdc，显示四通道滚动曲线。
+   - 支持遥测周期、时间窗、自动量程/手动电流量程/手动母线电压量程。
+   - 可单独启动/停止遥测和导出 CSV。
+   - 电压标题使用“电压”，不使用“电压利用率”。电压显示遵守项目约定：SPWM 正弦基准 100%；THI_SINE/SVPWM 等效按 2/sqrt(3) 换算；THI_TRIANGLE 按 6/7 换算；方波显示 127.3%；CHM 显示实际调制比（例如 1.200 显示 120.0%）。
+
+4. 调制策略
+   - 加速策略 A、减速策略 D；支持两组相同或分别配置。
+   - 可增删频段并编辑频率起点/终点。
+   - 支持 ASYNC、SYNC、CHM、SQUARE、CASCADE 模式。
+   - 异步策略支持固定/变化载波、参考波形、固定/自动调制比曲线、调制比限幅与补偿、随机载波和 HFI 参数。
+   - 同步策略支持同步载波比和参考波形。
+   - 开关角策略 ID/名称/开关角数量/多项式段数由 poly_model.c/.h 与固件目录动态解析，不固定四个模型。
+   - 级联策略支持子策略调制比区间、异步/同步/开关角子策略参数、随机载波和 HFI。
+   - 显示策略曲线预览；支持读取固件参数、本机保存、完整 PARAM BEGIN/分组写入/COMMIT 事务。
+   - 参数事务期间固件暂停 PWM，但保留当前基波频率；提交/中止后以原频率重新配置和恢复输出。主动 STOP 仍会取消恢复。
+
+5. 车辆参数
+   - 电机极数、转差率、主动/从动齿轮齿数、车轮直径。
+   - 16 级位频率斜率/等效加速度编辑与保存。
+   - 滑行调制比下降/恢复速率读取状态与设置。
+
+6. 硬件与遥测
+   - TIM1 死区时间读取/设置，单位 μs，并按固件实际回报值更新。
+   - VOFA 实时遥测启动/停止和周期设置。
+   - 可用 UDP FireWater 格式转发到电脑端 VOFA+（默认端口 1347）。
+   - 串口波特率设置；连接状态下可发送 BAUD 命令切换 STM32 USART2，然后在新速率重新握手；若新速率握手失败，会按固件回退机制尝试恢复旧速率。
+   - JDY-31/HC-05 蓝牙 SPP 的自动重连、重连间隔、HELLO 重试次数/间隔和记住波特率设置。
+
+7. 通信日志
+   - 显示协议 TX/RX 行、错误和连接状态。
+   - 可清空日志、主动查询状态、读取固件策略目录。
+
+三、连接方式
+------------
+A. JDY-31 / HC-05 蓝牙经典 SPP
+   1. 在 Android 系统蓝牙设置中先完成模块配对。
+   2. 确认模块 UART 侧波特率与 STM32 USART2 一致（工程默认 115200，8-N-1）。
+   3. 打开 App，授予“附近设备/蓝牙连接”权限。
+   4. 顶部设备列表选择已配对模块，选波特率，点击“连接蓝牙”。
+   5. App 在同一 SPP socket 内重试 HELLO，只有收到 HELLO,C8T6_VVVF,READY 才认定握手成功。
+   注意：BAUD 命令改变的是 STM32 USART2。JDY-31/HC-05 模块自身 UART 波特率必须另外通过模块配置流程设置为相同值；不要只改 STM32 而让蓝牙模块 UART 留在旧速率。
+
+B. CH340 USB-OTG
+   1. Android 手机需支持 USB Host/OTG。
+   2. 使用 OTG 转接线连接 CH340 USB-UART。
+   3. CH340 TXD 接 STM32 PA3（USART2_RX），CH340 RXD 接 STM32 PA2（USART2_TX），GND 共地。
+   4. UART 逻辑电平使用 3.3 V；不要把 RS-232 正负电压直接接入 MCU。
+   5. App 中点击“连接 CH340 / USB-OTG”，按系统提示授权 USB 设备。
+
+四、Android Studio 构建环境
+---------------------------
+- Android Studio：建议使用支持 AGP 8.7.3 的稳定版。
+- JDK：17。
+- Android SDK Platform：35。
+- Android SDK Build-Tools：35.x。
+- Gradle：8.9。
+- Android Gradle Plugin：8.7.3。
+- Kotlin Gradle Plugin：2.0.21。
+- compileSdk/targetSdk：35；minSdk：23。
+- 第一次构建需要网络，以下载 Google Maven、Maven Central 和 JitPack 依赖。
+- USB 串口依赖：com.github.mik3y:usb-serial-for-android:3.11.0（支持 Qinheng CH340/CH341 系列）。
+
+五、Android Studio 导入和生成 Debug APK（Windows）
+-------------------------------------------------
+1. 安装 Android Studio 和 JDK 17。
+2. 打开 Android Studio：More Actions / SDK Manager（或 Settings → Languages & Frameworks → Android SDK）。
+3. 在 SDK Platforms 勾选 Android 15 / API 35，点击 Apply 安装。
+4. 在 SDK Tools 勾选 Android SDK Build-Tools 35.x、Android SDK Platform-Tools、Android SDK Command-line Tools (latest)，点击 Apply。
+5. 下载并解压本工程 ZIP。应能看到本目录下的 settings.gradle.kts、build.gradle.kts 和 app/。
+6. Android Studio 选择 File → Open，选择包含 settings.gradle.kts 的 AndroidApp 文件夹；不要只打开 app 子目录。
+7. 打开 File → Settings → Build, Execution, Deployment → Build Tools → Gradle，将 Gradle JDK 设为 JDK 17。
+8. 工程使用 Gradle 8.9。若当前电脑已安装 Gradle 8.9，可在 AndroidApp 目录打开 CMD：
+      gradle wrapper --gradle-version 8.9 --distribution-type bin
+   这一步会生成 gradlew、gradlew.bat、gradle/wrapper/gradle-wrapper.jar 和 gradle-wrapper.properties。
+   如果 Android Studio 提示没有 Gradle Wrapper，先执行上面的命令，再回到 Android Studio 重新 Sync。
+9. 点击 File → Sync Project with Gradle Files，等待插件和依赖下载完成。
+10. 生成 Debug APK：
+      Build → Generate App Bundles or APKs → Generate APKs
+    或者在 Android Studio Terminal 中运行：
+      gradle --no-daemon :app:assembleDebug
+    若已生成 Wrapper，也可运行：
+      .\gradlew.bat --no-daemon :app:assembleDebug
+11. 成功后 APK 位于：
+      app\build\outputs\apk\debug\app-debug.apk
+12. 将 APK 复制到 Android 手机安装。首次安装可能需要允许“安装未知来源应用”。
+
+也可以直接双击本目录 build_apk.bat；它使用系统 PATH 中的 gradle，或 GRADLE_HOME 指定的 Gradle 8.9 安装。
+
+六、Release APK
+----------------
+Debug APK 用于功能验证。要正式分发，使用 Build → Generate Signed Bundle / APK → APK，创建 Android Keystore，选择 release 构建类型并保存签名信息。Keystore、密码和密钥别名必须妥善备份；丢失签名密钥会影响后续版本升级。不要把密钥文件提交到公共仓库。
+
+七、故障排查
+------------
+- Gradle Sync 失败：确认 JDK 17、Gradle 8.9、SDK 35 已安装，且可访问 Google Maven / Maven Central / JitPack。
+- 找不到设备：JDY-31/HC-05 必须先系统配对；CH340 必须使用支持 USB Host 的 OTG 连接。
+- HELLO 超时：检查模块 UART 速率和 STM32 USART2 速率、TX/RX 交叉连接、GND 共地及 3.3 V 电平。
+- 蓝牙配对但无数据：确认选择的是经典蓝牙 SPP 虚拟串口模块，不是 BLE-only 模块。
+- 开关角名称未出现：检查工程 assets/poly_model.c/.h 是否仍是从固件原文件复制的版本，再点击“读取策略目录”。
+- 策略写入失败：查看“通信日志”中的 PARAM BEGIN / ASEG / DSEG / CASCADE / COMMIT 错误；不要在参数事务中断电。
+- 电流曲线为空：先连接控制器，在“三相电流”页面启动遥测；固件必须为支持 VOFA 10 字段遥测的版本。
+- U-V 波形为空：先确认控制器处于有输出状态，再启动实时波形；无 PWM 输出时可能只有零电平事件。
+
+八、当前构建状态和验证边界
+--------------------------
+本源码包包含完整 Android Studio 工程。2026-11-05 的交付环境已具备 JDK 17、Gradle 8.11.1、Android SDK 35（build-tools 35.0.1），并已通过 :app:testDebugUnitTest 与 :app:assembleDebug 生成 app-debug.apk；33 个 JVM 用例全部通过，0 失败。
+已完成的本地检查：Kotlin 编译、JVM 单元测试（协议 / 策略 / 电压换算 / 磁链几何 / 波形断口与保屏 / CSV 格式）、APK 打包。尚未完成的是实机联调：蓝牙 SPP（JDY-31 / HC-05）、CH340 USB-OTG、目标 STM32 固件，以及长时间采集下的屏幕性能与链路丢帧率测试。安装 APK 后请重点观察「波形」页状态行的丢帧 / 断口 / CRC 错误计数。
+固件侧另有本次配套修复（Core/Src/wave_capture.c：环形缓冲满时不再吞掉真实边沿），需用 STM32 工具链重新编译并烧录后才生效；仅更新 APK 也可消除假长脉冲并把真实采样缺口显式标出。
