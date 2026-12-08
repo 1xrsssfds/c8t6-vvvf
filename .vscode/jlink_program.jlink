@@ -1,0 +1,14 @@
+// J-Link Commander script: STM32F103C8 (c8t6) 烧录
+// 用法: JLink.exe -CommanderScript .vscode\jlink_program.jlink
+// 工作目录必须为工程根目录（build/Debug/c8t6_vvvf.hex 相对路径）
+EoE 1
+si SWD
+speed 4000
+device STM32F103C8
+connect
+r
+h
+loadfile build/Debug/c8t6_vvvf.hex
+r
+g
+qc

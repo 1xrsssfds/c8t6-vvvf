@@ -1,0 +1,10 @@
+#ifndef ELECTRICAL_PHASE_H
+#define ELECTRICAL_PHASE_H
+
+/* Q32 electrical angle offsets; one full turn wraps at 2^32. */
+#define ELECTRICAL_PHASE_Q32_90    0x40000000U
+#define ELECTRICAL_PHASE_Q32_120   0x55555555U
+#define ELECTRICAL_PHASE_Q32_180   0x80000000U
+#define ELECTRICAL_PHASE_Q32_240   0xAAAAAAABU
+
+#endif

@@ -1,0 +1,46 @@
+{
+  "version": "2.0.0",
+  "options": {
+    "cwd": "${workspaceFolder}"
+  },
+  "tasks": [
+    {
+      "label": "C8T6: Flash (J-Link · SEGGER)",
+      "type": "process",
+      "command": "${config:flash.jlink.exe}",
+      "args": [
+        "-CommanderScript",
+        "${workspaceFolder}/.vscode/jlink_program.jlink"
+      ],
+      "problemMatcher": []
+    },
+    {
+      "label": "C8T6: Flash (J-Link · OpenOCD)",
+      "type": "shell",
+      "command": "${config:flash.openocd.exe}",
+      "args": [
+        "-f",
+        "${config:flash.openocd.scripts}/interface/jlink.cfg",
+        "-c",
+        "transport select swd",
+        "-f",
+        "${config:flash.openocd.scripts}/target/stm32f1x.cfg",
+        "-c",
+        "adapter speed 4000",
+        "-c",
+        "program build/Debug/c8t6_vvvf.elf verify reset exit"
+      ],
+      "problemMatcher": []
+    },
+    {
+      "label": "C8T6: Erase Chip (J-Link)",
+      "type": "process",
+      "command": "${config:flash.jlink.exe}",
+      "args": [
+        "-CommanderScript",
+        "${workspaceFolder}/.vscode/jlink_erase.jlink"
+      ],
+      "problemMatcher": []
+    }
+  ]
+}

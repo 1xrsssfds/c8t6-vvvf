@@ -1,0 +1,45 @@
+# 构建产物
+build/
+**/build/
+*.elf
+*.hex
+*.bin
+*.map
+compile_commands.json
+CMakeCache.txt
+cmake_install.cmake
+build.ninja
+.ninja_deps
+.ninja_log
+
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+
+# Android / Gradle
+.gradle/
+.kotlin/
+local.properties
+*.apk
+*.ap_
+.cxx/
+
+# 含本机绝对路径的 IDE 用户配置
+.vscode/settings.json
+.vscode/launch.json
+
+# IDE 与备份文件
+.idea/
+*.iml
+*.bak
+*.bak_*
+*.swp
+.DS_Store
+Thumbs.db
+mx.scratch
+
+# 保留工程配置
+!.settings/
+!.vscode/
