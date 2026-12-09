@@ -11,14 +11,13 @@ import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.atomic.AtomicBoolean
 
 /**
- * Reverse direction of the host bridge: this Android device owns the MCU
- * serial link (Bluetooth SPP or USB-OTG) and serves the raw byte stream over
- * TCP to a PC client. The PC wraps that socket as a pyserial-compatible port,
- * so its existing parser - including binary A5-5A waveform frames and ASCII
- * replies - sees exactly the bytes the firmware emitted.
+ * Reverse direction of the PC host bridge. This device owns the firmware
+ * serial link (Bluetooth SPP or USB OTG) and serves raw bytes over TCP.
+ * The PC wraps the socket as a pyserial-compatible port, so its existing
+ * parser sees the same interleaved ASCII and A5 5A binary traffic.
  *
- * Raw bytes are forwarded verbatim, not line-framed: the PC reader already
- * demultiplexes interleaved text/binary traffic from the wire.
+ * Raw bytes are forwarded verbatim: line framing would corrupt the binary
+ * waveform stream.
  */
 class ReverseBridgeServer(
     private val port: Int,
@@ -31,6 +30,7 @@ class ReverseBridgeServer(
     private val clients = CopyOnWriteArrayList<Socket>()
     private val outputs = Collections.synchronizedMap(mutableMapOf<Socket, OutputStream>())
 
+    val isRunning: Boolean get() = running.get()
     val clientCount: Int get() = clients.size
 
     fun start(): Boolean {
@@ -43,18 +43,17 @@ class ReverseBridgeServer(
         if (!running.compareAndSet(true, false)) return
         runCatching { serverSocket?.close() }
         serverSocket = null
-        for (client in clients.toList()) runCatching { client.close() }
+        clients.toList().forEach { runCatching { it.close() } }
         clients.clear()
         outputs.clear()
         log("[反向桥接] 服务已停止")
     }
 
-    /** Broadcast raw bytes from the physical serial to every connected PC client. */
+    /** Broadcast bytes received from the physical serial link to every PC client. */
     fun broadcast(data: ByteArray) {
         if (data.isEmpty()) return
-        val snapshot = clients.toList()
-        for (client in snapshot) {
-            val out = outputs[client] ?: continue
+        clients.toList().forEach { client ->
+            val out = outputs[client] ?: return@forEach
             try {
                 synchronized(out) { out.write(data); out.flush() }
             } catch (_: IOException) {
@@ -63,21 +62,22 @@ class ReverseBridgeServer(
         }
     }
 
-    val isRunning: Boolean get() = running.get()
-
     private fun acceptLoop() {
         try {
-            val server = ServerSocket()
-            server.reuseAddress = true
-            server.bind(InetSocketAddress(port))
-            server.soTimeout = 500
+            val server = ServerSocket().apply {
+                reuseAddress = true
+                bind(InetSocketAddress(port))
+                soTimeout = 500
+            }
             serverSocket = server
             log("[反向桥接] 已监听 TCP $port，等待 PC 连接")
+
             while (running.get()) {
                 try {
-                    val client = server.accept()
-                    client.tcpNoDelay = true
-                    client.soTimeout = 500
+                    val client = server.accept().apply {
+                        tcpNoDelay = true
+                        soTimeout = 500
+                    }
                     clients.add(client)
                     outputs[client] = client.getOutputStream()
                     log("[反向桥接] PC 已接入：${client.inetAddress.hostAddress}:${client.port}")
@@ -100,26 +100,25 @@ class ReverseBridgeServer(
         try {
             val input = client.getInputStream()
             while (running.get() && !client.isClosed) {
-                val n: Int
-                try {
-                    n = input.read(buffer)
+                val count = try {
+                    input.read(buffer)
                 } catch (_: SocketException) {
                     break
                 }
-                if (n < 0) break
-                if (n <= 0) continue
+                if (count < 0) break
+                if (count == 0) continue
                 if (!isSerialLive()) {
                     log("[反向桥接] 本机串口未连接，丢弃 PC 命令")
                     continue
                 }
-                val command = buffer.copyOfRange(0, n)
                 try {
-                    writeSerial(command)
+                    writeSerial(buffer.copyOfRange(0, count))
                 } catch (e: Exception) {
                     log("[反向桥接] 写串口失败：${e.message}")
                 }
             }
         } catch (_: Exception) {
+            // A closed or reset connection is handled by dropClient below.
         } finally {
             dropClient(client)
         }

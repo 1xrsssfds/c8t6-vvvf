@@ -1215,7 +1215,7 @@ class MainActivity : Activity() {
         private val carrierStart = edit("载波起点 Hz", model.carrierStartHz.toString(), numericInput())
         private val carrierEnd = edit("载波终点 Hz", model.carrierEndHz.toString(), numericInput())
         private val carrierExp = edit("载波变化指数", model.carrierExponent.toString(), numericInput())
-        private val waveform = spinner(listOf("SPWM 正弦", "DPWM0", "DPWM1", "DPWM2", "DPWM_MIN", "DPWM_MAX", "THI_SINE", "THI_TRIANGLE"))
+        private val waveform = spinner(waveformLabels())
         private val ratioMode = spinner(listOf("AUTO", "FIXED"))
         private val ratioFixed = edit("固定调制比 m（≥0，可过调制）", model.ratioFixed.toString(), numericInput())
         private val ratioStart = edit("调制比起点 m（≥0）", model.ratioStart.toString(), numericInput())
@@ -1374,7 +1374,7 @@ class MainActivity : Activity() {
         private fun applyRatioLimitDefault(force: Boolean = false) {
             if (ratioLimitEdited && !force) return
             val modeId = currentOr(mode, model.mode)
-            val waveformId = waveform.selectedItemPosition.coerceIn(0, 7)
+            val waveformId = waveform.selectedItemPosition.coerceIn(0, C8Protocol.WAVE_COUNT - 1)
             suppressLimitWatch = true
             try {
                 ratioLimit.setText("%.6g".format(Locale.US,
@@ -1448,7 +1448,7 @@ class MainActivity : Activity() {
             } else {
                 addInputRow(dynamicContainer, carrierStart); addInputRow(dynamicContainer, carrierEnd); addInputRow(dynamicContainer, carrierExp)
             }
-            addSpinnerRow(dynamicContainer, "参考波形", waveform, currentOr(waveform, waveformLabels()[model.waveformId.coerceIn(0, 7)]))
+            addSpinnerRow(dynamicContainer, "参考波形", waveform, currentOr(waveform, waveformLabels()[model.waveformId.coerceIn(0, C8Protocol.WAVE_COUNT - 1)]))
             addRatioBlock(dynamicContainer)
             dynamicContainer.addView(random, matchWrap())
             if (random.isChecked) { addInputRow(dynamicContainer, randomRange); addInputRow(dynamicContainer, randomInterval) }
@@ -1461,7 +1461,7 @@ class MainActivity : Activity() {
 
         private fun buildSync() {
             addInputRow(dynamicContainer, syncRatio)
-            addSpinnerRow(dynamicContainer, "参考波形", waveform, currentOr(waveform, waveformLabels()[model.waveformId.coerceIn(0, 7)]))
+            addSpinnerRow(dynamicContainer, "参考波形", waveform, currentOr(waveform, waveformLabels()[model.waveformId.coerceIn(0, C8Protocol.WAVE_COUNT - 1)]))
             addRatioBlock(dynamicContainer)
         }
 
@@ -1683,7 +1683,7 @@ class MainActivity : Activity() {
             addSpinnerRow(dynamicContainer, "载波模式", carrierMode, currentOr(carrierMode, tier.carrierMode))
             if ((carrierMode.selectedItem?.toString() ?: tier.carrierMode) == "FIXED") addInputRow(dynamicContainer, carrierFixed)
             else { addInputRow(dynamicContainer, carrierStart); addInputRow(dynamicContainer, carrierEnd); addInputRow(dynamicContainer, carrierExp) }
-            addSpinnerRow(dynamicContainer, "参考波形", waveform, currentOr(waveform, waveformLabels()[tier.waveformId.coerceIn(0, 7)]))
+            addSpinnerRow(dynamicContainer, "参考波形", waveform, currentOr(waveform, waveformLabels()[tier.waveformId.coerceIn(0, C8Protocol.WAVE_COUNT - 1)]))
             dynamicContainer.addView(random, matchWrap())
             if (random.isChecked) { addInputRow(dynamicContainer, randomRange); addInputRow(dynamicContainer, randomInterval) }
             dynamicContainer.addView(hfi, matchWrap())
@@ -1691,7 +1691,7 @@ class MainActivity : Activity() {
         }
         private fun buildSync() {
             addInputRow(dynamicContainer, syncRatio)
-            addSpinnerRow(dynamicContainer, "参考波形", waveform, currentOr(waveform, waveformLabels()[tier.waveformId.coerceIn(0, 7)]))
+            addSpinnerRow(dynamicContainer, "参考波形", waveform, currentOr(waveform, waveformLabels()[tier.waveformId.coerceIn(0, C8Protocol.WAVE_COUNT - 1)]))
         }
         private fun buildChm() {
             val family = familySpinner.selectedItem?.toString() ?: BANK_FAMILY_LOOKUP
@@ -3233,7 +3233,11 @@ class MainActivity : Activity() {
     // ---------------------------------------------------------------------
     // Form utilities, persistence, CSV export and lifecycle
     // ---------------------------------------------------------------------
-    private fun waveformLabels() = listOf("SPWM 正弦参考（三角载波）", "DPWM0", "DPWM1", "DPWM2", "DPWM_MIN", "DPWM_MAX", "THI_SINE 正弦三次谐波注入", "THI_TRIANGLE 三角三次谐波注入")
+    /** Single source of truth for the nine waveform IDs used by the firmware. */
+    private fun waveformLabels() = listOf(
+        "SPWM 正弦", "DPWM0", "DPWM1", "DPWM2", "DPWM_MIN", "DPWM_MAX",
+        "THI_SINE", "THI_TRIANGLE", "DPWM3"
+    )
     /** 保证 CP/EP 计算型策略始终在目录里（它们没有本地 poly_model 查表模型）。 */
     private fun withComputedBanks(loaded: List<ChmBank>): List<ChmBank> {
         val knownIds = loaded.map { it.id }.toHashSet()

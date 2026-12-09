@@ -439,16 +439,20 @@ static void spwm_scale_three_compares(uint16_t *compare_u, uint16_t *compare_v,
     }
 
     const ModulationWaveform_t waveform = (ModulationWaveform_t)meta->waveform;
-    if (waveform < MOD_WAVEFORM_DPWM0 || waveform > MOD_WAVEFORM_DPWM_MAX) return;
+    const bool is_dpwm = (waveform >= MOD_WAVEFORM_DPWM0 &&
+                          waveform <= MOD_WAVEFORM_DPWM_MAX) ||
+                         (waveform == MOD_WAVEFORM_DPWM3);
+    if (!is_dpwm) return;
 
     /* 32768*(1-m) in Q15 units; may be negative during overmodulation. */
     int64_t correction_q15 = ((int64_t)65536 - amp) / 2LL;
     if (waveform == MOD_WAVEFORM_DPWM_MIN) {
         correction_q15 = -correction_q15;
-    } else if (waveform <= MOD_WAVEFORM_DPWM2) {
+    } else if (waveform <= MOD_WAVEFORM_DPWM2 || waveform == MOD_WAVEFORM_DPWM3) {
         uint32_t clamp_phase = phase_q32 * 3U;
         if (waveform == MOD_WAVEFORM_DPWM1) clamp_phase += ELECTRICAL_PHASE_Q32_90;
         if (waveform == MOD_WAVEFORM_DPWM2) clamp_phase += 0x80000000UL;
+        if (waveform == MOD_WAVEFORM_DPWM3) clamp_phase += 0xC0000000UL;
         if (sine_q15_from_phase(clamp_phase) < 0) correction_q15 = -correction_q15;
     }
 
@@ -542,10 +546,15 @@ static int32_t waveform_reference_q15(uint32_t phase_a, uint32_t mr_q16,
             break;
         case MOD_WAVEFORM_DPWM0:
         case MOD_WAVEFORM_DPWM1:
-        case MOD_WAVEFORM_DPWM2: {
+        case MOD_WAVEFORM_DPWM2:
+        case MOD_WAVEFORM_DPWM3: {
+            /* The four phase-shifted DPWM variants clamp the phase whose
+             * 3rd-harmonic gating signal is selected by a 0/90/180/270 deg
+             * rotation: DPWM0..3 map to +0/+90/+180/+270 deg offsets. */
             uint32_t clamp_phase = phase_a * 3U;
             if (waveform == MOD_WAVEFORM_DPWM1) clamp_phase += ELECTRICAL_PHASE_Q32_90;
             if (waveform == MOD_WAVEFORM_DPWM2) clamp_phase += 0x80000000UL;
+            if (waveform == MOD_WAVEFORM_DPWM3) clamp_phase += 0xC0000000UL;
             a += (sine_q15_from_phase(clamp_phase) >= 0) ?
                  (32768 - maximum) : (-32768 - minimum);
             break;
@@ -559,7 +568,7 @@ static int32_t waveform_reference_q15(uint32_t phase_a, uint32_t mr_q16,
 static void generate_reference(uint16_t *tb, uint16_t arr, uint32_t mr_q16,
                                ModulationWaveform_t waveform)
 {
-    if (waveform > MOD_WAVEFORM_THI_TRIANGLE) waveform = MOD_WAVEFORM_SPWM;
+    if (waveform > MOD_WAVEFORM_DPWM3) waveform = MOD_WAVEFORM_SPWM;
 
     for (uint16_t i = 0U; i < SPWM_TABLE_SIZE; i++) {
         const uint32_t phase = (uint32_t)(((uint64_t)i << 32) / SPWM_TABLE_SIZE);
@@ -1024,7 +1033,8 @@ void SPWM_SetFrequency(uint32_t freq_x10, const ModulationConfig_t *cfg)
      * the original rebuild-at-m path; SPWM/THI remain exact at any index. */
     const bool dpwm_waveform =
         (cfg->waveform >= MOD_WAVEFORM_DPWM0 &&
-         cfg->waveform <= MOD_WAVEFORM_DPWM_MAX);
+         cfg->waveform <= MOD_WAVEFORM_DPWM_MAX) ||
+        (cfg->waveform == MOD_WAVEFORM_DPWM3);
     const bool unit_table = !(dpwm_waveform && mr_q16 > 65536U);
     /* 方波表的形状由 D 决定，所以 D 必须参与请求签名：占空比一变就重建整表。 */
     const uint32_t table_mr = square_mode ? square_duty_q16 :
@@ -1176,7 +1186,7 @@ void SPWM_SetFrequency(uint32_t freq_x10, const ModulationConfig_t *cfg)
                                         cfg->square_freewheel_chopped;
     cfg_new.hfi_enabled = (freq_x10 != 0U) && cfg->high_frequency_injection_enabled &&
         (cfg->mode == MOD_ASYN) &&
-        (cfg->waveform <= MOD_WAVEFORM_THI_TRIANGLE);
+        (cfg->waveform <= MOD_WAVEFORM_DPWM3);
     cfg_new.hfi_phase_step = hfi_phase_step_for(cfg_new.hfi_enabled,
         cfg->hfi_harmonic_proportional, hfi_x1000,
         real_carrier_x1000, async_step);

@@ -2128,6 +2128,7 @@ APK_WAVEFORM_TO_NAME = {
     "THI": "THI_SINE 正弦三次谐波注入",
     "THI_SINE": "THI_SINE 正弦三次谐波注入",
     "THI_TRIANGLE": "THI_TRIANGLE 三角三次谐波注入",
+    "DPWM3": "DPWM3",
 }
 APK_NAME_TO_WAVEFORM = {name: key for key, name in APK_WAVEFORM_TO_NAME.items()}
 # The APK schedule is open-ended: the last band has no stored end frequency.

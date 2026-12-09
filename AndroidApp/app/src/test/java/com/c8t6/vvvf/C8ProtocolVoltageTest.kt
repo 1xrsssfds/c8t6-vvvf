@@ -25,7 +25,7 @@ class C8ProtocolVoltageTest {
     }
 
     @Test fun dpwmVariantsKeepFundamentalRatio() {
-        for (waveform in 1..5) {
+        for (waveform in listOf(1, 2, 3, 4, 5, 8)) {
             assertEquals(1.0, C8Protocol.displayVoltageRatio(0, 1.0, waveform), 1e-9)
         }
     }
