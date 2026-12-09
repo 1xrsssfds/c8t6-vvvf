@@ -14,6 +14,7 @@ class StrategyModelsTest {
         close(ratioLimitDefault("ASYNC", 2), 1.0)              // DPWM1
         close(ratioLimitDefault("ASYNC", 6), THI_SINE_GAIN)
         close(ratioLimitDefault("ASYNC", 7), THI_TRIANGLE_GAIN)
+        close(ratioLimitDefault("ASYNC", 8), 1.0)          // DPWM3
         close(ratioLimitDefault("CHM"), 4.0 / kotlin.math.PI)
         close(ratioLimitDefault("DTC"), 1.2)
         close(ratioLimitDefault("SQUARE"), 1.0)
@@ -83,10 +84,10 @@ class StrategyModelsTest {
 
     @Test
     fun dtcCurvesFollowFirmwareShapeFormula() {
-        close(dtcFrequencyLoopWidthUs(0.0, 1.0, 3.0, 1.0), 1.0)
-        close(dtcFrequencyLoopWidthUs(200.0, 1.0, 3.0, 1.0), 2.0)
-        close(dtcFrequencyLoopWidthUs(400.0, 1.0, 3.0, 1.0), 3.0)
-        close(dtcFrequencyLoopWidthUs(500.0, 1.0, 3.0, 1.0), 3.0)  // 上限钳位
+        close(dtcFrequencyLoopWidthUs(0.0, 1.0, 3.0, 1.0, 3.0, 1.0), 1.0)
+        close(dtcFrequencyLoopWidthUs(2.0, 1.0, 3.0, 1.0, 3.0, 1.0), 2.0)
+        close(dtcFrequencyLoopWidthUs(3.0, 1.0, 3.0, 1.0, 3.0, 1.0), 3.0)
+        close(dtcFrequencyLoopWidthUs(5.0, 1.0, 3.0, 1.0, 3.0, 1.0), 3.0)  // 上限钳位
 
         close(dtcRatioGain(0.0, 0.0, 1.2, 1.0, 1.0, 2.0), 1.0)
         close(dtcRatioGain(1.2, 0.0, 1.2, 1.0, 1.0, 2.0), 2.0)

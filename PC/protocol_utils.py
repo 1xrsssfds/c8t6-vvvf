@@ -416,7 +416,7 @@ RATIO_LABELS = {"固定调制比（FIXED）": "FIXED", "自动调制比（AUTO�
 RATIO_FROM_CODE = {value: key for key, value in RATIO_LABELS.items()}
 WAVEFORMS = [
     "SPWM 正弦参考（三角载波）", "DPWM0", "DPWM1", "DPWM2", "DPWM_MIN", "DPWM_MAX",
-    "THI_SINE 正弦三次谐波注入", "THI_TRIANGLE 三角三次谐波注入",
+    "THI_SINE 正弦三次谐波注入", "THI_TRIANGLE 三角三次谐波注入", "DPWM3",
 ]
 WAVEFORM_TO_ID = {name: index for index, name in enumerate(WAVEFORMS)}
 WAVEFORM_FROM_ID = {index: name for index, name in enumerate(WAVEFORMS)}

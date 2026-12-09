@@ -485,7 +485,7 @@ static bool Modifiy_IsValidParameter(const ModifiyParameter_t *parameter)
         parameter->modulation_ratio_end < 0.0f ||
         parameter->modulation_ratio_exponent <= 0.0f ||
         parameter->modulation_ratio_limit < 0.0f ||
-        parameter->waveform > MOD_WAVEFORM_THI_TRIANGLE || parameter->ratio_mode > MOD_RATIO_FIXED) return false;
+        parameter->waveform > MOD_WAVEFORM_DPWM3 || parameter->ratio_mode > MOD_RATIO_FIXED) return false;
 
     if (parameter->mode == MOD_ASYN) {
         if (!Modifiy_IsValidCarrierSegment(parameter->carrier_seg_freq_start_hz,
@@ -818,7 +818,7 @@ bool Modifiy_EncodePackedCascadeTier(const ModifiyCascadeTier_t *source, Modifiy
     normalized = *source;
     Modifiy_NormalizeHfi(&normalized.hfi_frequency_hz, &normalized.hfi_amplitude);
     source = &normalized;
-    if (source->mode > MOD_Switchangle || source->waveform > MOD_WAVEFORM_THI_TRIANGLE ||
+    if (source->mode > MOD_Switchangle || source->waveform > MOD_WAVEFORM_DPWM3 ||
         !isfinite(source->ratio_min) || !isfinite(source->ratio_max) ||
         source->ratio_min < 0.0f || source->ratio_max <= source->ratio_min ||
         source->ratio_max > MODIFIY_RATIO_WIRE_MAX || !isfinite(source->carrier_start_hz) ||
@@ -1368,7 +1368,7 @@ uint32_t Modifiy_Select(uint32_t freq_x10)
     s_config.waveform = selected_waveform;
     s_config.high_frequency_injection_enabled = selected_hfi_enabled &&
         (selected_mode == MOD_ASYN) &&
-        (selected_waveform <= MOD_WAVEFORM_THI_TRIANGLE);
+        (selected_waveform <= MOD_WAVEFORM_DPWM3);
     s_config.hfi_frequency_hz = selected_hfi_frequency_hz;
     s_config.hfi_amplitude = selected_hfi_amplitude;
     s_config.hfi_harmonic_proportional = selected_hfi_harmonic_proportional;
@@ -1771,7 +1771,7 @@ void Modifiy_ResetFrequencyDirection(void)
 bool Modifiy_SetWaveform(ModulationWaveform_t waveform)
 {
     Modifiy_EnsureParametersInitialized();
-    if (waveform < MOD_WAVEFORM_SPWM || waveform > MOD_WAVEFORM_THI_TRIANGLE) return false;
+    if (waveform < MOD_WAVEFORM_SPWM || waveform > MOD_WAVEFORM_DPWM3) return false;
     s_config.waveform = waveform;
     for (uint16_t i = 0U; i < s_acceleration_parameter_count; i++) {
         if (s_acceleration_parameters[i].mode == MOD_ASYN) s_acceleration_parameters[i].waveform = waveform;
