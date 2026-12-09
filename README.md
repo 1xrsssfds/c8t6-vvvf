@@ -23,9 +23,7 @@
 | `AndroidApp/` | Android 客户端（Kotlin + Gradle 9.6） |
 | `.vscode/tasks.json` | 构建与烧录任务 |
 | `.vscode/jlink_program.jlink` | J-Link Commander 烧录脚本 |
-| `docs/images/` | 研发文档配图 |
-| `VVVF正式版_C8T6.md` | 研发报告源稿 |
-| `C8T6_研发报告.docx` | 研发报告 Word 版 |
+
 
 ## 构建固件
 
