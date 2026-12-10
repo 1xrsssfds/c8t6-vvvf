@@ -17,33 +17,16 @@ import kotlin.math.min
 import kotlin.math.sin
 import kotlin.math.sqrt
 
-/**
- * 上位机侧磁链轨迹几何，与 PC/dtc_geometry.py 及固件
- * Core/Src/dtc.c::build_geometry() 同构。
- *
- * 轨迹不是画出来的多边形，而是 psi_s = ∫u_s dt 的积分：两电平逆变器只有
- * 六个相隔 60° 的有源电压矢量，因此每条边都与某个矢量平行，长度正比于
- * 该矢量的作用时间，拐点恰好出现在控制器切换矢量处。相邻边只能相差 ±60°。
- * 对简单闭合的 12c+6 轨迹，这必然产生 6c 个内折（凹）角与 +360° 净转角；
- * 单调矢量扫描在 c≥2 时违反该约束。
- *
- * 族：N = 12c + 6 = 6(2c+1)：c=0 → 6（六拍退化的六边形），c=1 → 18
- * （论文/APK 默认），c=2 → 30，c=3 → 42，c=4 → 54，c=5 → 66。
- * 每个 60° 扇区含 2c+1 个子段：j==c 为一条长边（平行六边形，宽
- * 60000 - 2c·FOLD），其余 2c 条为宽 FOLD 的短折边。作用矢量在相邻矢量
- * 间折返（foldPatternTurn），并在六边形顶点处退回 60°。c=1 复现 [s+4,s+5,s]。
- *
- * 线格式只携带 FOLD、半径与形状（边数+选项）；固件用定点运算重建整张
- * 顶点表并在 DTC 滞环 ISR 中运行。本模块镜像其构造，用于预览而非画正多边形。
+/* 磁链轨迹镜像 Core/Src/dtc.c::build_geometry() 与 PC/dtc_geometry.py。
+ * psi_s = ∫u_s dt；六个有源电压矢量相隔 60°，相邻边只能 ±60° 步进。
+ * 内部构造 N = 12c + 6 = 6(2c+1)，c=0 → 6，c=1 → 18；对外接口取 6/18/圆。
+ * 每个 60° 扇区含 2c+1 段，j==c 为长边，其余为宽 FOLD 的折边。
+ * 圆形轨迹由固件 SVPWM 矢量合成，按 30 等分参考圆进入滞环，线协议边数编码 1。
  */
 enum class FluxShape(val label: String, val perSide: Int, val vertexCount: Int) {
     HEX("六边形(6)", 1, 6),
     FOLDED18("内折18边(DTC)", 3, 18),
-    FOLDED30("内折30边", 5, 30),
-    FOLDED42("内折42边", 7, 42),
-    FOLDED54("内折54边", 9, 54),
-    FOLDED66("内折66边", 11, 66),
-    CIRCLE("圆(参考)", 0, 360);
+    CIRCLE("圆形(SVPWM)", 0, 30);
 }
 
 data class FluxVertex(val x: Double, val y: Double)
@@ -62,17 +45,7 @@ object FluxGeometry {
     const val GEO_Q15 = 32768
     const val FIRMWARE_VERTEX_COUNT = 18
 
-    // 固件 resolve_folds() 用 ticks = DTC_CONTROL_HZ * 10 / frequency_x10，
-    // 此处沿用「除以 freqHz*10」的写法，故存 44100*10 而非 44100。
-    const val DTC_TICKS_PER_SECOND = DTC_CONTROL_HZ * 10
-    const val DTC_MIN_TICKS_PER_EDGE = 13        // 6 * 44100 / 20000，与固件一致
-    const val FIRMWARE_MAX_EDGES = 66            // DTC_MAX_FOLDS = 5
-
-    /**
-     * 矢量切换规则，逐式移植 dtc.c::foldPatternTurn。
-     * +1 = 切到下一个相邻矢量（凸角），-1 = 退回一个矢量（凹/折角），只允许 ±1。
-     * k = 子段边界 0..2c，k==2c 为六边形顶点的内折。
-     */
+    /* 矢量切换规则；+1 相邻矢量，-1 折角，k = 子段边界 0..2c。 */
     fun foldPatternTurn(c: Int, k: Int): Int {
         val per = 2 * c + 1
         if (k == per - 1) return -1
@@ -84,10 +57,7 @@ object FluxGeometry {
         return if (d >= 0 && d % 2 == 0 && k <= per - 2) -1 else 1
     }
 
-    /**
-     * 每个子段相对 V_(s+5) 的矢量偏移，移植
-     * dtc.c::build_fold_pattern / PC vector_offsets()，j==c 处偏移为 0。
-     */
+    /* 每个子段相对 V_(s+5) 的矢量偏移；j==c 处偏移为 0。 */
     fun vectorOffsets(c: Int): IntArray {
         val per = 2 * c + 1
         val off = IntArray(per)
@@ -96,16 +66,15 @@ object FluxGeometry {
         return off
     }
 
-    /** 12c+6 边数 → 每个 60° 扇区的子段数 (2c+1)。 */
+    /* 边数 → 每个 60° 扇区的子段数 (2c+1)。 */
     fun edgesToPerSide(edges: Int): Int {
         require(edges == 6 || (edges > 6 && (edges - 6) % 12 == 0)) {
-            "边数必须属于 12c+6 族（6/18/30/42/54/66/…）"
+            "边数必须属于 12c+6 族"
         }
         return if (edges == 6) 1 else 2 * ((edges - 6) / 12) + 1
     }
 
-    /** 2c·FOLD < 60° 的 FOLD 上限，与固件 DTC_SetCommand() 及
-     *  PC/dtc_geometry.py::max_fold_for_edges() 的钳制一致。 */
+    /* 2c·FOLD < 60° 的 FOLD 上限。 */
     fun maxFoldForEdges(edges: Int): Double {
         val c = (edges - 6) / 12
         if (c == 0) return 20.0
@@ -114,18 +83,8 @@ object FluxGeometry {
 
     fun buildForEdges(edges: Int, foldDeg: Double = 10.0,
                       radius: Double = 1.0): List<FluxVertex> =
-        foldedHexagon(edgesToPerSide(edges), min(foldDeg, maxFoldForEdges(edges)), radius)
-
-    /** AUTO：按基波频率复现固件 resolve_folds()，高频自然坍缩为 6 边。 */
-    fun autoEdgesForFrequency(freqHz: Double): Int {
-        val ticks = DTC_TICKS_PER_SECOND / (max(0.1, freqHz) * 10.0)
-        var folds = 0
-        for (k in 1..((FIRMWARE_MAX_EDGES - 6) / 12)) {
-            if ((6 + 12 * k) * DTC_MIN_TICKS_PER_EDGE > ticks) break
-            folds = k
-        }
-        return 6 + 12 * folds
-    }
+        if (edges == DTC_EDGES_CIRCLE) regularPolygon(30, radius)
+        else foldedHexagon(edgesToPerSide(edges), min(foldDeg, maxFoldForEdges(edges)), radius)
 
     fun polygonK(foldDeg: Double): Double = 1.0 - foldDeg / 60.0
 
@@ -137,25 +96,11 @@ object FluxGeometry {
         }
     }
 
-    /**
-     * 内折六边形族，镜像 PC/dtc_geometry.folded_hexagon 与固件
-     * dtc.c::build_geometry()，由电压矢量切换推导而来。
-     *
-     * c = (perSide-1)/2，N = 6(2c+1)。每个 60° 扇区含 2c+1 段：
-     * 中央 j==c 为长边 V_(s+5)，宽 (60000 - 2c·FOLD) mdeg；其余 2c 段为
-     * 宽 FOLD 的短折边。作用矢量为 (s + 5 + vectorOffsets(c)[j]) % 6：
-     * 在相邻矢量间折返，并在六边形顶点退回 60°。单调扫描
-     * (s+5-c+j) 是错误的——c=2 时出现 180° 反转，c≥3 完全没有折。
-     *
-     * c=1 精确复现论文/APK 的 18 边 [s+4,s+5,s]。整族净转角 +360°、
-     * 6c 个凹角、无非法转角、无自交。
-     */
+    /* 内折六边形族；c = (perSide-1)/2，j==c 为长边，其余为短折边。 */
     fun foldedHexagon(perSide: Int = 3, foldDeg: Double = 10.0,
                       radius: Double = 1.0): List<FluxVertex> {
         var m = max(1, perSide)
-        if (m % 2 == 0) m += 1   // 该族只允许奇数段数
-        // c=0 也必须走电压矢量积分（V_(s+4)，宽 60°）；regularPolygon(6,1.0)
-        // 半径不同，会破坏与固件表的三方尺度一致性。
+        if (m % 2 == 0) m += 1
         require(foldDeg in 0.0..30.0) { "FOLD 必须位于 [0, 30] 度" }
         val fold = foldDeg * 1000.0                 // mdeg
         val c = (m - 1) / 2
@@ -186,14 +131,14 @@ object FluxGeometry {
         return points.map { v -> FluxVertex((v.x - cx) * radius, (v.y - cy) * radius) }
     }
 
-    /** 精确复现 dtc.c::build_geometry() 的 c=1（论文/APK 18 边）。 */
+    /* c=1 的固件几何。 */
     fun firmwareFolded18(foldDeg: Double): List<FluxVertex> = foldedHexagon(3, foldDeg, 1.0)
 
     fun build(shape: FluxShape, foldDeg: Double = 10.0, radius: Double = 1.0): List<FluxVertex> =
-        if (shape == FluxShape.CIRCLE) regularPolygon(360, radius)
+        if (shape == FluxShape.CIRCLE) regularPolygon(30, radius)
         else foldedHexagon(shape.perSide, min(foldDeg, maxFoldForEdges(shape.vertexCount)), radius)
 
-    /** 去除相邻边产生的公共顶点重复。 */
+    /* 去除公共顶点重复。 */
     fun distinctVertices(vertices: List<FluxVertex>): List<FluxVertex> {
         val seen = HashSet<Pair<Long, Long>>()
         return vertices.filter { v ->
@@ -202,10 +147,7 @@ object FluxGeometry {
         }
     }
 
-    /**
-     * 闭合 / 6 重对称残差。首末顶点的直线距离其实是最后一条边的长度（恒不为零），
-     * 不是闭合判据；12c+6 族应逐扇区验证「后一扇区 = 前一扇区旋转 60°」。
-     */
+    /* 6 重对称残差；逐扇区验证后一扇区为前一扇区旋转 60°。 */
     fun closureResidual(vertices: List<FluxVertex>): Double {
         val n = vertices.size
         if (n < 2) return 0.0
@@ -239,11 +181,7 @@ object FluxGeometry {
             Math.round(it.y * scale * GEO_Q15).toInt()
         ) }
 
-    /**
-     * 预留扩展：序列化整张自定义顶点表。常规 12c+6 形状由固件根据
-     * DTCGEONORM 的 FOLD + shape 字段重建并在 DTC ISR 中运行；顶点表
-     * 仅在未来出现非 12c+6 形状时需要，当前固件不解析它。
-     */
+    /* 自定义顶点表序列化；当前固件不解析，仅保留协议扩展位。 */
     fun protoDtcGeoTable(vertices: List<FluxVertex>, radiusNormX1000: Int = 1000): String {
         val parts = mutableListOf("DTCGEOTABLE", vertices.size.toString())
         parts.addAll(asQ15(vertices).map { it.toString() })
@@ -262,7 +200,7 @@ class FluxGeometryPreviewView(context: Context) : View(context) {
         set(value) { field = value; invalidate() }
     var showFirmwareReference: Boolean = false
         set(value) { field = value; invalidate() }
-    /** 跟随当前 DTC 频段实际下发的 12c+6 边数，而非手动选的形状。 */
+    /* 跟随当前 DTC 频段下发的边数。 */
     var followEdges: Boolean = false
         set(value) { field = value; invalidate() }
     var edges: Int = 18
@@ -355,6 +293,6 @@ class FluxGeometryPreviewView(context: Context) : View(context) {
             title, vertices.size, radius), cx, h - 20f, p)
         p.color = Color.GRAY
         p.textSize = 9f
-        canvas.drawText("与固件 12c+6 几何同构；固件按 FOLD+shape 重建并进入 ISR", cx, h - 6f, p)
+        canvas.drawText("三种轨迹均可下发；圆形按固件 30 等分参考圆绘制", cx, h - 6f, p)
     }
 }

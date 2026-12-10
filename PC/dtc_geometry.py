@@ -21,13 +21,12 @@
       j == c :  0，长直段        （六边形边方向）
       j > c  : +1 / 0 交替       （后半扇区台阶，镜像）
   偏移只取 -1/0/+1，即只用相邻 3 个有效矢量；相邻段方向差恒为 ±60°。
-  短段角度 delta 随 c 自动收敛，长段 W = 60° - (c+1)*delta 恒大于 0，
-  所以任意 c 都能构造，不会出现旧实现里 c>=3 时长段归零的问题。
+  短段角度 delta 随 c 自动收敛，长段 W = 60° - (c+1)*delta 恒大于 0。
   每扇区净位移严格等于原六边形边矢量，外轮廓尺寸不随 c 变化。
 
 另提供**圆形磁链轨迹**：psi(theta) = R*(cos theta, sin theta) 的连续参数化，
-与 12c+6 多边形族并列，作为传统圆形磁链 DTC 的参考轨迹。
-圆形不是用正 N 边形近似，同时提供连续取点接口供滞环/插值使用。
+与 12c+6 多边形族并列，是可下发的第三种轨迹（线协议边数编码 1）。
+固件侧按 30 等分参考圆采样后进入滞环，本模块另提供连续取点接口供预览/插值使用。
 
 所有函数均为纯 Python、无第三方依赖，返回单位圆坐标系内的 (x, y) 顶点
 列表（逆时针，已居中，半径归一化到 radius）。
@@ -254,8 +253,8 @@ def circle_flux_point(theta_rad: float, radius: float = 1.0) -> tuple[float, flo
     return (radius * math.cos(theta_rad), radius * math.sin(theta_rad))
 
 
-SPWM_TABLE_SIZE = 400          # 与 Core/Src/spwm.c 的 SPWM_TABLE_SIZE 一致
-SPWM_SINE_HALF = SPWM_TABLE_SIZE // 2
+SPWM_SINE_FULL = 400
+SPWM_SINE_HALF = SPWM_SINE_FULL // 2
 
 
 def load_spwm_sine_table(spwm_c_path: str) -> list[int]:
@@ -283,7 +282,7 @@ def sine_q15_from_phase(phase_q32: int, sine_table: list[int]) -> int:
 
     不调用 math.sin/cos，也不需要 FPU；与固件端离线生成的圆形 LUT 同源。
     """
-    scaled = (phase_q32 & 0xFFFFFFFF) * SPWM_TABLE_SIZE
+    scaled = (phase_q32 & 0xFFFFFFFF) * SPWM_SINE_FULL
     fraction = (scaled >> 16) & 0xFFFF
     index = scaled >> 32
     negative = index >= SPWM_SINE_HALF

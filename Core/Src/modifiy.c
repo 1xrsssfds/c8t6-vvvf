@@ -764,9 +764,6 @@ static bool Modifiy_DecodePackedParameter(const ModifiyPackedParameter_t *packed
             parameter->sync_carrier_ratio = (uint16_t)MODIFIY_SQUARE_SIXSTEP_PULSES_PER_STEP;
         }
     }
-    /* Start from the REF defaults, then overlay every non-zero wire column.
-       Legacy records have all adaptive columns zero and therefore decode to
-       the REF defaults instead of silently disabling the scheduler. */
     {
         DTCConfig_t defaults; Modifiy_GetDefaultDtcConfig(&defaults);
         parameter->dtc = defaults;

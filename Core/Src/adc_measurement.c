@@ -19,18 +19,6 @@
  * length is the whole time available for the injected sequence, and it shrinks
  * as the duty rises.
  *
- * The old code pinned CCR4 to ARR, i.e. sampled from the LAST count of the
- * window, and then converted for 5 us (three ranks, 7.5 + 12.5 ADCCLK each on a
- * 12 MHz ADCCLK). The counter was already walking out of the window while that
- * happened, so the phase with the highest duty turned off before its rank was
- * converted. At 10 kHz carrier and 0.9 modulation the window is exactly one
- * sequence long, so that phase was lost EVERY cycle: only the phase with the
- * widest window ever refreshed, and the other two sat on old codes. The
- * displayed triple looked frozen even though the trigger was firing perfectly.
- *
- * ADC_SamplerPickTrigger() therefore derives the start of the sequence from
- * this period's own duty values so that the whole conversion finishes inside
- * the window. The modulation engine owns CCR4 and writes the returned value;
  * this module still has ZERO write access to TIM1 - it only selects the
  * pre-existing TIM1_CC4 event in ADC1->CR2 (JEXTSEL = 001, RM0008 Table 68) and
  * reads TIM1's registers. On STM32F1 that trigger is the CH4 OUTPUT event, so
@@ -634,21 +622,7 @@ static bool frame_commit(const uint16_t raw[3], uint8_t low_mask, uint8_t high_m
  * In centre-aligned complementary PWM the low side of phase i conducts while
  * CNT >= CCRi, so all three shunts conduct together only in
  * [max(CCRi) + dead time, ARR]. That window is where the three phase currents
- * can be sampled at the same instant - and it is the window the old code
- * sampled from the WRONG END of.
- *
- * With CCR4 pinned to ARR the trigger fires at the very peak, i.e. at the last
- * count of the window, and the sequence then converts for 5 us (three ranks at
- * 7.5 + 12.5 ADCCLK on a 12 MHz ADCCLK). The counter is already walking down
- * through the window while that happens, so the phase with the highest duty -
- * the one whose window is shortest - turns off before its rank is converted.
- * At 10 kHz carrier and 0.9 modulation the whole window is 5 us, exactly one
- * sequence: any duty above that and the highest phase is ALWAYS lost. Only the
- * phase with the widest window survives, every cycle, and since the surviving
- * phase changes slowly the displayed triple looks frozen.
- *
- * So the trigger point is now derived from this period's own duty values and
- * centred so that the whole CONVERSION sits in the middle of that window:
+ * can be sampled at the same instant.
  *
  *   ccr4 = window_start + (window_len + conv_ticks) / 2
  *
@@ -759,13 +733,6 @@ static void delay_cycles(uint32_t cycles)
  * Software fallback: the injected group is started by JSWSTART. Used when no
  * carrier is running and as the liveness backstop when the hardware trigger
  * produces no conversions at all, so the host never reads frozen zeros.
- *
- * The conversion is gated on a low side actually conducting. A low-side shunt
- * only carries its phase current while its own low-side switch is on - sample
- * at an arbitrary instant and you mostly read 0 V, which the host cannot tell
- * apart from "no current at all". Worse, the old code treated that 0 V as valid
- * and copied it into the per-phase last-good value, so one badly timed fallback
- * erased real measurements for every later readout too.
  *
  * If no low side is conducting after INJ_SOFT_MAX_ATTEMPTS short waits, nothing
  * is converted and the last good triple is left untouched.

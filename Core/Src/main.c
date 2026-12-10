@@ -48,10 +48,7 @@ bool VescComm_SendCustomData(const uint8_t *data, uint16_t length);
 #define KEY_REPEAT_MS       25U
 #define MAIN_SERVICE_INTERVAL_MS 10U
 #define BASE_FREQ_MIN_X10   1U
-/*
- * Frequency ceilings. Values are in 0.1-Hz units so a 20 kHz fundamental needs
- * 200000, which no longer fits a uint16; every freq_x10 variable is uint32.
- */
+/* 频率上限：单位 0.1 Hz；20 kHz = 200000 > uint16，故 freq_x10 均为 uint32。 */
 #define APP_FREQ_MAX_X10          ((uint32_t)(MODIFIY_FUNDAMENTAL_MAX_HZ * 10.0f))
 #define APP_CARRIER_MAX_X10       ((uint32_t)(MODIFIY_CARRIER_MAX_HZ * 10.0f))
 #define APP_RANDOM_AMP_MAX_X10    ((uint32_t)(MODIFIY_RANDOM_AMPLITUDE_MAX_HZ * 10.0f))
@@ -315,6 +312,14 @@ static void App_UpdateRatioRamp(void);
 /* Declared before the main-loop state machine, which also honours the pause. */
 static bool s_uart_parameter_output_paused;
 
+static void CycleCounter_Init(void)
+{
+    CoreDebug->DEMCR |= CoreDebug_DEMCR_TRCENA_Msk;
+    DWT->CYCCNT = 0U;
+    DWT->CTRL |= DWT_CTRL_CYCCNTENA_Msk;
+    g_random_carrier_last_cycles = 0U;
+}
+
 static void Key_ScanHandler(void)
 {
     uint32_t now = HAL_GetTick();
@@ -555,11 +560,7 @@ static void Engine_TryEnterSwitchAngle(void)
 {
     if (!g_switchangle_enter_pending || !SPWM_IsRunning()) return;
 
-    /*
-     * 只保留真正与“不能制造额外脉冲”有关的条件：在目标电角度上，
-     * 旧 PWM 的三相电平必须与预先构建好的开关角计划一致。
-     * 不再检查固定交接时长、最小边沿间隔或人为安全窗口。
-     */
+    /* 交接条件：目标相位处旧 PWM 三相电平 == 预建开关角计划电平。 */
     uint32_t phase_q32;
     uint8_t live_state;
     uint32_t cycle_anchor;
@@ -677,12 +678,8 @@ static void StateMachine_Process(void)
             break;
     }
 
-    /*
-     * 先提交“下一频率”，再决定模式。
-     * 因而 30.9 -> 31.0 Hz 这一拍会严格得到 MOD_Switchangle。
-     *
-     * 最高频率来自 modifiy.c 的用户配置，main.c 不再保存第二份上限。
-     */
+    /* 顺序：先提交下一频率，再定模式；30.9 -> 31.0 Hz 得到 MOD_Switchangle。
+     * 频率上限取自 modifiy.c 配置。 */
     if (command == CMD_STOP) {
         App_StopOutput();
         return;
@@ -750,42 +747,18 @@ static void StateMachine_Process(void)
 /* Random-carrier interval is carried in microseconds (0.05 ms .. 65.535 s). */
 #define UART_PROTOCOL_RANDOM_INTERVAL_MIN_US ((long)APP_RANDOM_INTERVAL_MIN_US)
 #define UART_PROTOCOL_RANDOM_INTERVAL_MAX_US ((long)APP_RANDOM_INTERVAL_MAX_US)
-/*
- * Link self-healing timeouts.
- *
- * UART_LINE_IDLE_TIMEOUT_MS: a command line whose terminator never arrived
- * (lost to a RX overrun, a Bluetooth SPP glitch, or a half-duplex host that
- * died mid-line) used to stay in the receive buffer forever. Because
- * s_uart_command_in_progress was already true, the parameter dump service and
- * the numeric telemetry were gated off permanently and every following command
- * was appended to the stale fragment until the 384-byte limit finally
- * produced ERR,LINE_TOO_LONG. Several uploads in a row then failed, which is
- * what "the parameters only go through after a reconnect" looks like from the
- * host. An idle gap longer than this discards the fragment and re-arms the
- * parser. 250 ms is far above the ~22 ms a worst-case row takes to arrive.
- *
- * UART_PARAM_TRANSACTION_TIMEOUT_MS: an abandoned PARAM,BEGIN locked
- * s_uart_dual_transaction_active forever, so every later upload was answered
- * with ERR,PARAM,TRANSACTION_ACTIVE and the only cure was a reset. A host that
- * stops feeding the transaction now gets it dropped automatically.
+/* 链路自恢复超时（ms）：
+ *   LINE_IDLE     = 250  空闲超过此值丢弃未终止行并复位解析器；单行最坏到达 ~22 ms
+ *   PARAM_TXN     = 8000 超时丢弃未完成的 PARAM,BEGIN，释放事务锁
  */
 #define UART_LINE_IDLE_TIMEOUT_MS           250U
 #define UART_PARAM_TRANSACTION_TIMEOUT_MS   8000U
 
 static char s_uart_line[UART_PROTOCOL_LINE_SIZE];
 static uint16_t s_uart_line_length;
-/*
- * One shared 256-byte frame buffer for every outgoing row.
- *
- * These rows used to be stack arrays (256 B in UART_QueueLineWithTimeout(),
- * 200 B in UART_QueueFormat(), 256 B in UART_HandleGetParameterGroup(), ...).
- * Their sum exceeded the 1 KB stack reserved by the linker script, so any
- * incoming command pushed the main-loop stack past _estack and the firmware
- * died in HardFault - which looks exactly like "the MCU stopped answering on
- * the serial port". Only the foreground loop builds rows, and a row is always
- * finished before the next one is started, so a single shared buffer is safe.
- * It must NOT be s_uart_line: UART_HandleCommand() still points its parsed
- * field pointers into the receive buffer while replies are being formatted.
+/* 共享 256 B 发送行缓冲：
+ *   仅前台循环构建行，且逐行完成，单缓冲即可。
+ *   不可复用 s_uart_line：UART_HandleCommand() 的字段指针仍指向接收缓冲。
  */
 static char s_uart_tx_frame[UART_PROTOCOL_LINE_SIZE];
 static bool s_uart_line_overflow;
@@ -930,13 +903,9 @@ static bool UART_VFormat(char *buffer, size_t capacity, size_t *position,
     return true;
 }
 
-/* Queue complete protocol lines without enlarging the 256-byte TX ring. A full
- * ring used to park the foreground loop here for up to 120 ms (HAL_Delay(1) in
- * a spin), stalling the waveform pump and producing the ~48 ms frame-arrival
- * spikes seen as a "jumping" trace. Deferred bytes are drained by
- * UART_PollPendingReplies() on each main-loop pass instead, and only a short
- * control acknowledgement is allowed a bounded wait (see UART_ReplyWrite) so it
- * can never be silently dropped when the FIFO is momentarily full. */
+/* 发送行延迟入队，不阻塞前台：
+ *   满环时由 UART_PollPendingReplies() 逐拍排空，避免波形泵停顿；
+ *   仅短控制应答允许有界等待（UART_ReplyWrite）。TX 环 256 B。 */
 static bool UART_PendingAppend(const uint8_t *data, uint16_t length)
 {
     uint16_t i;
@@ -977,43 +946,17 @@ static void UART_PollPendingReplies(void)
     }
 }
 
+/* 命令应答入队：直接写 TX 环，满则进延迟 FIFO，由主循环每拍的
+ * UART_PollPendingReplies() 排空。波形数据已改走 best-effort 独立通道，
+ * 不再占用本 FIFO，因此控制应答不会再被波形流挤掉。
+ * 仅在 FIFO 尾部空间不足时回绕整理一次，不做无界自旋。 */
 static bool UART_ReplyWrite(const uint8_t *data, uint16_t length)
 {
-    const uint32_t start = HAL_GetTick();
-    /* Only short lines (control acknowledgements) are allowed to wait. A long
-       parameter row is retried by its dump service on the next pass, and
-       spinning for it here would stop the RX parser long enough for the 512-byte
-       input ring to overflow at high baud rates. */
-    const uint32_t wait_ms = (length <= 64U) ? 4U : 0U;
-
-    for (;;) {
-        /* Drain the deferred FIFO into the ring first. A parameter row (up to
-           261 bytes on the wire) can never fit a 256-byte FIFO that still holds
-           a tail, and the old ordering then rejected it outright even though the
-           TX ring was empty - the dump saw a failure, aborted, and the host
-           reported a timeout with zero rows and no error line. */
-        if (s_uart_pending_count != 0U) UART_PollPendingReplies();
-
-        /* A non-empty FIFO keeps wire order: newer replies must not overtake it.
-           Reordering a control ACK ahead of a pending parameter row would also
-           desynchronise the host, whose dump loop matches rows by prefix. */
-        if (s_uart_pending_count == 0U) {
-            if (USART2_QueueWrite(data, length)) return true;
-        } else if (UART_PendingAppend(data, length)) {
-            return true;
-        }
-
-        /* Both stores are full; they only drain onto the wire. Wait a bounded
-           time instead of dropping the line. A dropped acknowledgement looked
-           to the operator like a dead button, and for a control command it left
-           the host blocked for its whole response timeout even though the
-           command had been executed. 8 ms is well under one control timeout and
-           is only ever spent when a 250-byte parameter row and the reply FIFO
-           are both saturated. */
-        if (wait_ms == 0U) return false;
-        if ((uint32_t)(HAL_GetTick() - start) >= wait_ms) return false;
-        UART_PollPendingReplies();
+    if (s_uart_pending_count != 0U) {
+        return UART_PendingAppend(data, length);
     }
+    if (USART2_QueueWrite(data, length)) return true;
+    return UART_PendingAppend(data, length);
 }
 
 static bool UART_QueueLineWithTimeout(const char *line, uint32_t timeout_ms)
@@ -1212,7 +1155,7 @@ static bool UART_ParseHfiSettings(char *fields[], size_t count, size_t *position
     if (*position >= count) {
         *enabled = false; *frequency_hz = 350.0f; *amplitude = 0.2f;
         *harmonic_proportional = false; *amplitude_proportional = false;
-        return true; /* Backward-compatible row from older upper-computer versions. */
+        return true;
     }
     if (strcmp(fields[*position], "HFI") != 0 || count - *position < 6U) return false;
     (*position)++;
@@ -1278,7 +1221,7 @@ static bool UART_ParseDtcConfig(char *fields[], size_t count, size_t *position,
     if (fields == NULL || position == NULL || config == NULL) return false;
     Modifiy_GetDefaultDtcConfig(config);
     if (*position >= count || strcmp(fields[*position], "DTCFG") != 0) {
-        return true; /* Backward-compatible DTC rows from older hosts. */
+        return true;
     }
     if (count - *position < 20U) return false;
     (*position)++;
@@ -1298,17 +1241,6 @@ static bool UART_ParseDtcConfig(char *fields[], size_t count, size_t *position,
     config->delay_mode = (uint8_t)v[6];
     *position += 19U;
 
-    /* Geometry extension, dimensionless x1000 radius. Legacy DTCGEO rows
-       (0.1-mWb ticks) are migrated by the host editor before upload; the
-       stored packed-record migration in modifiy.c is kept separately.
-       Optional trailing field (old hosts stop after the radius):
-         [3] shape = edges*2 + options, where edges is 0 (AUTO) or an actual
-             12c+6 count (6/18/30/42/54/66 ...) and options bit0 enables the
-             REF 1/f modulation-ratio limit.
-       Counts above the compiled DTC_MAX_FOLDS are clamped to the largest
-       build-supported shape, so hosts can extend the family without a
-       firmware protocol change. Keeping the field optional preserves rows
-       written by earlier hosts. */
     if (*position < count && strcmp(fields[*position], "DTCGEONORM") == 0) {
         long fold_mdeg, radius_encoded;
         if (count - *position < 3U ||
@@ -1318,22 +1250,19 @@ static bool UART_ParseDtcConfig(char *fields[], size_t count, size_t *position,
         }
         config->fold_angle_mdeg = (uint16_t)fold_mdeg;
         config->flux_radius_norm_x1000 = (uint16_t)radius_encoded;
-        config->geometry_version = DTC_GEOM_CODE(1U); /* legacy default: 18 */
+        config->geometry_version = DTC_GEOM_CODE(1U);
         *position += 3U;
         if (count - *position >= 1U) {
             long shape;
             long edges;
-            /* Every host appends an HFI group after the segment payload, so a
-               non-numeric token here is the HFI tag (or a legacy 3-field row),
-               not a shape value. Keep the geometry already parsed and let the
-               caller consume the remaining HFI fields. This also leaves the
-               default "1/f limit OFF / 18 edges" behaviour untouched. */
             if (!UART_ParseLong(fields[*position], 0L, 65535L, &shape)) {
                 return true;
             }
             edges = shape >> 1;
             if (edges == (long)DTC_EDGES_AUTO) {
                 config->geometry_version = DTC_GEOM_CODE_AUTO();
+            } else if (edges == (long)DTC_EDGES_CIRCLE) {
+                config->geometry_version = DTC_GEOM_CODE_CIRCLE();
             } else if (edges >= 6L && ((edges - 6L) % 12L) == 0L) {
                 long folds = (edges - 6L) / 12L;
                 if (folds > (long)DTC_MAX_FOLDS) folds = (long)DTC_MAX_FOLDS;
@@ -1648,7 +1577,7 @@ static bool UART_AppendDtcConfig(char *line, size_t cap, size_t *position,
         (unsigned long)config->flux_radius_norm_x1000,
         (unsigned long)(((uint16_t)(DTC_GEOM_IS_AUTO(config->geometry_version) ?
                        (uint16_t)DTC_EDGES_AUTO :
-                       DTC_EDGES_FOR_FOLDS(DTC_GEOM_FOLDS(config->geometry_version))) << 1U) |
+                       DTC_GEOM_EDGES(config->geometry_version)) << 1U) |
                        ((config->flags & DTC_CFG_RATIO_LIMIT_1F) ? 1U : 0U)),
         (unsigned long)config->flux_track_limit_milli_x10,
         (unsigned long)config->lowpass_ms,
@@ -1990,12 +1919,8 @@ static void UART_PauseOutputForParameterTransaction(void)
         App_StopOutput();
     }
 }
-/*
- * Smallest frequency the newly committed strategy table actually covers, and
- * the largest. Used to keep the fundamental frequency across a parameter
- * upload: if the running frequency falls outside the new table it is pulled to
- * the nearest covered value instead of cutting the output.
- */
+/* 新提交策略表覆盖的最小/最大频率；参数上传后若运行频率越界，
+ * 夹到最近覆盖值，避免断输出。 */
 static uint32_t App_ClampFrequencyToTable(uint32_t freq_x10)
 {
     uint16_t count = 0U;
@@ -2541,13 +2466,6 @@ static void UART_HandleCommand(char *line)
             (void)UART_QueueLine("ERR,FAULT,ACTIVE");
         }
     } else if (count == 2U && strcmp(fields[0], "ENC") == 0 &&
-               strcmp(fields[1], "GET") == 0) {
-        /* Legacy 4-field layout kept for existing clients. */
-        (void)UART_QueueFormat("ENC,%ld,%ld,%lu,%u",
-            (long)Encoder_GetPosition(), (long)Encoder_GetSpeedRpm(),
-            (unsigned long)Encoder_GetIndexCount(),
-            (unsigned)Encoder_GetPulsesPerRevolution());
-    } else if (count == 2U && strcmp(fields[0], "ENC") == 0 &&
                strcmp(fields[1], "INFO") == 0) {
         /* Extended layout adds a speed-valid flag as field 5. */
         (void)UART_QueueFormat("ENC,INFO,%ld,%ld,%lu,%u,%u",
@@ -2711,51 +2629,31 @@ static void UART_HandleCommand(char *line)
         if (count == 3U && strcmp(fields[2], "STOP") == 0) {
             WaveCapture_StreamStop();
             (void)UART_QueueLine("OK,CAPTURE,STREAM,STOP");
-        } else if (count == 4U && strcmp(fields[2], "START") == 0) {
-            long window_ms_value;
+        } else if (count == 3U && strcmp(fields[2], "START") == 0) {
             WaveCaptureMode_t stream_mode = WAVE_CAPTURE_NONE;
             uint32_t phase_q32 = 0U;
             uint8_t state_mask = (uint8_t)((GPIOA->IDR >> 8U) & 0x07U);
-            bool align_uv = true;
             const bool tim1_running = ((TIM1->CR1 & TIM_CR1_CEN) != 0U);
             const ModulationConfig_t *stream_cfg = Modifiy_GetConfig();
-            if (!UART_ParseLong(fields[3], 0L, 100L, &window_ms_value)) {
-                (void)UART_QueueLine("ERR,CAPTURE,STREAM_WINDOW_RANGE");
-            } else if (WaveCapture_StreamActive()) {
+            if (WaveCapture_StreamActive()) {
                 (void)UART_QueueLine("ERR,CAPTURE,STREAM_ALREADY_ACTIVE");
             } else {
-                /* Mode is inferred from the active waveform engine. The window field
-                   is retained for protocol compatibility; streaming itself is continuous. */
                 if (DTC_IsRunning()) {
-                    /* DTC uses the original 16-bit EVENT format. Its phase
-                       marker is generated from the MCU electrical angle once
-                       per electrical cycle, independently of gate-edge timing. */
                     stream_mode = WAVE_CAPTURE_SWITCHANGLE_PHASE;
                     phase_q32 = DTC_GetPhaseQ32();
-                    align_uv = false;
                 } else if (SwitchAngle_IsRunning()) {
-                    /* Same rule as UART_WaveStream_UpdateMode(): the pins are
-                       driven with forced output levels scheduled by TIM2, so the
-                       waveform exists even when the TIM1 counter is stopped
-                       after a coast/suppress stop. */
                     stream_mode = WAVE_CAPTURE_SWITCHANGLE_PHASE;
                     phase_q32 = SwitchAngle_GetPhaseQ32();
-                    align_uv = false;
                 } else if (SPWM_IsRunning() && tim1_running) {
                     phase_q32 = SPWM_GetActiveDutyPhaseQ32();
                     if (stream_cfg != NULL && stream_cfg->mode == MOD_SQUARE) {
-                        /* Square output is event-streamed at actual timer-update
-                           state changes, not reconstructed as PWM duty pulses. */
                         stream_mode = WAVE_CAPTURE_SWITCHANGLE_PHASE;
-                        align_uv = false;
                     } else {
                         stream_mode = WAVE_CAPTURE_PWM;
-                        align_uv = (stream_cfg != NULL);
                     }
                 }
                 WaveCapture_StreamSetPhaseReverse(g_phase_reverse);
-                if (WaveCapture_StreamStart(stream_mode, phase_q32, state_mask,
-                                            align_uv)) {
+                if (WaveCapture_StreamStart(stream_mode, phase_q32, state_mask)) {
                     (void)UART_QueueFormat("OK,CAPTURE,STREAM,START,%s,%lu,%lu,%u",
                         (stream_mode == WAVE_CAPTURE_PWM) ? "PWM" :
                         (stream_mode == WAVE_CAPTURE_SWITCHANGLE_PHASE) ? "EVENT" : "NONE",
@@ -2992,6 +2890,25 @@ static bool Vesc_SendFrame(uint16_t end_index)
 static uint8_t s_vesc_payload[VESC_MAX_PAYLOAD];
 static uint8_t s_vesc_out_frame[VESC_MAX_PAYLOAD + 8U];
 
+/* 数据帧发送：波形流专用，绝不进入命令应答 FIFO。TX 环放不下就丢帧，
+ * 保证 HELLO/参数应答等控制帧不会被波形数据挤掉——DTC 波形流满载时
+ * 命令无应答导致上位机心跳判掉线，根因就是数据与应答共用同一条队列。 */
+static bool Vesc_SendDataBestEffort(const uint8_t *payload, uint16_t payload_length)
+{
+    const uint16_t crc = Vesc_Crc16(payload, payload_length);
+    uint16_t index = 0U;
+    if ((payload == NULL) || (payload_length == 0U) ||
+        (payload_length > VESC_MAX_PAYLOAD)) return false;
+    s_vesc_out_frame[index++] = VESC_START_SHORT;
+    s_vesc_out_frame[index++] = (uint8_t)payload_length;
+    memcpy(&s_vesc_out_frame[index], payload, payload_length);
+    index = (uint16_t)(index + payload_length);
+    s_vesc_out_frame[index++] = (uint8_t)(crc >> 8U);
+    s_vesc_out_frame[index++] = (uint8_t)crc;
+    s_vesc_out_frame[index++] = VESC_END_BYTE;
+    return USART2_QueueWrite(s_vesc_out_frame, index);
+}
+
 static bool Vesc_SendAssembled(const uint8_t *payload, uint16_t payload_length)
 {
     const uint16_t crc = Vesc_Crc16(payload, payload_length);
@@ -3023,7 +2940,7 @@ bool VescComm_SendCustomData(const uint8_t *data, uint16_t length)
         ((uint32_t)length + 1U > VESC_MAX_PAYLOAD)) return false;
     s_vesc_payload[0] = VESC_COMM_CUSTOM_APP_DATA;
     memcpy(&s_vesc_payload[1], data, length);
-    return Vesc_SendAssembled(s_vesc_payload, (uint16_t)(length + 1U));
+    return Vesc_SendDataBestEffort(s_vesc_payload, (uint16_t)(length + 1U));
 }
 
 static void Vesc_PutString(uint16_t *index, const char *text)
@@ -3261,9 +3178,6 @@ static void Vesc_TerminalCommand(const uint8_t *text, uint16_t length)
     char *line = (char *)text;
     line[length] = '\0';
     if (!Vesc_TerminalAlias(line)) UART_HandleCommand(line);
-    /* UART_HandleCommand() emits zero or more COMM_PRINT frames. The old code
-     * also echoed the command itself; a binary host could not tell it apart
-     * from a real reply and blocked on a phantom answer. */
 }
 
 static void Vesc_HandlePayload(const uint8_t *data, uint16_t length)
@@ -3812,6 +3726,9 @@ int main(void)
     Encoder_Init(1000U);
 
     /* USER CODE BEGIN 2 */
+    /* 抢占优先级（数值小者优先）：0=PWM 载波/时基(TIM1/TIM2)，1=控制环(ADC/TIM3)，
+     * 2=串口命令(USART2)与编码器(EXTI9_5)同级，3=波形数据(DMA1_CH7，可丢)。
+     * PWM 运行最高，命令与编码器次之，数据最低且拥塞时丢弃。 */
     HAL_NVIC_SetPriority(TIM1_UP_IRQn, 0, 0);
     HAL_NVIC_EnableIRQ(TIM1_UP_IRQn);
     HAL_NVIC_SetPriority(TIM1_CC_IRQn, 0, 0);
@@ -3985,15 +3902,9 @@ int main(void)
                 }
             }
         }
-        /* Priority 3: waveform frames run on every pass. Replies and telemetry
-           are already queued (or deferred) above, and the 80-byte TX reserve
-           keeps their headroom. Only a parameter-table dump holds the stream. */
-        /* Only a parameter WRITE transaction may hold the stream. A PARAM,GET
-           dump is read-only and must NOT stop the pump: dumping 8+ rows used to
-           leave the scope with no frames, so it froze on the last level ("卡电
-          平") and then jumped when the dump finished. The dump already yields
-           when the TX ring has >160 bytes queued, and the pump sizes each frame
-           to the free space, so both share the link safely. */
+        /* 主循环末位：波形帧每拍运行，128 B TX 预留给应答与遥测。
+         * 仅参数写事务占用流；PARAM,GET 只读不暂停波形泵。
+         * 数据最低可丢，命令待发时本拍不发帧，不占用命令时间。 */
         UART_WaveStream_Pump(s_uart_dual_transaction_active);
 
         /* Apply a pending "BAUD,<rate>" only after everything above has drained,
@@ -4006,14 +3917,6 @@ int main(void)
         USART2_PollBaudrateTrial(HAL_GetTick());
     }
     /* USER CODE END WHILE */
-}
-
-static void CycleCounter_Init(void)
-{
-    CoreDebug->DEMCR |= CoreDebug_DEMCR_TRCENA_Msk;
-    DWT->CYCCNT = 0U;
-    DWT->CTRL |= DWT_CTRL_CYCCNTENA_Msk;
-    g_random_carrier_last_cycles = 0U;
 }
 
 void SystemClock_Config(void)
@@ -4181,11 +4084,6 @@ void HAL_TIM_PeriodElapsedCallback(TIM_HandleTypeDef *htim)
             WaveCapture_StreamMode() == WAVE_CAPTURE_PWM) {
             WaveCapture_PwmService(SPWM_GetActiveDutyPhaseQ32(), DWT->CYCCNT);
         }
-        /* 方波策略不在 MCU 上采样。开关序列由上位机按 BLHeli 换向表重建
-           （PC/square_wave_model.py），MCU 只负责生成 PWM。原来的分支用
-           电角度阈值合成 state，既看不到载波斩波，又白占中断时间；改为按
-           6N*f 载波直接采样则需要每电周期 12N 个事件，115200 只能承载其中
-           约 1/13，截断后一样失真。 */
         /* TIM1 UPDATE in SPWM then advances the reference for the next carrier. */
         SPWM_TIM1_UpdateISR();
     }

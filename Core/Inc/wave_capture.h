@@ -65,7 +65,7 @@ typedef struct __attribute__((packed)) {
 
 /* Continuous waveform stream; reuses a single 1 KiB SRAM region. */
 bool WaveCapture_StreamStart(WaveCaptureMode_t mode, uint32_t phase_q32,
-                             uint8_t state_mask, bool align_to_uv_duty_zero);
+                             uint8_t state_mask);
 void WaveCapture_StreamStop(void);
 void WaveCapture_StreamSetPhaseReverse(bool reverse);
 bool WaveCapture_StreamActive(void);

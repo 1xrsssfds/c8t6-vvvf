@@ -74,7 +74,8 @@ void Encoder_Init(uint16_t pulses_per_revolution)
     EXTI->RTSR |= (1U << 9U);
     EXTI->PR = (1U << 9U);
     EXTI->IMR |= (1U << 9U);
-    HAL_NVIC_SetPriority(EXTI9_5_IRQn, 4U, 0U);
+    /* 编码器与串口命令同级(2)，低于控制环(0/1)，高于波形数据(3)。 */
+    HAL_NVIC_SetPriority(EXTI9_5_IRQn, 2U, 0U);
     HAL_NVIC_EnableIRQ(EXTI9_5_IRQn);
 
     /* TIM4 encoder interface: TI1 -> IC1, TI2 -> IC2, count on both edges. */

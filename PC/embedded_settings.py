@@ -56,7 +56,7 @@ UI_SETTINGS = {'android_bridge_host': '192.168.1.100',
  'ratio_up_rate': '0.250',
  'retry_count': 3,
  'retry_interval_ms': 10,
- 'vofa_interval_ms': 10,
+ 'vofa_interval_ms': 7,
  'wave_window_ms': 100}
 # END PERSISTED SETTINGS
 

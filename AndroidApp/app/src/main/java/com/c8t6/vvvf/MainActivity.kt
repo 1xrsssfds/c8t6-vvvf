@@ -594,20 +594,13 @@ class MainActivity : Activity() {
         return page
     }
 
-    // DTC flux-locus shape label, mirroring the PC host's describe_mode_id DTC
-    // branch. The firmware rebuilds the vertex table from DTCGEONORM's FOLD +
-    // shape; here we only surface the human-readable geometry for the UI.
+    // DTC 磁链轨迹标签，与 PC 上位机 describe_mode_id 的 DTC 分支一致。
     private fun dtcFluxTypeLabel(segment: StrategySegment?): String {
-        val seg = segment ?: return "十八边形磁链" // no DTC segment -> firmware default fallback
-        return when (seg.dtcGeometryMode) {
-            1 -> "自适应磁链(六/十八边)"
-            2 -> "频率自适应磁链"
-            else -> when (seg.dtcEdges) {
-                DTC_EDGES_AUTO -> "自适应磁链"
-                6 -> "六边形磁链"
-                18 -> "十八边形磁链"
-                else -> "${seg.dtcEdges}边形磁链"
-            }
+        val seg = segment ?: return "十八边形磁链"
+        return when (seg.dtcEdges) {
+            DTC_EDGES_CIRCLE -> "圆形磁链"
+            6 -> "六边形磁链"
+            else -> "十八边形磁链"
         }
     }
 
@@ -1037,21 +1030,18 @@ class MainActivity : Activity() {
         strategyCarrierCurveView = carrierCurve
         page.addView(carrierCurve, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp(240)))
 
-        // Host-side DTC flux-locus geometry preview, isomorphic to the firmware
-        // dtc.c::build_geometry() and PC/dtc_geometry.py. The wire protocol
-        // carries only FOLD + radius + shape; the MCU rebuilds the vertex table.
-        page.addView(section("磁链轨迹几何预览（与固件 12c+6 几何同构）"))
-        page.addView(label("内折六边形族 N = 12c+6 = 6×(2c+1)：c=0→6 边，c=1→18 边，c=2→30 边，"
-            + "c=3→42 边，c=4→54 边，c=5→66 边……每多 12 边即每边多折一个角。"
+        // 磁链轨迹预览：六边形/十八边形与固件 dtc.c::build_geometry() 同构，圆形与 build_circle_geometry() 同构。
+        // 线协议只下发 FOLD + 半径 + shape，顶点表由 MCU 重建。
+        page.addView(section("磁链轨迹几何预览（六边形/十八边形/圆形）"))
+        page.addView(label("磁链轨迹只开放六边形(6)/十八边形(18)/圆形(圆)，全频率按设置轨迹重建，不做自动切换。"
             + "FOLD 控制折角，POLYGON_K = 1 − FOLD/60°；无量纲基准半径 R 只改变轨迹尺度。"
-            + "固件按 DTCGEONORM 的 FOLD + shape 用定点整数重建整张几何表并进入 DTC 滞环 ISR，"
-            + "上位机预览与固件同构。磁链边数填入具体值即为硬设置，严格按该边数重建；"
-            + "只有填 AUTO 时才由几何模式/基波频率决定（高频可自然坍缩为六脉冲）。", 12f), matchWrap())
+            + "固件按 DTCGEONORM 的 FOLD + shape 用定点整数重建几何表并进入 DTC 滞环 ISR，"
+            + "预览与固件同构。圆形轨迹由固件 SVPWM 矢量合成，按 30 等分参考圆进入滞环，FOLD 不参与。", 12f), matchWrap())
         val shapeSpinner = spinner(FluxShape.values().map { it.label })
         shapeSpinner.setSelection(FluxShape.FOLDED18.ordinal)
         page.addView(shapeSpinner, matchWrap())
         val followSettings = CheckBox(this).apply {
-            text = "跟随当前 DTC 频段的边数设置（含 AUTO）"
+            text = "跟随当前 DTC 频段的边数设置"
             isChecked = true
         }
         page.addView(followSettings, matchWrap())
@@ -1076,16 +1066,10 @@ class MainActivity : Activity() {
             val dtc = accelSegments.firstOrNull { it.mode == "DTC" }
             val follow = followSettings.isChecked && dtc != null
             geometryPreview.followEdges = follow
-            if (follow && dtc != null) {
-                val freq = (dtc.frequencyStartHz + dtc.frequencyEndHz) / 2.0
-                val requested = dtc.dtcEdges
-                val edges = (if (requested == DTC_EDGES_AUTO)
-                    FluxGeometry.autoEdgesForFrequency(freq) else requested)
-                    .coerceIn(6, DTC_FIRMWARE_MAX_EDGES)
+            if (follow) {
+                val edges = dtc?.dtcEdges ?: 18
                 geometryPreview.edges = edges
-                geometryPreview.edgesLabel = if (requested == DTC_EDGES_AUTO)
-                    "AUTO→${edges}边(f≈%.1fHz)".format(Locale.US, freq)
-                else "${edges}边(固件)"
+                geometryPreview.edgesLabel = if (edges == DTC_EDGES_CIRCLE) "圆形(固件)" else "${edges}边(固件)"
             }
             geometryPreview.shape = shape
             geometryPreview.foldDeg = fold
@@ -1093,7 +1077,7 @@ class MainActivity : Activity() {
             geometryPreview.showFirmwareReference = firmwareOverlay.isChecked
             val followNote = if (follow) " 当前跟随 DTC 频段设置（${geometryPreview.edgesLabel}）。"
             else " 当前为手动选择的对比形状。"
-            geometryHint.text = "POLYGON_K = %.6f（K = 1 − FOLD/60°）；N = 12c+6，FOLD 有效范围 1～20°。%s运行中修改几何参数后需停止并重新启动 DTC 才生效。".format(
+            geometryHint.text = "POLYGON_K = %.6f（K = 1 − FOLD/60°）；FOLD 有效范围 1～20°。%s运行中修改几何参数后需停止并重新启动 DTC 才生效。".format(
                 Locale.US, FluxGeometry.polygonK(fold), followNote)
         }
         val geometryWatcher = object : TextWatcher {
@@ -1266,9 +1250,9 @@ class MainActivity : Activity() {
         private val dtcFluxRadius = edit("DTC 无量纲轨迹基准半径 R（默认1.0 n.u.）", model.dtcFluxRadiusNorm.toString(), numericInput())
         private val dtcFluxTrackLimit = edit("DTC 1/f 降低拐点标定 K（拐点≈K/10000 Hz）",
             model.dtcFluxTrackLimit.toString(), InputType.TYPE_CLASS_NUMBER)
-        private val dtcEdgesSpinner = spinner(listOf("AUTO") + DTC_EDGES_CHOICES.map { it.toString() })
+        private val dtcEdgesSpinner = spinner(DTC_EDGES_CHOICES.map { dtcEdgesText(it) })
         private val dtc1FLimit = CheckBox(this@MainActivity).apply {
-            text = "APK 1/f 钳位（可选，默认关闭；关闭时高频允许自然坍缩为六脉冲）"
+            text = "1/f 环宽钳位（默认关闭；限制高频段环宽随频率下降）"
             isChecked = model.dtcRatioLimit1F
         }
         private val chmEpEdge = edit("EP 边缘角 EDGE °（0～30，仅 EP 生效）",
@@ -1331,14 +1315,8 @@ class MainActivity : Activity() {
             dtcSource.selectValue(model.dtcLoopWidthSource)
             dtcDelayMode.selectValue(savedDelayMode())
             dtcGeometryMode.setSelection(model.dtcGeometryMode.coerceIn(0, DTC_GEOMETRY_MODE_LABELS.size - 1))
-            // 非法的边数按固件行为钳到上限；合法 12c+6 族保持原值。
-            if (model.dtcEdges != DTC_EDGES_AUTO && !dtcEdgesValid(model.dtcEdges)) {
-                model.dtcEdges = 18
-            } else if (model.dtcEdges > DTC_FIRMWARE_MAX_EDGES) {
-                model.dtcEdges = DTC_FIRMWARE_MAX_EDGES
-            }
-            dtcEdgesSpinner.selectValue(if (model.dtcEdges == DTC_EDGES_AUTO) "AUTO"
-                else model.dtcEdges.toString())
+            if (!dtcEdgesValid(model.dtcEdges)) model.dtcEdges = 18
+            dtcEdgesSpinner.selectValue(dtcEdgesText(model.dtcEdges))
             suppressListener = false
             rebuildDynamic()
         }
@@ -1514,19 +1492,17 @@ class MainActivity : Activity() {
                 LinearLayout.LayoutParams.MATCH_PARENT, dp(280)))
             refreshDtcCurvePreview()
             addInputRow(dynamicContainer, dtcFoldAngle); addInputRow(dynamicContainer, dtcFluxRadius)
-            addSpinnerRow(dynamicContainer, "几何模式（APK 提供的几种方式）", dtcGeometryMode,
+            addSpinnerRow(dynamicContainer, "几何模式", dtcGeometryMode,
                 DTC_GEOMETRY_MODE_LABELS[dtcGeometryMode.selectedItemPosition])
-            addSpinnerRow(dynamicContainer, "磁链边数（选 AUTO 才由模式决定）", dtcEdgesSpinner,
+            addSpinnerRow(dynamicContainer, "磁链轨迹", dtcEdgesSpinner,
                 dtcEdgesSpinner.selectedItem?.toString() ?: "18")
             dynamicContainer.addView(dtc1FLimit, matchWrap())
             addInputRow(dynamicContainer, dtcFluxTrackLimit)
             dynamicContainer.addView(label(
-                "12c+6 通用边数族：N = 6/18/30/42/54/66…，每多 12 边即每边多折一个角。"
-                    + "固件按 FOLD + shape 用定点整数实时重建整张几何表并进入 DTC 滞环 ISR，"
-                    + "与上位机预览同构。边数栏填入具体值即为硬设置，严格按该边数重建；"
-                    + "只有选 AUTO 时才由几何模式/频率决定。"
-                    + "当前固件编译上限 ${DTC_FIRMWARE_MAX_EDGES} 边，更高边数自动钳到该上限。"
-                    + "POLYGON_K = 1 − FOLD/60° 由 FOLD 自动确定。", 12f, false), matchWrap())
+                "磁链轨迹只提供六边形(6)/十八边形(18)/圆形(圆)，全频率按设置轨迹重建，不做自动切换。"
+                    + "固件按 FOLD + shape 用定点整数重建几何表并进入 DTC 滞环 ISR。"
+                    + "圆形轨迹由固件 SVPWM 矢量合成，按 30 等分参考圆进入滞环，FOLD 不参与圆形构造。"
+                    + "POLYGON_K = 1 − FOLD/60°。", 12f, false), matchWrap())
         }
 
         private fun buildCascade() {
@@ -1596,10 +1572,7 @@ class MainActivity : Activity() {
                 dtcPrewarmEnabled = dtcPrewarm.isChecked,
                 dtcFoldAngleDeg = dtcFoldAngle.number("DTC FOLD"),
                 dtcFluxRadiusNorm = dtcFluxRadius.number("DTC 无量纲轨迹基准半径"),
-                dtcEdges = when (val e = dtcEdgesSpinner.selectedItem?.toString()) {
-                    null, "AUTO" -> DTC_EDGES_AUTO
-                    else -> e.toIntOrNull() ?: 18
-                },
+                dtcEdges = dtcEdgesFromText(dtcEdgesSpinner.selectedItem?.toString()),
                 dtcRatioLimit1F = dtc1FLimit.isChecked,
                 dtcFluxTrackLimit = dtcFluxTrackLimit.number("DTC 1/f 拐点标定 K").toInt(),
                 chmBankFamily = chmFamilySpinner.selectedItem?.toString() ?: BANK_FAMILY_LOOKUP,
@@ -3171,7 +3144,7 @@ class MainActivity : Activity() {
         if (window !in 0..100) { toast("窗口范围为 0～100 ms"); return }
         runIo {
             runCatching { sendAndWait("CAPTURE,STREAM,STOP", 1000) { it.startsWith("OK,CAPTURE,STREAM,STOP") } }
-            val reply = sendAndWait("CAPTURE,STREAM,START,$window", 3000) { it.startsWith("OK,CAPTURE,STREAM,START,") }
+            val reply = sendAndWait("CAPTURE,STREAM,START", 3000) { it.startsWith("OK,CAPTURE,STREAM,START,") }
             val f = reply.split(',')
             require(f.size == 8) { "波形采集启动应答字段错误：$reply" }
             val mode = f[4].uppercase(Locale.US)

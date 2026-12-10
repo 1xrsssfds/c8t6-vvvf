@@ -139,10 +139,9 @@ static void USART2_TxDmaSetup(void)
     DMA1_Channel7->CCR = DMA_CCR_DIR | DMA_CCR_MINC | DMA_CCR_PL | DMA_CCR_TCIE;
     s_tx_dma_len = 0U;
 
-    /* Same preemption level as the USART itself: the transfer-complete handler
-       only advances the tail and restarts the channel, so it must not be able
-       to delay the PWM ISRs any more than the RX handler already may. */
-    HAL_NVIC_SetPriority(DMA1_Channel7_IRQn, 1U, 1U);
+    /* 波形数据最低优先级 3：低于串口命令与编码器(2)、控制环(1)、PWM(0)；
+     * 拥塞时数据可丢，TX 完成中断只推进 tail 并重启通道，延迟不影响命令。 */
+    HAL_NVIC_SetPriority(DMA1_Channel7_IRQn, 3U, 0U);
     HAL_NVIC_ClearPendingIRQ(DMA1_Channel7_IRQn);
     HAL_NVIC_EnableIRQ(DMA1_Channel7_IRQn);
 
@@ -266,8 +265,9 @@ static void USART2_PortInitFixedBaud(void)
     s_tx_head = 0U;
     s_tx_tail = 0U;
 
-    /* Higher than background work, but below TIM1/TIM2 priority 0 so PWM timing wins. */
-    HAL_NVIC_SetPriority(USART2_IRQn, 1U, 0U);
+    /* 串口命令抢占 2：与编码器同级，低于 PWM(0)/控制环(1)，高于波形数据(3)；
+     * 命令字节不被波形流丢弃，波形流拥塞时让位命令。 */
+    HAL_NVIC_SetPriority(USART2_IRQn, 2U, 0U);
     HAL_NVIC_ClearPendingIRQ(USART2_IRQn);
 
     /* Configure 8-N-1, transmitter, receiver and RX-not-empty interrupt. */

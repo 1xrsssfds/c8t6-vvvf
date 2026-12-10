@@ -183,7 +183,7 @@ static uint8_t              a_init_state = 0;
 static uint8_t              aev_n = 0;
 
 /* ================= 计算型策略（CP / EP）状态 ================= */
-/* 选中计算型策略时为 true；此时不再走 select_model()/查表路径。 */
+/* 计算型策略（CP / EP）激活标志：为 true 时绕过 select_model()/查表路径。 */
 static bool        g_computed_active = false;
 static uint16_t    g_computed_id = 0U;             /* 相对 SWITCHANGLE_COMPUTED_BASE 的索引 */
 static PolyModel_t g_computed_sentinel;             /* 占位模型，仅用于变更检测 */
@@ -430,9 +430,8 @@ static int64_t eval_raw(const PolyModel_t *mo, uint16_t ai, uint16_t x)
 
     const poly_coeff_t *c = &mo->c[((uint32_t)ai * mo->seg_num + s) * 6U];
 
-    /* Horner 每一步加半 LSB 再算术右移：把原来的"向下取整"(系统性偏小
-     * 最多 5 LSB)改为四舍五入(零均值, 误差界减半)。ARM GCC 对负 int64_t
-     * 的 >> 为算术右移, 与 chmpwm.py 的 c_eval_q12() 校验语义一致。 */
+    /* Horner：每步 +half LSB 后算术右移，四舍五入，误差 <= 0.5 LSB。
+     * ARM GCC 对负 int64_t 的 >> 为算术右移，与 c_eval_q12() 一致。 */
     const int64_t half64 = (int64_t)half;
     int64_t y = c[5];
     y = (((y * (int64_t)u) + half64) >> mo->q_shift) + c[4];
@@ -453,10 +452,8 @@ static uint32_t eval_angle_q32(const PolyModel_t *mo, uint16_t ai, uint16_t m)
         y = 0;
     }
 
-    /* q_shift is a power-of-two scale, so divide by shifting instead of calling
-       the 64-bit software division helper (__udivmoddi4 costs ~750 B of flash
-       and runs inside the TIM2 update ISR).
-       同样改用四舍五入: 加 2^(q_shift-1) 后再右移，Q32 输出不再系统性偏小。 */
+    /* Q32 = y * 2^32 / 2^q_shift，移位实现，避免 64 位软件除法。
+     * 加 2^(q_shift-1) 后右移 = 四舍五入，误差 <= 0.5 LSB。 */
     uint64_t rnd = ((uint64_t)1U << mo->q_shift) >> 1U;
     uint64_t val = (((uint64_t)y * (uint64_t)ELECTRICAL_PHASE_Q32_90) + rnd)
                    >> mo->q_shift;
@@ -886,8 +883,8 @@ static void build_set(SwPlanSet_t *set, const PolyModel_t *mo, uint16_t m_q16, u
     uint32_t eps_q = make_min_q(period);
 
     if (g_computed_active) {
-        /* 计算型策略（CP / EP）：由归一化 q16 反算 Q16 定点调制比，全程整数，
-         * 不再依赖任何浮点模型常量；仍复用强制互补 + 死区引擎。 */
+        /* 计算型策略（CP / EP）：归一化 q16 -> Q16 定点调制比，全程整数；
+         * 复用强制互补 + 死区引擎。 */
         const poly_m_t lo = poly_model_m_min_q;
         const poly_m_t hi = poly_model_m_max_q;
         poly_m_t m_q = lo;
@@ -1221,12 +1218,8 @@ static void handle_boundary_irq(uint64_t now)
         return;
     }
 
-    /*
-     * 保留原来的开关角时间网格。即使 CC4 因中断延迟已经跨过了一个或多个
-     * 电周期，也通过整数倍 period 找到“最后一个已经开始的周期”，然后从
-     * 这个周期重新排事件；不把 period_start 任意改成 now，因此不会产生
-     * 隐含的相位跳变。
-     */
+    /* 开关角时间网格：按整数倍 period 回退到最近已开始的周期并重排事件；
+     * period_start 不改为 now，避免隐含相位跳变。 */
     /* now and boundary_target are both 32-bit DWT snapshots, so once d >= 0 it
        fits in 32 bits. Keeping the quotient in 32-bit arithmetic selects the
        hardware UDIV instead of the 64-bit library divide this edge IRQ would

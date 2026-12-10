@@ -55,7 +55,6 @@ fun ratioLimitFromWire(raw: Double, mode: String, waveformId: Int = C8Protocol.W
 
 const val DTC_CONTROL_HZ = 44_100
 const val DTC_MAX_FUNDAMENTAL_HZ = 400.0
-const val DTC_MIN_TICKS_PER_EDGE = 13
 const val DTC_LOOP_WIDTH_DEFAULT_US = 1.1
 const val DTC_MPOW_X2_DEFAULT = 1.2
 
@@ -100,16 +99,25 @@ fun bankFamilyOf(bankId: Int): String = when {
     else -> BANK_FAMILY_EP
 }
 
-// ----- DTC 12c+6 flux locus family -----
+// ----- DTC 磁链轨迹：对外开放六边形/十八边形/圆形，内核保留 12c+6 通用构造 -----
 
 const val DTC_EDGES_AUTO = 0
-val DTC_EDGES_CHOICES = listOf(6, 18, 30, 42, 54, 66, 78, 90, 102)
-const val DTC_FIRMWARE_MAX_EDGES = 66
-val DTC_GEOMETRY_MODE_LABELS = listOf("固定边数", "APK 自动(18Hz 切换 6/18 边)", "频率自适应(12c+6)")
+const val DTC_EDGES_CIRCLE = 1          // 圆形轨迹的线协议边数编码
+val DTC_EDGES_CHOICES = listOf(6, 18, DTC_EDGES_CIRCLE)
+val DTC_GEOMETRY_MODE_LABELS = listOf("固定边数")
 
-fun dtcEdgesValid(edges: Int): Boolean = edges == 6 || (edges > 6 && (edges - 6) % 12 == 0)
+fun dtcEdgesValid(edges: Int): Boolean =
+    edges == DTC_EDGES_CIRCLE || edges == 6 || edges == 18
 
-/** DTCGEONORM field: shape = edges * 2 + (1/f clamp ? 1 : 0). */
+fun dtcEdgesText(edges: Int): String = if (edges == DTC_EDGES_CIRCLE) "圆" else edges.toString()
+
+fun dtcEdgesFromText(text: String?): Int = when (text?.trim()) {
+    "6" -> 6
+    "圆", "圆形", DTC_EDGES_CIRCLE.toString() -> DTC_EDGES_CIRCLE
+    else -> 18
+}
+
+// DTCGEONORM 第 4 字段：shape = edges * 2 + (1/f 钳位 ? 1 : 0)
 fun dtcShapeEncode(edges: Int, ratioLimit1F: Boolean): Int =
     edges * 2 + if (ratioLimit1F) 1 else 0
 
@@ -460,7 +468,7 @@ data class StrategySegment(
             "DTC 几何参数超出范围：FOLD 需为 1～20°，无量纲基准半径需为 0.001～4.000（默认1.000）"
         }
         require(dtcEdges == DTC_EDGES_AUTO || dtcEdgesValid(dtcEdges)) {
-            "DTC 边数必须为 AUTO 或 12c+6 族（6/18/30/42/54/66/…）"
+            "DTC 轨迹须为 6 / 18 / 圆"
         }
         val lowpassMs = scale(dtcLoopWidthLowPassSeconds, 1000, "DTC 环宽低通时间")
         require(lowpassMs in 0..600) { "DTC 环宽低通时间超出范围（0～0.600 s）" }
@@ -550,8 +558,7 @@ data class StrategySegment(
                 ratioLimit1F = decoded.second
                 next++
             }
-            require(edges == DTC_EDGES_AUTO || dtcEdgesValid(edges)) { "DTC shape 边数无效" }
-            dtcEdges = edges
+            dtcEdges = if (dtcEdgesValid(edges)) edges else 18
             dtcRatioLimit1F = ratioLimit1F
 
             if (next < t.size && t[next].isNotEmpty() && t[next].all { it in '0'..'9' }) {
