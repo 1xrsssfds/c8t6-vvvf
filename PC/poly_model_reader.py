@@ -3,20 +3,13 @@
 
 The PC resolves strategy *names* from the locally generated model files: the
 firmware reports only ``id,a_num,seg_num`` on the wire and keeps display names
-out of the C structs.  Two generator layouts are accepted:
-
-* current (Q16, LUT-capable)::
+out of the C structs.  The generated Q16, LUT-capable layout is::
 
       const poly_m_t poly_model_m_min_q = 0U;
       const PolyModel_t model_L2Chm3Alt1 = {a_num, seg_num, q_shift, ...};
       const SwitchAngleBank_t switchangle_banks[] = {
           { switchangle_bank_L2Chm3Alt1, 1, 0U, 83427U, switchangle_name_L2Chm3Alt1 },
       };
-
-* legacy (float m range, polynomial only)::
-
-      const float poly_model_m_min = 0.0f;
-      const PolyModel_t model_L2Chm3Alt1 = {m_min, m_max, a_num, seg_num, q_shift, ...};
 
 Strategy names come from the generated ``switchangle_name_*`` string table when
 present, else from the bank symbol.  Nothing is guessed from symbol spelling:
@@ -42,28 +35,18 @@ _ENUM_ITEM_RE = re.compile(r"(\w+)\s*=\s*(\d+)")
 _REGION_RE = re.compile(r"\{\s*\d+\s*,\s*\d+\s*,\s*&model_(\w+)\s*\}")
 
 # --- model initialisers -----------------------------------------------------
-# Current layout: { a_num, seg_num, q_shift, b, c, ... }
-# The 4th token must be the b[] array name, never another number: that keeps
-# this pattern from mis-reading the intermediate layout that stored both Q16
-# m bounds in front of a_num.
+# Layout: { a_num, seg_num, q_shift, b, c, ... }
+# The 4th token must be the b[] array name, never another number, so this
+# pattern cannot be confused with a layout that stored Q16 m bounds in front
+# of a_num.
 _MODEL_NEW_RE = re.compile(
     r"const\s+PolyModel_t\s+model_(\w+)\s*=\s*\{\s*"
     r"(\d+)\s*,\s*(\d+)\s*,\s*(\d+)\s*,\s*[A-Za-z_]",
     re.S,
 )
-# Legacy layout: { m_min, m_max, a_num, seg_num, q_shift, b, c, lv }
-_MODEL_OLD_RE = re.compile(
-    r"const\s+PolyModel_t\s+model_(\w+)\s*=\s*\{\s*"
-    r"([-\d.eE+]+)[fUu]*\s*,\s*([-\d.eE+]+)[fUu]*\s*,"
-    r"\s*(\d+)\s*,\s*(\d+)\s*,\s*(\d+)",
-    re.S,
-)
 
 # --- global modulation-ratio range -----------------------------------------
 _RANGE_Q16_RE = re.compile(r"const\s+poly_m_t\s+poly_model_m_(min|max)_q\s*=\s*(\d+)")
-_RANGE_FLOAT_RE = re.compile(
-    r"const\s+float\s+poly_model_m_(min|max)\s*=\s*([-\d.eE+]+)f"
-)
 
 # --- switch-angle banks -----------------------------------------------------
 # static const ModelRegion_t switchangle_bank_<sym>[...] = { {qs, qe, &model_X}, ... };
@@ -90,13 +73,6 @@ _BANK_TABLE_RE = re.compile(
 _Q16_ONE = 65536.0
 
 
-def _fl(text: str) -> float:
-    try:
-        return float(text)
-    except (TypeError, ValueError):
-        return 0.0
-
-
 def find_project_root(start: str | None = None) -> str | None:
     """Walk upwards from *start* (default: this file's directory) looking for
     ``Core/Src/poly_model.c``.  The PC normally lives in ``<project>/PC``."""
@@ -115,9 +91,8 @@ def find_project_root(start: str | None = None) -> str | None:
 def _parse_models(code: str) -> dict[str, dict]:
     """Return ``{model_symbol: {a_num, seg_num, q_shift, m_min, m_max}}``.
 
-    Tries the current (Q16) layout first, then the legacy float layout.  They are
-    unambiguous: the legacy initialiser starts with a float literal, the current
-    one with three plain integers.
+    The generator emits a Q16 LUT-capable layout whose initialiser starts with
+    three plain integers (a_num, seg_num, q_shift).
     """
     models: dict[str, dict] = {}
 
@@ -130,26 +105,13 @@ def _parse_models(code: str) -> dict[str, dict]:
             "m_max": None,
         }
 
-    if not models:
-        for match in _MODEL_OLD_RE.finditer(code):
-            models[match.group(1)] = {
-                "a_num": int(match.group(4)),
-                "seg_num": int(match.group(5)),
-                "q_shift": int(match.group(6)),
-                "m_min": _fl(match.group(2)),
-                "m_max": _fl(match.group(3)),
-            }
-
     return models
 
 
 def _parse_global_range(code: str) -> tuple[float, float]:
-    """Global modulation-ratio range: Q16 integers first, legacy float second."""
+    """Global modulation-ratio range, emitted as Q16 integers."""
     q16 = {kind: int(value) for kind, value in _RANGE_Q16_RE.findall(code)}
-    if q16:
-        return (q16.get("min", 0) / _Q16_ONE, q16.get("max", 0) / _Q16_ONE)
-    floats = {kind: _fl(value) for kind, value in _RANGE_FLOAT_RE.findall(code)}
-    return floats.get("min", 0.0), floats.get("max", 0.0)
+    return (q16.get("min", 0) / _Q16_ONE, q16.get("max", 0) / _Q16_ONE)
 
 
 def _parse_bank_layout(code: str):

@@ -27,6 +27,11 @@ extern TIM_HandleTypeDef htim1;
    400 点省下 3 个缓冲区共 240 B 的 RAM。参考波形由载波在每个载波周期
    采样一次，插值在表内进行，1° 的分辨率远高于实际需要。 */
 #define SPWM_TABLE_SIZE          360U /* Each active/pending/build table has 360 points; phases share each table. */
+/* 正弦源表：200 点 = 0..180°，第 k 点 = sin(k*π/200)，0.9°/点，400 B。
+   负半周 sin(θ+π) = -sin(θ) 由读取方取负，表尾后一点 sin(π)=0 不存。
+   SPWM_SINE_FULL=400 为查表基准，与参考波形表 360 点相互独立。 */
+#define SPWM_SINE_HALF           200U
+#define SPWM_SINE_FULL           (2U * SPWM_SINE_HALF)
 #define SPWM_ARR_MAX             65535U
 #define SPWM_PSC_MAX             65535U
 #define SPWM_ARR_MIN             10U
@@ -65,7 +70,7 @@ static uint8_t s_build_table_idx = 2U;
  *
  * Every table entry is a linear function of ARR (center = ARR/2, scale =
  * ARR/2). A pure carrier change therefore only needs a Q16 rescale of a
- * previous table instead of rebuilding 400 fixed-point references. That makes
+ * previous table instead of rebuilding 360 fixed-point references. That makes
  * sub-millisecond random-carrier intervals (down to 0.05 ms) affordable:
  * without it every hop costs a full table rebuild of several milliseconds.
  *
@@ -146,7 +151,7 @@ static SpwmTimerConfig_t s_pending_cfg;
  * Runtime modulation index. The lookup table is generated once at unit
  * amplitude (m = 1); the live index is a single Q16 multiplier applied in the
  * carrier ISR. A modulation ramp therefore only writes this variable instead
- * of rebuilding the 400-point table on every step. 1.0 = 65536.
+ * of rebuilding the 360-point table on every step. 1.0 = 65536.
  *
  * Two stages, both uint32_t so every access is a single atomic word:
  *   s_amplitude_pending_q16 - published by the control path (main loop or the
@@ -271,22 +276,8 @@ static void hfi_adjust_three_compares(uint16_t *compare_u, uint16_t *compare_v,
 }
 
 
-/* Q15 sine table: one full cycle in 400 steps (the same resolution as the
-   modulation table); index 400 repeats index 0 so the interpolation never
-   has to wrap. It replaces libm sinf(), which on a Cortex-M3 without FPU
-   drags in ~3.8 KB of rem_pio2/cosf helpers. */
-/* Q15 sine table: one HALF cycle in 200 steps.
-   The second half is obtained by negation (sin(x + pi) = -sin(x)), so the
-   table costs 402 B instead of 802 B. Index 200 is sin(pi) = 0 and is only
-   reachable through the negated branch, which keeps index+1 in range.
-   It replaces libm sinf(), which on a Cortex-M3 without FPU drags in
-   ~3.8 KB of rem_pio2/cosf helpers. */
-/* Q15 sine table: one HALF cycle, 200 samples.
-   Sample k is sin(k * pi / 200), i.e. exactly the first 200 entries of the
-   former 401-entry full-cycle table, so waveform resolution is unchanged.
-   The second half of the cycle is this curve negated (sin(x + pi) = -sin(x)),
-   which halves the table to 400 B. The one sample past the end is
-   sin(pi) = 0 and is supplied by the reader instead of stored. */
+/* Q15 半周期正弦表：200 点 = sin(k*π/200), k=0..199，0.9°/点，400 B。
+   负半周取负得到；sin(π)=0 由读取方给出，不存。替代无 FPU 的 sinf()。 */
 static const int16_t s_sine_half_q15[200] = {
     0, 515, 1029, 1544, 2057, 2571, 3084, 3596, 4107, 4617, 5126, 5634,
     6140, 6645, 7148, 7649, 8149, 8646, 9142, 9635, 10126, 10614, 11099, 11582,
@@ -315,14 +306,14 @@ static const int16_t s_sine_half_q15[200] = {
  */
 static int32_t sine_q15_from_phase(uint32_t phase_q32)
 {
-    const uint64_t scaled = (uint64_t)phase_q32 * SPWM_TABLE_SIZE;
+    const uint64_t scaled = (uint64_t)phase_q32 * SPWM_SINE_FULL;
     const uint32_t fraction = (uint32_t)(scaled >> 16) & 0xFFFFU;
     uint32_t index = (uint32_t)(scaled >> 32);          /* 0 .. 399 */
-    const bool negative = (index >= (SPWM_TABLE_SIZE / 2U));
-    if (negative) index -= (SPWM_TABLE_SIZE / 2U);      /* 1 .. 199, or 0 */
+    const bool negative = (index >= SPWM_SINE_HALF);
+    if (negative) index -= SPWM_SINE_HALF;              /* 1 .. 199, or 0 */
     const int32_t v0 = s_sine_half_q15[index];
     /* One step past the table is sin(pi) = 0, supplied instead of stored. */
-    const int32_t v1 = (index + 1U < (SPWM_TABLE_SIZE / 2U))
+    const int32_t v1 = (index + 1U < SPWM_SINE_HALF)
                        ? s_sine_half_q15[index + 1U] : 0;
     const int32_t value =
         v0 + (int32_t)(((int64_t)(v1 - v0) * fraction) / 65536LL);
@@ -338,9 +329,9 @@ static int32_t sine_q15_from_phase(uint32_t phase_q32)
  */
 static int16_t hfi_sine_q15(uint32_t phase_q32)
 {
-    uint32_t index = (uint32_t)(((uint64_t)phase_q32 * SPWM_TABLE_SIZE) >> 32);
-    const bool negative = (index >= (SPWM_TABLE_SIZE / 2U));
-    if (negative) index -= (SPWM_TABLE_SIZE / 2U);
+    uint32_t index = (uint32_t)(((uint64_t)phase_q32 * SPWM_SINE_FULL) >> 32);
+    const bool negative = (index >= SPWM_SINE_HALF);
+    if (negative) index -= SPWM_SINE_HALF;
     const int16_t value = s_sine_half_q15[index];
     return negative ? (int16_t)-value : value;
 }
@@ -704,7 +695,7 @@ static void spwm_commit_geometry(uint16_t arr, uint16_t sync_n)
  * The reciprocal is short by less than one LSB, so the result is never above
  * the exact quotient and is short by at most prod/2^32 - i.e. below 2^12 Q32
  * LSB for any step that a real carrier can produce. A table segment is 2^24
- * Q32 LSB, so the phase that reaches the 400-point table is identical.
+ * Q32 LSB, so the phase that reaches the 360-point table is identical.
  */
 static inline uint32_t spwm_phase_delta(uint32_t step, uint64_t elapsed)
 {
@@ -1028,9 +1019,6 @@ void SPWM_SetFrequency(uint32_t freq_x10, const ModulationConfig_t *cfg)
      * the 120-degree floating topology consumes it directly in the ISR. */
     s_amplitude_pending_q16 = square_mode ? square_duty_q16 : mr_q16;
 
-    /* DPWM above full modulation saturates the zero-sequence injection, so
-     * the runtime common-mode correction is no longer exact. Those cases keep
-     * the original rebuild-at-m path; SPWM/THI remain exact at any index. */
     const bool dpwm_waveform =
         (cfg->waveform >= MOD_WAVEFORM_DPWM0 &&
          cfg->waveform <= MOD_WAVEFORM_DPWM_MAX) ||

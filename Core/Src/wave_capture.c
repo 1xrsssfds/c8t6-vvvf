@@ -247,7 +247,7 @@ static bool stream_event_at(uint32_t cycles_now, uint8_t state_mask, bool marker
 }
 
 bool WaveCapture_StreamStart(WaveCaptureMode_t mode, uint32_t phase_q32,
-                             uint8_t state_mask, bool align_to_uv_duty_zero)
+                             uint8_t state_mask)
 {
     uint32_t primask = capture_lock();
     if (s_stream_active) {
@@ -263,10 +263,6 @@ bool WaveCapture_StreamStart(WaveCaptureMode_t mode, uint32_t phase_q32,
     s_stream_mode = mode;
     s_stream_reset_mode = mode;
     s_stream_reset_pending = true;
-    /* The legacy flag is retained in the API, but phase-domain triggering is
-       now used for every PWM strategy so low-amplitude CCR quantization cannot
-       suppress the U-V zero-cross marker. */
-    (void)align_to_uv_duty_zero;
     s_stream_prev_pwm_valid = false;
     s_stream_prev_phase = phase_q32;
     s_stream_prev_phase_cycles = DWT->CYCCNT;

@@ -239,12 +239,12 @@ class VescStreamParser:
 
 
 def compact_command(canonical: str) -> str:
-    """Canonical CSV text; kept as a function so call sites need no rename."""
+    """Canonical CSV text for one command."""
     return canonical.strip("\r\n")
 
 
 def expand_compact_reply(canonical: str, wire: str) -> str:
-    """VESC replies are already canonical; kept for call-site compatibility."""
+    """VESC replies are already canonical and pass through unchanged."""
     return wire
 WAVE_STREAM_MAGIC = b"\xA5\x5A"
 WAVE_STREAM_TYPE_PWM = 1
@@ -339,8 +339,8 @@ def choose_scope_trigger(markers, now_s: float, window_s: float,
     untriggered window (it may still hold a previously locked anchor).
 
     ``not_before_s`` is the currently held anchor. When supplied, an OLDER
-    marker is never returned, so a markerless legacy event stream cannot jump
-    backwards and repaint an earlier screen.
+    marker is never returned, so a stream with no markers cannot jump backwards
+    and repaint an earlier screen.
     This is what keeps a locked scope REFRESHING with the newest real edges
     instead of freezing on one fixed switching pattern.
     """
@@ -475,30 +475,42 @@ def bank_names_for_family(family: str) -> list[str]:
     return [BANK_FROM_ID[i] for i in sorted(BANK_FROM_ID) if i < COMPUTED_BANK_BASE]
 
 
-# ===== DTC 12c+6 磁链轨迹族 =====
+# ===== DTC 磁链轨迹：对外开放六边形/十八边形/圆形，内核保留 12c+6 通用构造 =====
 DTC_EDGES_AUTO = 0
-DTC_EDGES_CHOICES = (6, 18, 30, 42, 54, 66, 78, 90, 102)
-# 当前固件 DTC_MAX_FOLDS=5 -> 66 边；更高的边数不会报错，固件自动钳到该上限。
-DTC_FIRMWARE_MAX_EDGES = 66
+DTC_EDGES_CIRCLE = 1          # 圆形轨迹的线协议边数编码（不属于 12c+6 族）
+DTC_EDGES_CHOICES = (6, 18, DTC_EDGES_CIRCLE)
+DTC_FIRMWARE_MAX_EDGES = 66   # 固件内部构造上限，不对外开放
+
+# 上位机字段值：数字为边数，"圆"/"CIRCLE" 为圆形轨迹。
+DTC_EDGE_TEXT_CIRCLE = "圆"
 
 
 def dtc_edges_valid(edges: int) -> bool:
-    return edges == 6 or (edges > 6 and (edges - 6) % 12 == 0)
+    return edges == DTC_EDGES_CIRCLE or edges == 6 or \
+        (edges > 6 and (edges - 6) % 12 == 0)
 
 
 def dtc_shape_encode(edges, ratio_limit_1f: bool) -> int:
     """DTCGEONORM 第 4 字段：shape = edges*2 + (1/f 开关 ? 1 : 0)。"""
     text = str(edges).strip().upper()
-    e = 0 if text in ("", "AUTO", "0") else int(text)
+    if text in ("圆", "圆形", "CIRCLE"):
+        e = DTC_EDGES_CIRCLE
+    else:
+        e = 0 if text in ("", "AUTO", "0") else int(text)
     if e and not dtc_edges_valid(e):
-        raise ValueError("DTC 边数必须为 AUTO 或 12c+6 族（6/18/30/42/54/66/…）")
+        raise ValueError("DTC 轨迹无效")
     return e * 2 + (1 if ratio_limit_1f else 0)
 
 
 def dtc_shape_decode(shape: int) -> tuple[int, bool]:
-    """返回 (edges, ratio_limit_1f)；edges=0 表示 AUTO 自适应。"""
+    """返回 (edges, ratio_limit_1f)；edges=0 为线协议保留字段，不作自适应选择。"""
     s = int(shape)
     return s >> 1, bool(s & 1)
+
+
+def dtc_edges_text(edges: int) -> str:
+    """线协议边数编码 → 上位机字段文本。"""
+    return DTC_EDGE_TEXT_CIRCLE if edges == DTC_EDGES_CIRCLE else str(edges)
 
 
 def chm_angles_per_quadrant(bank_id: int) -> int:
@@ -656,8 +668,8 @@ def set_firmware_bank_catalog(entries) -> None:
         if firmware_model is not None:
             model.update(firmware_model)
         model["name"] = name
-        # For legacy firmware keep locally parsed a_num/seg_num.  If neither
-        # source provides them, report zero instead of inventing a value.
+        # Locally parsed a_num/seg_num are the baseline; firmware values, when
+        # present, take precedence. Report zero if neither source provides them.
         a_num = int(model.get("a_num", 0) or 0)
         seg_num = int(model.get("seg_num", 0) or 0)
         if a_num > 0:

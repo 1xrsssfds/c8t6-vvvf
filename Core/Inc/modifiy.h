@@ -86,14 +86,12 @@ typedef enum
     DTC_DELAY_BOTH = 3
 } DTCDelayMode_t;
 
-/* Host-selectable geometry modes. The host itself only chooses between the
-   hexagon and the folded polygon via usesDsc() (f >= 18 Hz); the firmware extends the
-   same 12c+6 family to 30/42/54/66 edges and offers a frequency-adaptive AUTO. */
+/* 几何模式字段保留以兼容线协议布局；边数实际只取 geometry_version。 */
 typedef enum
 {
-    DTC_GEOM_MODE_FIXED    = 0,  /* fixed edge count from geometry_version */
-    DTC_GEOM_MODE_AUTO     = 1,  /* usesDsc(): <18 Hz hexagon, >=18 Hz folded polygon */
-    DTC_GEOM_MODE_ADAPTIVE = 2   /* firmware AUTO across 6..66 edges */
+    DTC_GEOM_MODE_FIXED    = 0,
+    DTC_GEOM_MODE_AUTO     = 1,
+    DTC_GEOM_MODE_ADAPTIVE = 2
 } DTCGeometryMode_t;
 
 /* 参数校验上界：geometry_mode 合法取值为 0..2。 */
@@ -172,39 +170,42 @@ typedef struct
 #define fold_angle_mdeg        ref[DTC_P_FOLD_MDEG]
 #define flux_radius_norm_x1000 ref[DTC_P_RADIUS]
 
-/* Polygon family  N = 12*c + 6 = 6*(2c+1), c = folds per 60-degree side:
- *   c=0 -> 6, c=1 -> 18, c=2 -> 30, c=3 -> 42, c=4 -> 54, c=5 -> 66, ...
- * c (not a hard-coded list of three shapes) is packed into the high nibble of
- * geometry_version as (c+1) so the wire-facing ModifiyPackedParameter_t keeps
- * its exact 108 B footprint (no room for a new field there).
- *   0                -> legacy record, decode as 18 edges
- *   1..DTC_MAX_FOLDS+1 -> c = code-1
- *   15               -> AUTO (frequency-adaptive c)
- * The upper bound is a RAM budget choice, not an algorithmic limit: raising
- * DTC_VERTEX_MAX in dtc.c is all that is needed for more folds. */
+/* 磁链轨迹类型打包进 geometry_version 高半字节 (nibble)，保持 108 B 布局。
+ * 多边形 N = 12c + 6 = 6*(2c+1)，nibble = c+1：
+ *   0 -> c=1（历史 18 边）  1..DTC_MAX_FOLDS+1 -> c=nibble-1
+ *   DTC_POLY_CIRCLE_CODE -> 圆形磁链  15 -> AUTO（线协议保留）。
+ * 对外提供六边形/十八边形/圆形，内部保留 12c+6 通用构造。 */
 #define DTC_GEOM_VERSION_MASK   0x0FU
 #define DTC_GEOM_VERSION_VALUE  0x01U
 #define DTC_POLY_SHIFT          4U
 #define DTC_POLY_MASK           0xF0U
 #define DTC_POLY_LEGACY         0U
 #define DTC_POLY_AUTO_CODE      15U
-#define DTC_MAX_FOLDS           5U   /* up to 66 edges within the SRAM budget */
+#define DTC_POLY_CIRCLE_CODE    7U   /* 空闲 nibble：圆形轨迹 */
+#define DTC_MAX_FOLDS           5U   /* 内部通用构造上限 */
 #define DTC_GEOM_CODE(c)        ((uint8_t)(DTC_GEOM_VERSION_VALUE | \
                                           ((uint8_t)((c) + 1U) << DTC_POLY_SHIFT)))
 #define DTC_GEOM_CODE_AUTO()    ((uint8_t)(DTC_GEOM_VERSION_VALUE | \
                                           (DTC_POLY_AUTO_CODE << DTC_POLY_SHIFT)))
+#define DTC_GEOM_CODE_CIRCLE()  ((uint8_t)(DTC_GEOM_VERSION_VALUE | \
+                                          (DTC_POLY_CIRCLE_CODE << DTC_POLY_SHIFT)))
 #define DTC_GEOM_NIBBLE(ver)    ((uint8_t)(((ver) & DTC_POLY_MASK) >> DTC_POLY_SHIFT))
 #define DTC_GEOM_IS_AUTO(ver)   (DTC_GEOM_NIBBLE(ver) == DTC_POLY_AUTO_CODE)
-#define DTC_GEOM_FOLDS(ver)     (DTC_GEOM_IS_AUTO(ver) ? DTC_POLY_AUTO_CODE : \
-                                 (DTC_GEOM_NIBBLE(ver) == DTC_POLY_LEGACY ? 1U : \
-                                  (uint8_t)(DTC_GEOM_NIBBLE(ver) - 1U)))
+#define DTC_GEOM_IS_CIRCLE(ver) (DTC_GEOM_NIBBLE(ver) == DTC_POLY_CIRCLE_CODE)
+#define DTC_GEOM_FOLDS(ver)     (DTC_GEOM_IS_CIRCLE(ver) ? 1U : \
+                                 (DTC_GEOM_IS_AUTO(ver) ? DTC_POLY_AUTO_CODE : \
+                                  (DTC_GEOM_NIBBLE(ver) == DTC_POLY_LEGACY ? 1U : \
+                                   (uint8_t)(DTC_GEOM_NIBBLE(ver) - 1U))))
 #define DTC_GEOM_VALID(ver)     ((((ver) & DTC_GEOM_VERSION_MASK) == DTC_GEOM_VERSION_VALUE) && \
                                  (DTC_GEOM_NIBBLE(ver) <= DTC_MAX_FOLDS + 1U || \
-                                  DTC_GEOM_IS_AUTO(ver)))
-/* Wire field: actual edge count (6/18/30/42/54/66), 0 means AUTO. */
+                                  DTC_GEOM_IS_AUTO(ver) || DTC_GEOM_IS_CIRCLE(ver)))
+/* 线字段：edges*2 + ratio 位；0 保留 AUTO，1 为圆形。 */
 #define DTC_EDGES_AUTO          0U
+#define DTC_EDGES_CIRCLE        1U
 #define DTC_EDGES_FOR_FOLDS(c)  (6U + 12U * (uint16_t)(c))
 #define DTC_FOLDS_FOR_EDGES(e)  (uint8_t)(((e) - 6U) / 12U)
+#define DTC_GEOM_EDGES(ver)     (DTC_GEOM_IS_CIRCLE(ver) ? DTC_EDGES_CIRCLE : \
+                                 DTC_EDGES_FOR_FOLDS(DTC_GEOM_FOLDS(ver)))
 
 /* preset (ref_462_5hz_dtc_strategy.txt): m_field = 0.95 * 66.667 / f.
  * m * f is therefore pinned at 63.33, which holds the active duty at ~96 %

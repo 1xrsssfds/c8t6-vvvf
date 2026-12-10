@@ -69,14 +69,8 @@ void UART_WaveStream_Pump(bool parameter_transaction_active)
     size_t max_count;
 
     if (!WaveCapture_StreamActive()) return;
-    /* Hard control-command priority: while ANY command reply is still waiting
-       in the deferred FIFO the waveform emits nothing at all. The reserve below
-       already keeps room for a reply, but a reply is only guaranteed to be
-       prompt if the pump stops competing for the ring while it drains - that
-       is what turns "the ACK was eventually sent" into "the ACK is sent now".
-       The pump resumes on the first pass after the FIFO empties, so the scope
-       loses at most a few milliseconds of frames and never a whole batch: the
-       capture ring keeps buffering and backpressure (not drop) is retained. */
+    /* 命令优先：延迟 FIFO 有待发应答时波形帧完全让出，保证 ACK 即时发出。
+     * 波形数据优先级最低，停止期间捕获环继续缓冲，溢出则丢弃并计数，不影响命令。 */
     if (UART_ControlReplyPending()) return;
     if (parameter_transaction_active) return;
 
@@ -216,11 +210,6 @@ void UART_WaveStream_Pump(bool parameter_transaction_active)
         if (VescComm_SendCustomData(frame, (uint16_t)(crc_offset + 2U))) {
             sequence++;
         }
-        /* With the free-byte pre-check above, QueueWrite cannot fail here: only the
-           foreground drains TX into the wire, so free space only grows between the
-           check and the write. The old code popped records first and treated a
-           failed send as data loss; that path is now unreachable, and we never
-           pre-pop-and-discard on transient contention. */
     }
 }
 
@@ -231,7 +220,7 @@ bool UART_WaveStream_StartCurrent(void)
            must be stopped explicitly first so the host controls the mode. */
         return WaveCapture_StreamMode() == WAVE_CAPTURE_CURRENT;
     }
-    return WaveCapture_StreamStart(WAVE_CAPTURE_CURRENT, 0U, 0U, false);
+    return WaveCapture_StreamStart(WAVE_CAPTURE_CURRENT, 0U, 0U);
 }
 
 void UART_WaveStream_StopCurrent(void)
@@ -286,13 +275,9 @@ void UART_WaveStream_UpdateMode(void)
         const ModulationConfig_t *cfg = Modifiy_GetConfig();
         phase_q32 = SPWM_GetActiveDutyPhaseQ32();
         if (cfg != NULL && cfg->mode == MOD_SQUARE) {
-            /* 方波不在 MCU 上采样：开关序列由上位机按 BLHeli 换向表重建
-               （PC/square_wave_model.py），MCU 只负责生成 PWM。这里必须报
-               NONE，否则流模式停在 SWITCHANGLE_PHASE 却永远没有事件，上位机
-               会误判成"输出已停止"，同时白占一条帧通道。
-               旧实现在这里用电角度阈值合成 state，看不到载波斩波；改成按
-               6N*f 载波采样又需要每电周期 12N 个事件，超出 115200 的承载
-               能力约 13 倍，截断后同样失真。 */
+            /* 方波：开关序列由上位机按 BLHeli 换向表重建
+               （PC/square_wave_model.py），MCU 只生成 PWM，故上报 NONE，
+               流模式不占用帧通道。 */
             mode = WAVE_CAPTURE_NONE;
             align_uv = false;
             WaveCapture_SetMarkerEnabled(false);

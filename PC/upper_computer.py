@@ -1,17 +1,11 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""STM32F103C8T6 VVVF UART parameter tool.
-
-Protocol: ASCII CSV and binary waveform stream share USART2 (default 115200 baud, 8N1). Install pyserial with:
-    python -m pip install pyserial
-"""
+"""STM32F103C8T6 VVVF 串口参数工具；ASCII CSV 与二进制波形流，兼容 VESC。"""
 
 from __future__ import annotations
 
 class _ConnectSuperseded(Exception):
-    """Raised inside a connect/reconnect handshake when a newer connect request
-    supersedes the in-flight one, so the stale worker aborts cleanly without
-    touching link state that the newer worker now owns."""
+    """更新的连接请求取代当前握手时抛出。"""
     pass
 
 import tkinter as tk
@@ -28,9 +22,7 @@ import sys
 from pathlib import Path
 from dtc_advanced_panel import DTCAdvancedPanel, DTC_ADV_SPECS
 
-# Make sibling modules importable regardless of the process working directory.
-# This covers direct execution (python PC\upper_computer.py), IDE launchers,
-# and launchers that put the project root rather than PC/ on sys.path.
+# 使同级模块可导入，与进程工作目录无关；覆盖脚本直启、IDE 与工程根目录入 sys.path 的启动方式。
 _PC_DIR = str(Path(__file__).resolve().parent)
 if _PC_DIR not in sys.path:
     sys.path.insert(0, _PC_DIR)
@@ -45,8 +37,7 @@ except ImportError:
 if __package__:
     from . import embedded_settings
 else:
-    # When this file is started as a script it has no package context. The
-    # script directory was added above, so import the sibling module directly.
+    # 脚本直启无包上下文；脚本目录已加入 sys.path，直接导入同级模块。
     import embedded_settings
 
 try:
@@ -114,16 +105,11 @@ except ImportError:
     from current_waveform_window import CurrentWaveformWindow
     from host_bridge import HostBridge, VescTcpBridge
 
-# The link normally runs at the firmware's 115200 power-on default. This is a
-# DEFAULT, NOT A CAP: the operator may explicitly select any supported rate
-# (including 921600) with the 切换 button. What is forbidden is the program
-# *automatically* raising the rate - especially when the real-time waveform
-# display is started. See _candidate_bauds() and _switch_link_baudrate().
+# 链路默认使用固件上电波特率 115200；该值仅为默认值而非上限，操作员可用
+# 切换按钮显式选择任意支持速率（含 921600）。禁止程序自动提速，尤其在实时
+# 波形显示启动后；参见 _candidate_bauds() 与 _switch_link_baudrate()。
 
-# ---------------------------------------------------------------------------
-# Embedded defaults. Operator overrides are persisted as Python literals in
-# PC/embedded_settings.py; the upper computer no longer depends on sidecar JSON.
-# ---------------------------------------------------------------------------
+# 内嵌默认值；操作员覆盖项以 Python 字面量保存到 PC/embedded_settings.py。
 DEFAULT_SPEED_MODEL_SETTINGS = {
     "pole_count": 4,
     "slip_percent": 3.0,
@@ -165,16 +151,12 @@ class UpperComputer(tk.Tk):
     def __init__(self):
         super().__init__()
         self.title("STM32F103C8T6 VVVF 调制参数上位机")
-        # The process is made DPI aware before Tk starts (see main()); these two
-        # steps match the layout to that real DPI. Without them the window would
-        # either stay bitmap-stretched (soft text) or shrink to 2/3 of its
-        # apparent size on a 150% display.
+        # 进程在 Tk 启动前已设为 DPI 感知；以下两步使布局匹配真实 DPI，否则窗口位图拉伸（字体发虚）或在 150% 屏上缩到 2/3。
         try:
             self.tk.call("tk", "scaling", max(1.0, _DPI_SCALE) * 96.0 / 72.0)
         except tk.TclError:
             pass
-        # Fit the initial window to the actual screen so small displays open
-        # with a usable size instead of an off-screen 1080x700 window.
+        # 初始窗口适配实际屏幕，小屏也能以可用尺寸打开，不出现屏幕外的 1080x700 窗口。
         screen_w = self.winfo_screenwidth()
         screen_h = self.winfo_screenheight()
         init_w = int(min(1080 * _DPI_SCALE, max(720 * _DPI_SCALE, screen_w - 60)))
@@ -184,17 +166,9 @@ class UpperComputer(tk.Tk):
         self.ser = None
         self._rx_queue = queue.Queue()
         self._wave_stream_queue = queue.Queue(maxsize=8192)
-        # Secondary consumers (e.g. the flux-trajectory window) register a
-        # thread-safe sink here and receive every decoded wave frame. Keeps the
-        # long-lived binary stream shared without a second UART link; the sink
-        # must not touch Tk, rendering stays on the GUI thread.
+        # 次级消费者（如磁链轨迹窗口）在此注册线程安全接收端，接收每帧解码波形；长连接共享同一路二进制流，不另开 UART；接收端不得触碰 Tk，渲染留在 GUI 线程。
         self._wave_stream_subscribers = []
-        # Reference-counted ownership of the single firmware binary stream.
-        # Any window (line-voltage scope OR flux locus) may acquire it on its
-        # own, without the other one being open. The stream is stopped only
-        # when the LAST consumer releases it, so closing one window can never
-        # kill the other's data. Time-base values live here, not in a window,
-        # so the flux window never has to read the waveform window's state.
+        # 单路固件二进制流的引用计数所有权；仅最后一个消费者释放时才停流，关闭一个窗口不影响另一个的数据。时基值保存在此处而非窗口内。
         self._wave_stream_users = []
         self._wave_stream_active = False
         self._wave_stream_clock_hz = 1_000_000.0
@@ -203,63 +177,42 @@ class UpperComputer(tk.Tk):
         self._wave_stream_mode_name = "NONE"
         self._wire_rx_buffer = bytearray()
         self._vesc_parser = VescStreamParser()
-        # The GUI thread resets this buffer on auto-reconnect / baud switch while
-        # the serial reader thread may be mid-parse. Every mutation goes through
-        # this lock, and the parser works on an IMMUTABLE SNAPSHOT plus a
-        # generation counter (see _process_serial_bytes). Without it a cached
-        # `end = len(buf)` outlives a reset and `buf[cursor + 1]` raises
-        # IndexError inside Thread-_serial_reader_loop, killing the link.
+        # 自动重连/波特率切换时 GUI 线程会重置本缓冲，而串口读线程可能正在解析；所有改动经此锁，解析器基于不可变快照与代次计数。
         self._wire_rx_lock = threading.RLock()
         self._wire_rx_generation = 0
         self._serial_transaction_lock = threading.RLock()
-        # Number of control commands (frequency / direction / stop / ratio /
-        # gain) currently waiting for the link. Best-effort traffic checks this
-        # before taking the transaction lock: a background parameter dump or a
-        # 500 ms state poll must never sit between the operator's click and the
-        # command that answers it. The counter is also what the parameter reader
-        # yields to between rows, so a control command never waits for a whole
-        # multi-row dump to finish.
+        # 当前等待链路的控制命令数（频率/方向/停止/调制比/倍率）；尽力型流量在取事务锁前先检查，参数读取器也在行间让位该计数。
         self._control_pending = 0
         self._control_gate_lock = threading.Lock()
-        # One long serial job (parameter read) at a time, off the GUI thread.
+        # 同一时刻仅一个长串口任务（参数读取），在 GUI 线程外执行。
         self._serial_job_thread = None
         self._latest_telemetry = None
         self._latest_switchangle_bank_id = None
-        # Encoder / protection snapshot refreshed by the low-rate status poll.
-        # Kept as plain Python values (not Tk variables) so the serial reader
-        # thread never touches Tk; the GUI thread copies them into StringVars.
+        # 编码器/保护快照由低频状态轮询刷新；保留为普通 Python 值而非 Tk 变量，使串口读线程不触碰 Tk。
         self._encoder_status = None      # (rpm, position, index, ppr, valid, age)
         self._fault_status = None        # (latched, bkin_active, count, discharging, last_ms, now_ms)
         self._last_fault_notice = 0.0
         self._last_fault_banner = ""
-        # Every numeric telemetry row is mirrored here for the current/bus scope.
-        # The serial reader runs on its own thread, so a GUI-rate poll of
-        # _latest_telemetry would alias away most rows; this keeps all of them.
-        # Appends are only performed while a consumer window is active.
+        # 每个数值遥测行在此镜像供电流/母线示波器使用；仅在有消费者窗口时追加。
         self._telemetry_stream = collections.deque(maxlen=65536)
         self._telemetry_stream_active = False
-        # High-rate binary current stream (type 4 frames). Decoded into tuples of
-        # (timestamp, Iu_A, Iv_A, Iw_A, Vbus_V) by the serial thread and drained by
-        # the current window; independent of the ASCII telemetry mirror above.
+        # 高速二进制电流流（type 4 帧），由串口线程解码、电流窗口消费，与 ASCII 遥测镜像相互独立。
         self._current_stream = collections.deque(maxlen=65536)
         self._current_stream_active = False
         self._reader_stop = threading.Event()
         self._reader_thread = None
         self._udp_socket = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         self._udp_enabled = False
-        # UDP forwarding and the firmware's VOFA subscription are two different
-        # states. Only this timestamp records an ACTUAL numeric row received
-        # from the MCU; _udp_enabled merely says the host mirrors rows to 1347.
+        # UDP 转发与固件 VOFA 订阅是两种状态；仅本时间戳记录 MCU 实际上报的数值行。
         self._last_vofa_telemetry_time = 0.0
         self._telemetry_subscribe_busy = False
         self._telemetry_subscribe_retry_at = 0.0
         self._pending_vofa_interval = VOFA_INTERVAL_DEFAULT_MS
         self._udp_host = "127.0.0.1"
         self._udp_port = 1347
-        # TCP bridge: the phone shares this COM port through the PC.
+        # TCP 桥接：手机通过该 COM 口与 PC 共享串口。
         self.host_bridge = HostBridge(self, port=1348)
-        # Read-only VESC endpoint: VESC Tool connects over TCP and sees the
-        # same telemetry, but its commands are discarded (never written to COM).
+        # 只读 VESC 端点：VESC Tool 经 TCP 连接看到相同遥测，但其命令被丢弃。
         self.vesc_tcp_bridge = VescTcpBridge(self, port=1349)
         self._last_echo_seen = False
         self._protocol_confirmed = False
@@ -274,33 +227,17 @@ class UpperComputer(tk.Tk):
         self._main_thread = threading.current_thread()
         self._last_rx_byte_time = 0.0
         self._last_tx_command_time = 0.0
-        # A quiet link is NOT a dead link. Bluetooth SPP only sends data when a
-        # stream or a command is active, so "no bytes for 4 s" used to fire on a
-        # perfectly healthy idle connection, close the port, reconnect, re-arm
-        # the dialog latch and repeat forever. Silence now only triggers a
-        # ONE-BYTE BACKGROUND PROBE; only a failed probe marks the link dead.
+        # 静默不等于断链；静默只触发单字节后台探测，仅探测失败才判定断链。
         self.SILENT_DEAD_SECONDS = 8.0
-        # Heartbeat verdict needs corroboration, not a single failed probe.
-        # A quiet SPP link plus one lost/short-timed-out HELLO is normal (the
-        # firmware may be busy draining a waveform burst or a parameter row).
-        # Only PROBE_FAIL_THRESHOLD consecutive failures declare the link dead;
-        # ANY received byte resets the streak, so a recovered link heals
-        # instantly instead of waiting for the next watchdog cycle.
+        # 心跳判定需旁证；仅连续 PROBE_FAIL_THRESHOLD 次失败才判断链，任一收到字节清零计数。
         self.PROBE_FAIL_THRESHOLD = 3
-        self.PROBE_TIMEOUT = 1.2            # was 0.6 s; too tight under a burst
+        self.PROBE_TIMEOUT = 1.2            # 原值 0.6 s，在突发流量下过紧
         self._probe_fail_streak = 0
-        self._probe_lock = threading.Lock()  # guards streak across probe/read threads
-        # Latch-free connect arbitration. There is deliberately NO boolean
-        # "in progress" flag: such a latch must be cleared by whoever sets it,
-        # and any path that misses its finally leaves it stuck forever - which
-        # is exactly why a timed reset ("self-heal") used to be necessary.
-        # Instead, "is an attempt in flight?" is answered by Thread.is_alive(),
-        # an operating-system fact that becomes False by itself when the thread
-        # ends, whatever the reason. _connect_gen is monotonic: it is only ever
-        # incremented, never reset or rolled back by a timer.
+        self._probe_lock = threading.Lock()  # 保护探测线程与读线程共享的连续失败计数
+        # 无闩锁连接仲裁；由 Thread.is_alive() 回答尝试是否在进行，_connect_gen 单调递增。
         self._connect_gen = 0
-        self._connect_thread = None       # most recent connect worker, observed via is_alive()
-        self._probe_thread = None         # most recent heartbeat probe, observed via is_alive()
+        self._connect_thread = None       # 最近的连接工作线程，用 is_alive() 判断存活
+        self._probe_thread = None         # 最近的心跳探测线程，用 is_alive() 判断存活
         self._last_drive_notch = 10
         self.direction_value = 0
         self.direction_status_var = tk.StringVar(value="当前方向：前进（U-V-W）")
@@ -328,9 +265,7 @@ class UpperComputer(tk.Tk):
         self.gain_var = tk.DoubleVar(value=initial_gain)
         self.gain_entry_var = tk.StringVar(value=f"{initial_gain:.2f}")
         self.gain_status_var = tk.StringVar(value=f"当前倍率：{initial_gain:.2f}")
-        # GAIN is applied live from the slider / entry; there is no apply button.
-        # Programmatic display updates are guarded so they cannot re-trigger the
-        # write trace and emit an unintended GAIN command.
+        # GAIN 由滑条/输入框即时生效，无应用按钮；程序化刷新显示需加保护，避免误发 GAIN 命令。
         self._gain_ui_syncing = False
         self._gain_pending = None
         self._gain_after_id = None
@@ -355,13 +290,7 @@ class UpperComputer(tk.Tk):
         self.notch_accel_vars = {}
         self._syncing_notch_values = False
         ui = self._ui_settings
-        # Every launch starts at the firmware default (115200), never at a rate
-        # left over from an earlier session. The persisted value used to win
-        # here, and because every save wrote the combo's current contents back,
-        # one fallback to 9600 became permanent: from then on the program booted
-        # at 9600, saved 9600, and could only be corrected by hand each time.
-        # A rate the operator selects is a live choice for this session - the
-        # firmware itself also powers up at 115200 and never stores a rate.
+        # 每次启动都从固件默认值(115200)开始，不沿用上次会话速率；操作员选择仅本次会话有效。
         initial_baud = normalize_baud(BAUD_DEFAULT)
         ui["baud"] = str(initial_baud)
         self.baud_var = tk.StringVar(value=str(initial_baud))
@@ -369,16 +298,10 @@ class UpperComputer(tk.Tk):
         self.retry_count_var = tk.StringVar(value=str(ui.get("retry_count", 3)))
         self.retry_interval_var = tk.StringVar(value=str(ui.get("retry_interval_ms", 400)))
         self.auto_reconnect_var = tk.BooleanVar(value=bool(ui.get("auto_reconnect", True)))
-        # Plain-bool mirror of the Tk variable so background workers can read the
-        # operator's preference without calling into Tcl from a non-GUI thread.
-        # This is a value mirror, not a latch: it is never "cleared" to unblock
-        # anything, so it cannot get stuck.
+        # Tk 变量的普通布尔镜像，供后台线程读取操作员偏好；这是值镜像而非闩锁，不会卡住。
         self._auto_reconnect_enabled = bool(self.auto_reconnect_var.get())
         self.auto_reconnect_var.trace_add("write", self._on_auto_reconnect_changed)
-        # Serial-port auto-discovery: a background poll watches the port set and
-        # hands a newly appeared device to the normal connect worker. The Tk
-        # variable is the operator's switch; the plain bool is its worker-safe
-        # mirror (workers must never touch Tcl).
+        # 串口自动发现：后台轮询监视端口集合，把新出现设备交给正常连接工作线程。
         self.port_autoscan_var = tk.BooleanVar(value=bool(ui.get("port_autoscan", True)))
         self._port_autoscan_enabled = bool(self.port_autoscan_var.get())
         self.port_autoscan_var.trace_add("write", self._on_port_autoscan_changed)
@@ -386,16 +309,13 @@ class UpperComputer(tk.Tk):
         self._port_watch_known = set()
         self._port_watch_primed = False
         self._port_watch_busy = False
-        # Link supervision state (facts and user intent only - no busy latch).
-        # `_autoscan_user_block` is separate from `_user_disconnected`: a failed
-        # startup scan must NOT stop a freshly plugged port from being picked up,
-        # while an explicit "断开" click must.
+        # 链路监管状态：仅记录事实与操作员意图，不使用忙碌闩锁。
+        # _autoscan_user_block 与 _user_disconnected 分开：启动扫描失败不应
+        # 阻止新插入的端口被选中，而显式点击"断开"必须阻止。
         self._autoscan_user_block = False
         self._user_disconnected = False
         self._link_dead = False
-        # A physical disconnect can produce errors in the reader, watchdog,
-        # live poller and several operator controls at once.  Latch one GUI
-        # notice for the whole outage; clear it only after a successful handshake.
+        # 物理断连会让多个模块同时报错；整次中断只闩锁一条 GUI 提示，成功握手后才清除。
         self._disconnect_alert_lock = threading.Lock()
         self._disconnect_alerted = False
         self._disconnect_notice_pending = False
@@ -473,30 +393,18 @@ class UpperComputer(tk.Tk):
         except (tk.TclError, RuntimeError):
             pass
         if self._port_autoscan_enabled:
-            # Prime immediately so the ports already present are not mistaken
-            # for newly plugged devices on the next tick.
+            # 立即预热，使当前已存在的端口不被下一拍误判为新插入设备。
             self._port_watch_known = set()
             self._port_watch_primed = False
 
     def _connect_busy(self):
-        """Derived, not stored: an attempt is in flight only while its thread lives.
-
-        Because ``is_alive()`` is maintained by the interpreter, no code path
-        (exception before finally, thread start failure, hard kill) can leave a
-        permanent "busy" state behind. There is nothing to reset.
-        """
+        """由线程存活状态派生，不单独存储尝试中标志。"""
         thread = self._connect_thread
         return thread is not None and thread.is_alive()
 
 
     def _build_scroll_container(self):
-        """Wrap the whole main window in a scrollable canvas.
-
-        On small screens the stacked control blocks exceed the visible area;
-        the vertical scrollbar (plus a horizontal fallback) keeps every
-        control reachable instead of being silently clipped. On large screens
-        the content stretches to fill the viewport exactly as before.
-        """
+        """用可滚动画布包裹主窗口。"""
         outer = ttk.Frame(self)
         outer.pack(fill="both", expand=True)
         self._main_canvas = tk.Canvas(outer, highlightthickness=0, borderwidth=0)
@@ -534,17 +442,14 @@ class UpperComputer(tk.Tk):
             return
         req_w = self._content.winfo_reqwidth()
         req_h = self._content.winfo_reqheight()
-        # Stretch the content to the viewport when it is smaller (large
-        # screens behave as before) and let the scrollbars take over when
-        # the content is larger (small screens scroll instead of clipping).
+        # 内容小于视口时拉伸填满，大于视口时交给滚动条。
         self._main_canvas.itemconfigure(self._content_window,
                                         width=max(vw, req_w),
                                         height=max(vh, req_h))
         self._main_canvas.configure(scrollregion=self._main_canvas.bbox("all"))
 
     def _on_main_mousewheel(self, event):
-        """Scroll the main window with the wheel unless the pointer is over a
-        widget that owns scrolling itself (log Text, embedded canvases)."""
+        """滚轮滚动主窗口；指针在自处理滚轮的控件上时不拦截。"""
         content = getattr(self, "_content", None)
         canvas = getattr(self, "_main_canvas", None)
         widget = getattr(event, "widget", None)
@@ -663,8 +568,7 @@ class UpperComputer(tk.Tk):
                                    width=5, textvariable=self.vofa_interval_var,
                                    command=self.on_vofa_interval_changed)
         interval_box.pack(side="left", padx=1, pady=1)
-        # The Spinbox command only fires on the arrow buttons; typed values need
-        # an explicit commit too, otherwise the rate silently stays at the old one.
+        # Spinbox 命令仅在箭头按钮触发；键入值需显式提交，否则速率静默停留在旧值。
         interval_box.bind("<Return>", lambda _event: self.on_vofa_interval_changed())
         interval_box.bind("<FocusOut>", lambda _event: self.on_vofa_interval_changed())
         ttk.Button(segment_frame, text="实时波形与速度", command=self.open_waveform_window).pack(side="left", padx=2, pady=1)
@@ -673,7 +577,7 @@ class UpperComputer(tk.Tk):
         ttk.Label(segment_frame, text="控制命令优先", anchor="w").pack(side="left", padx=4, pady=1)
 
     def _load_ui_settings(self):
-        """Load operator controls from the Python-embedded settings module."""
+        """载入 Python 内嵌设置模块的 operator 控件。"""
         defaults = dict(DEFAULT_UI_SETTINGS)
         defaults["notch_frequency_rates"] = dict(DEFAULT_UI_SETTINGS["notch_frequency_rates"])
         saved = getattr(embedded_settings, "UI_SETTINGS", {})
@@ -684,13 +588,11 @@ class UpperComputer(tk.Tk):
         return defaults
 
     def _save_ui_settings(self):
-        """Best-effort settings save; never let storage errors affect the link."""
+        """尽力保存设置；存储异常不影响串口链路。"""
         try:
             return self._save_ui_settings_impl()
         except Exception as exc:
-            # This outer guard also covers Tk variable access failures, not just
-            # filesystem errors. Settings persistence is never a prerequisite
-            # for keeping a successfully established serial connection alive.
+            # 外层保护同时覆盖 Tk 变量访问失败；设置持久化不是保持串口连接的前提。
             try:
                 self.log(f"[WARN] 保存上位机设置失败（不影响串口通信）：{exc}")
             except Exception:
@@ -698,7 +600,7 @@ class UpperComputer(tk.Tk):
             return False
 
     def _save_ui_settings_impl(self):
-        """Collect and persist visible controls and lever dynamics."""
+        """收集并持久化可见控件与手柄动态参数。"""
         settings = dict(getattr(self, "_ui_settings", {}) or {})
         try:
             settings["android_bridge_host"] = self.android_host_var.get().strip()
@@ -759,7 +661,7 @@ class UpperComputer(tk.Tk):
             baud_value = normalize_baud(self.baud_var.get())
         except (AttributeError, ValueError, tk.TclError):
             baud_value = None
-        if baud_value is not None:      # "自动扫描" keeps the last known rate
+        if baud_value is not None:      # 自动扫描沿用上次的已知速率
             settings["baud"] = str(baud_value)
         settings["auto_retry"] = bool(self.auto_retry_var.get())
         settings["auto_reconnect"] = bool(self.auto_reconnect_var.get())
@@ -781,20 +683,14 @@ class UpperComputer(tk.Tk):
             save_settings = getattr(embedded_settings, "save_settings", None)
             if not callable(save_settings):
                 raise RuntimeError("配置模块未提供 save_settings() 持久化接口")
-            # The baud rate is deliberately not written to disk. The program
-            # always boots at BAUD_DEFAULT, so a stored value could only
-            # contradict that - and a stale one is exactly what made 9600 come
-            # back on every launch. It stays in self._ui_settings as live state
-            # for this session (auto-reconnect keeps using it).
+            # 波特率刻意不写盘：程序总是从 BAUD_DEFAULT 启动，存储值只会与之矛盾。
             persisted = {key: value for key, value in settings.items()
                          if key != "baud"}
             save_settings(ui_settings=persisted)
             self._ui_settings = settings
             return True
         except Exception as exc:
-            # Configuration persistence is best-effort. A read-only install
-            # directory or a malformed local setting must never tear down an
-            # already-established MCU/serial connection.
+            # 配置持久化是尽力型：只读目录或畸形本地设置都不得拆除已建立的串口连接。
             try:
                 self.log(f"[WARN] 保存上位机嵌入式设置失败（通信连接保持不变）：{exc}")
             except Exception:
@@ -802,7 +698,7 @@ class UpperComputer(tk.Tk):
             return False
 
     def _build_global_waveform_controls(self):
-        """Expose the frequently used ratio gain and capture window on the main screen."""
+        """在主界面暴露常用调制比倍率与捕获窗口。"""
         frame = ttk.LabelFrame(self._content, text="实时波形 / 全局调制比倍率", padding=(5, 3))
         frame.pack(fill="x", padx=4, pady=2)
         ttk.Label(frame, text="GAIN 倍率").grid(row=0, column=0, padx=(2, 3), pady=2, sticky="e")
@@ -813,8 +709,7 @@ class UpperComputer(tk.Tk):
         gain_scale.grid(row=0, column=2, padx=3, pady=2, sticky="ew")
         gain_entry = ttk.Entry(frame, textvariable=self.gain_entry_var, width=7)
         gain_entry.grid(row=0, column=3, padx=3, pady=2, sticky="w")
-        # No apply button: the slider and the entry take effect immediately.
-        # The final value is flushed at once on release / Enter / focus loss.
+        # 无应用按钮：滑条与输入框即时生效，释放/回车/失焦时立即冲刷最终值。
         gain_scale.bind("<ButtonRelease-1>", lambda _event: self._flush_gain())
         gain_entry.bind("<Return>", lambda _event: self._flush_gain())
         gain_entry.bind("<FocusOut>", lambda _event: self._flush_gain())
@@ -864,7 +759,7 @@ class UpperComputer(tk.Tk):
         return dtg, actual_us
 
     def apply_deadtime(self):
-        """Convert operator-entered microseconds to HAL DTG and apply it."""
+        """把操作员输入的微秒换算为 HAL DTG 并下发。"""
         if not self._require_serial():
             return
         try:
@@ -892,7 +787,7 @@ class UpperComputer(tk.Tk):
             if not response.startswith("DEADTIME,"):
                 raise RuntimeError(response or self._no_response_hint("DEADTIME,GET"))
             dtg, actual_us = self._parse_deadtime_reply(response)
-            # May be reached from the connect worker; never write Tk from there.
+            # 可能由连接工作线程调用；绝不在那里写 Tk。
             self._ui_on_main(self._set_deadtime_display, dtg, actual_us)
             self._ui_settings["deadtime_us"] = actual_us
             if not quiet:
@@ -919,7 +814,7 @@ class UpperComputer(tk.Tk):
             messagebox.showerror("波形窗口设置无效", str(exc), parent=self)
 
     def _load_speed_model_settings(self):
-        """Load train-speed parameters from the Python-embedded settings module."""
+        """载入 Python 内嵌设置模块的车速参数。"""
         defaults = dict(DEFAULT_SPEED_MODEL_SETTINGS)
         saved = getattr(embedded_settings, "SPEED_MODEL_SETTINGS", {})
         if isinstance(saved, dict):
@@ -973,13 +868,7 @@ class UpperComputer(tk.Tk):
         self._update_speed_model_display()
 
     def _build_motor_status_panel(self):
-        """Encoder-measured speed and hardware BKIN protection status.
-
-        The panel is read-only apart from the acknowledge / PPR controls. All
-        values come from the firmware's ENC,INFO and FAULT,INFO replies, so the
-        displayed RPM is an actual encoder measurement, not the frequency-based
-        train-speed estimate shown in the panel above.
-        """
+        """编码器测速与硬件 BKIN 保护状态；只读面板。"""
         frame = ttk.LabelFrame(self._content, text="电机状态与保护 (编码器 / BKIN)", padding=(5, 3))
         frame.pack(fill="x", padx=4, pady=2)
 
@@ -1026,7 +915,7 @@ class UpperComputer(tk.Tk):
         frame.grid_columnconfigure(0, weight=1)
 
     def apply_encoder_ppr(self):
-        """Send the operator-configured pulses-per-revolution to the firmware."""
+        """下发操作员配置的每转脉冲数。"""
         if not self._require_serial():
             return
         try:
@@ -1043,7 +932,7 @@ class UpperComputer(tk.Tk):
             self._report_serial_error("设置编码器 PPR 失败", exc)
 
     def clear_fault(self):
-        """Acknowledge a latched BKIN fault, then refresh the status panel."""
+        """确认锁存的 BKIN 故障并刷新状态面板。"""
         if not self._require_serial():
             return
         try:
@@ -1087,7 +976,7 @@ class UpperComputer(tk.Tk):
 
     def apply_speed_model_settings(self):
         try:
-            # Run the complete validation path before storing user settings.
+            # 保存用户设置前先走完整校验路径。
             self.estimate_speed_kmh(self.current_speed_frequency_hz())
             settings = {
                 "pole_count": int(self.speed_pole_count_var.get().strip()),
@@ -1120,13 +1009,7 @@ class UpperComputer(tk.Tk):
 
     @staticmethod
     def normalized_voltage_ratio(mode_id, modulation_ratio, waveform_id=0):
-        """Calculate the displayed voltage ratio locally in the Windows client.
-
-        STM32 sends only raw modulation ratio m, mode ID and waveform ID; it
-        does not calculate or transmit a voltage percentage. SPWM sine is the
-        100% reference. THI_SINE (SVPWM-equivalent) uses 2/sqrt(3), square is
-        127.3%, and switch-angle mode displays the actual m without clipping.
-        """
+        """在 Windows 客户端本地计算显示用电压比。"""
         try:
             mode = int(mode_id)
             waveform = int(waveform_id)
@@ -1138,23 +1021,18 @@ class UpperComputer(tk.Tk):
 
         if mode == 3:  # SQUARE: 固件上报等效电压比 m；斩波占空比 D = m*pi/4。
             return max(0.0, raw_ratio)
-        if mode in (2, 5):  # CHM and DTC expose the commanded ratio directly.
+        if mode in (2, 5):  # CHM 与 DTC 直接上报指令电压比
             return max(0.0, raw_ratio)
 
-        if waveform == 6:  # THI_SINE: SVPWM-equivalent third-harmonic injection.
+        if waveform == 6:  # THI_SINE：等效 SVPWM 三次谐波注入
             return max(0.0, raw_ratio) * (2.0 / math.sqrt(3.0))
-        if waveform == 7:  # THI_TRIANGLE: firmware gain 74099/65536 = 1.130661.
+        if waveform == 7:  # THI_TRIANGLE：固件增益 74099/65536 = 1.130661
             return max(0.0, raw_ratio) * (74099.0 / 65536.0)
-        # SPWM and the DPWM variants retain the sine fundamental amplitude.
+        # SPWM 与各 DPWM 变体保留正弦基波幅值。
         return max(0.0, raw_ratio)
 
     def _poll_protection_status(self):
-        """Best-effort poll of encoder speed and BKIN protection state.
-
-        Uses the same non-blocking transaction discipline as the live-state
-        poll: if the link is busy with an operator command, skip this cycle
-        rather than blocking the GUI or contending for the serial lock.
-        """
+        """尽力轮询编码转速与 BKIN 保护状态；非阻塞。"""
         if self.ser is None or not getattr(self.ser, "is_open", False):
             self._encoder_status = None
             self._fault_status = None
@@ -1171,7 +1049,7 @@ class UpperComputer(tk.Tk):
         if (self._udp_enabled or
                 (self.waveform_window is not None and
                  getattr(self.waveform_window, "continuous", False))):
-            # Keep the waveform stream unharmed; a later poll will catch up.
+            # 保持波形流不受影响，后续轮询会补上。
             return
         # 一次 ENC,INFO + FAULT,INFO 在链路上最长等 0.3 s。这段时间放在 Tk
         # 主线程就是可见掉帧，所以事务整体交给后台线程，结果再回主线程应用。
@@ -1269,7 +1147,7 @@ class UpperComputer(tk.Tk):
         return (latched, bkin_active, count, discharging, last_ms, debounce_ms, now_ms)
 
     def _log_fault_event(self, text: str):
-        """Rate-limited fault banner so a repeating fault cannot flood the log."""
+        """故障横幅限频，避免重复故障刷屏。"""
         now = time.monotonic()
         if text != self._last_fault_banner or (now - self._last_fault_notice) > 2.0:
             self.log("[FAULT] " + text)
@@ -1277,7 +1155,7 @@ class UpperComputer(tk.Tk):
             self._last_fault_notice = now
 
     def _handle_fault_event_line(self, line: str):
-        """React immediately to unsolicited FAULT,BKIN / RELEASED events."""
+        """立即响应主动上报的 FAULT,BKIN / RELEASED 事件。"""
         if line == "FAULT,BKIN" or line.startswith("FAULT,DETAIL,"):
             self._log_fault_event("检测到 BKIN 硬件保护动作，输出已封锁。")
             self.after(80, self._poll_protection_status)
@@ -1286,7 +1164,7 @@ class UpperComputer(tk.Tk):
             self.after(80, self._poll_protection_status)
 
     def _render_motor_status(self):
-        """Copy the thread-safe snapshots into Tk variables on the GUI thread."""
+        """在 GUI 线程把线程安全快照写入 Tk 变量。"""
         if not hasattr(self, "motor_rpm_var"):
             return
         enc = self._encoder_status
@@ -1361,9 +1239,8 @@ class UpperComputer(tk.Tk):
                 self.live_state_var.set("串口链路已中断；正在后台自动重连……")
             else:
                 snapshot = self._latest_telemetry
-                # Stale telemetry must not park the status strip on a passive
-                # "waiting" line and leave the link completely idle. Fall through
-                # to the STATE,GET poll below so the panel stays live.
+                # 过期遥测不能让状态栏停在被动"等待"态并使链路完全空闲；
+                # 继续落到下面的 STATE,GET 轮询，保持面板实时刷新。
                 # 判定阈值必须大于固件在重载流下的遥测周期（100 ms）留出
                 # 抖动余量，否则每次载波突发都会闪一条"延迟"提示。这里的
                 # 阈值只用于决定"还画不画这一帧"，不是故障判据。
@@ -1393,9 +1270,7 @@ class UpperComputer(tk.Tk):
                 else:
                     wave_active = (self.waveform_window is not None and
                                    getattr(self.waveform_window, "continuous", False))
-                    # A dead VOFA stream must not disable the passive fallback:
-                    # waveform/UDP consumers need the numeric strip too, and the
-                    # only way to recover it without a restart is STATE,GET.
+                    # 失效的 VOFA 流不得禁用被动兜底；无需重启恢复它的唯一途径是 STATE,GET。
                     if self._udp_enabled or wave_active:
                         self.live_state_var.set("串口已连接；等待数值遥测，正在后台补取状态。")
                     # 句柄 open 不等于握手完成：HELLO/INIT 期间
@@ -1413,11 +1288,9 @@ class UpperComputer(tk.Tk):
                     # 主线程在数值真正断流时补一次重订阅，把这条路径补齐。
                     if time.monotonic() - getattr(self, "_last_vofa_telemetry_time", 0.0) > 3.0:
                         self.refresh_telemetry_subscription(reason="数值遥测中断")
-                    # STATE,GET is matched by the existing protocol dispatcher.
-                    # Never block the GUI waiting for a transaction the
-                    # background connect/config worker may hold for several
-                    # seconds: try the lock without waiting and simply skip
-                    # this poll when the link is busy.
+                    # STATE,GET 由现有协议分发器匹配。不能为等待后台连接/配置
+                    # 工作线程可能持有数秒的事务而阻塞 GUI：非阻塞取锁，链路忙时
+                    # 直接跳过本次轮询。
                     # 一次 STATE,GET 最坏要等 0.12 s，放在 Tk 主线程就是可见
                     # 掉帧；事务交给后台线程，解析与显示回到主线程执行。
                     if not self._control_pending:
@@ -1495,10 +1368,7 @@ class UpperComputer(tk.Tk):
             vbus = int(fields[10]) / 1000.0
             temp_c = ntc_temperature_c(float(fields[11]))
             temperature = format_temperature(temp_c)
-            # Keep the strip/speed model alive when VOFA rows stop arriving.
-            # This is a display fallback only: it must NOT touch
-            # _last_vofa_telemetry_time, otherwise the re-subscribe watchdog
-            # would believe the numeric stream recovered.
+            # VOFA 行停止时保持数值条/速度模型存活；这只是显示兜底，不得触碰重订阅时间戳。
             self._latest_telemetry = (
                 (freq_hz, ratio, mode_id, waveform_id, carrier_hz,
                  currents[0], currents[1], currents[2], vbus, temp_c),
@@ -1516,7 +1386,7 @@ class UpperComputer(tk.Tk):
             self.live_state_var.set("串口已连接；状态帧无法解析，等待下一帧实时参数。")
 
     def set_frequency(self):
-        """Set the requested fundamental frequency on the connected controller."""
+        """设置连接控制器的基波频率。"""
         if not self._require_serial():
             return
         try:
@@ -1534,7 +1404,7 @@ class UpperComputer(tk.Tk):
             self._report_serial_error("设置频率失败", exc)
 
     def stop_output(self):
-        """Stop output and synchronize the displayed frequency to zero if accepted."""
+        """停止输出，并在接受时把显示频率同步到零。"""
         if not self._require_serial():
             return
         try:
@@ -1555,7 +1425,7 @@ class UpperComputer(tk.Tk):
         return labels.get(int(notch), f"级位{notch}")
 
     def _speed_slope_kmh_per_hz(self):
-        """Linear train-speed coefficient used to convert d(f)/dt to equivalent acceleration."""
+        """把 d(f)/dt 换算为等效加速度的线性车速系数。"""
         args = (
             int(self.speed_pole_count_var.get().strip()),
             float(self.speed_slip_percent_var.get().strip()),
@@ -1571,12 +1441,11 @@ class UpperComputer(tk.Tk):
         return slope
 
     def _build_handle_rate_tab(self):
-        """Configure the coast ratio ramp and each handle position's slew rate."""
+        """配置惰行调制比斜坡与各手柄位变化率。"""
         page = ttk.Frame(self.notebook, padding=5)
         self.notebook.add(page, text="手柄级位 / 加速度")
 
-        # Coast affects modulation ratio only, so keep its controls just above the
-        # per-notch acceleration table rather than on a separate, tall tab.
+        # 惰行只影响调制比，故其控件放在逐挡加速度表上方。
         ratio_ramp_frame = ttk.LabelFrame(page, text="滑行挡调制比升降斜坡", padding=(5, 3))
         ratio_ramp_frame.pack(fill="x", padx=2, pady=(0, 4))
         ttk.Label(ratio_ramp_frame, text="调制比下降速度 (/s)").grid(
@@ -1604,14 +1473,10 @@ class UpperComputer(tk.Tk):
         )
         notch_hint.pack(anchor="w", padx=3, pady=(0, 4))
         self._wrap_labels.append((notch_hint, 80))
-        # Keep every notch editable even on a short display; the table itself scrolls.
-        # The table is taller than the notebook viewport, so place it in a vertical
-        # scroller instead of silently clipping the lower braking/traction levels.
+        # 短屏也保持每个挡位可编辑，表格放入垂直滚动容器而非静默裁切。
         scroll_area = ttk.Frame(page)
         scroll_area.pack(fill="both", expand=True, pady=(0, 2))
-        # Do not let the embedded 16-row table force the scroll container to its
-        # full natural height; otherwise lower action buttons can be pushed outside
-        # the notebook viewport on short screens.
+        # 不让内嵌 16 行表把滚动容器撑到完整自然高度，否则短屏上底部按钮会被挤出视口。
         scroll_area.pack_propagate(False)
         table_canvas = tk.Canvas(scroll_area, highlightthickness=0, borderwidth=0)
         table_scrollbar = ttk.Scrollbar(scroll_area, orient="vertical", command=table_canvas.yview)
@@ -1641,10 +1506,7 @@ class UpperComputer(tk.Tk):
             ttk.Label(table, text=title, font=("TkDefaultFont", 9, "bold")).grid(
                 row=0, column=col, padx=5, pady=(2, 4), sticky="w")
 
-        # Initial profile is only a starting point; every active position is
-        # independently editable below. No separate P5/B1/emergency bases exist.
-        # Values are persisted in the embedded Python settings module;
-        # no sidecar JSON file is required.
+        # 初始配置仅是起点；每个有效挡位独立可编辑，数值保存在内嵌设置模块。
         defaults = dict(DEFAULT_NOTCH_FREQUENCY_RATES)
         saved_rates = self._ui_settings.get("notch_frequency_rates", {})
         initial_rates = {}
@@ -1660,8 +1522,7 @@ class UpperComputer(tk.Tk):
                     initial_rates[notch] = defaults.get(notch, 0.0)
         else:
             initial_rates = defaults.copy()
-        # Coast controls only the modulation-ratio ramp. The fundamental frequency
-        # and its equivalent acceleration are fixed at zero in that handle position.
+        # 惰行只控制调制比斜坡；该手柄位的基波频率固定为零。
         initial_rates[9] = 0.0
 
         self.notch_rate_vars = {}
@@ -1683,7 +1544,7 @@ class UpperComputer(tk.Tk):
             self.notch_rate_entries[notch] = rate_entry
             self.notch_accel_entries[notch] = accel_entry
             if notch == 9:
-                # Coast controls the ratio ramp; its fundamental frequency intentionally holds.
+                # 惰行只控制调制比斜坡；其基波频率有意保持。
                 rate_entry.configure(state="readonly")
                 accel_entry.configure(state="readonly")
             else:
@@ -1754,7 +1615,7 @@ class UpperComputer(tk.Tk):
                 if not math.isfinite(rate) or abs(rate) > 2000.0:
                     raise ValueError(f"{self._notch_label(notch)} 的频率变化率必须在 -2000～2000 Hz/s。")
                 values[notch] = rate
-            # The glide position must not alter the requested fundamental frequency.
+            # 滑行位不得改变请求的基波频率。
             values[9] = 0.0
             self.notch_rate_vars[9].set("0.000")
             self._sync_accel_from_rate(9)
@@ -1768,7 +1629,7 @@ class UpperComputer(tk.Tk):
             messagebox.showerror("级位参数无效", str(exc), parent=self)
 
     def _build_direction_tab(self):
-        # Direction control is embedded beside the traction lever on the same tab.
+        # 方向控件嵌入牵引手柄同标签页。
         return
 
     def on_direction_change(self, reverse):
@@ -1819,9 +1680,9 @@ class UpperComputer(tk.Tk):
         except Exception as exc:
             self._report_serial_error("查询方向失败", exc)
 
-    # ---- live GAIN control (no apply button) --------------------------------
+    # 实时 GAIN 控制（无应用按钮）
     def _set_gain_display(self, number):
-        """Programmatic echo (handshake / readback / successful write)."""
+        """程序化回显（握手/回读/写成功）。"""
         self._gain_ui_syncing = True
         try:
             self.gain_var.set(number)
@@ -1854,8 +1715,7 @@ class UpperComputer(tk.Tk):
             return
         if not 0.0 <= number <= 2.0:
             return
-        # Only sync the slider and status: rewriting the entry here would fight
-        # the user's cursor while they are still typing (e.g. "1." -> "1.5").
+        # 仅同步滑条与状态：此处改写输入框会与用户光标冲突。
         self._gain_ui_syncing = True
         try:
             self.gain_var.set(number)
@@ -1865,7 +1725,7 @@ class UpperComputer(tk.Tk):
         self._queue_gain(number, delay_ms=250)
 
     def _queue_gain(self, number, delay_ms=120):
-        """Debounce live edits; only the newest value reaches the serial link."""
+        """实时编辑防抖；仅最新值下发串口。"""
         self._gain_pending = min(2.0, max(0.0, float(number)))
         if self._gain_after_id is not None:
             try:
@@ -1895,12 +1755,10 @@ class UpperComputer(tk.Tk):
         self._save_ui_settings()
 
     def send_gain(self, gain=None):
-        """Single serial entry point for GAIN. The UI applies it live; the
-        former '应用倍率' button is gone. gain=None keeps the old entry-based
-        behaviour for any external caller."""
+        """GAIN 的唯一串口入口；界面实时生效，原"应用倍率"按钮已移除。
+        gain=None 保留旧的输入框语义，供外部调用方使用。"""
         if self.ser is None or not getattr(self.ser, "is_open", False):
-            # Offline: keep the local value and persist it, without raising a
-            # disconnect popup on every slider move.
+            # 离线时保留本地值并持久化，不在每次滑条移动时弹断连提示。
             self._queue_gain_save()
             return
         try:
@@ -1929,10 +1787,10 @@ class UpperComputer(tk.Tk):
         self.send_drive(self._last_drive_notch)
 
     def _lever_rate_x10(self, notch):
-        """Return the configured signed frequency slew rate in 0.1 Hz/s units."""
+        """返回配置的有符号频率变化率，单位 0.1 Hz/s。"""
         notch = max(0, min(15, int(notch)))
         if notch == 9:
-            return 0  # Coast changes modulation ratio, not the fundamental-frequency target.
+            return 0  # 滑行只改变调制比，不改变基频目标值
         rate_hz_s = float(self.notch_rate_values.get(notch, 0.0))
         if not math.isfinite(rate_hz_s) or abs(rate_hz_s) > 2000.0:
             raise ValueError(f"{self._notch_label(notch)} 的频率变化率必须在 -2000～2000 Hz/s。")
@@ -1963,7 +1821,7 @@ class UpperComputer(tk.Tk):
             self._report_serial_error("手柄频率控制失败", exc)
 
     def send_ratio_ramp_rates(self):
-        """Apply coast-down and post-coast modulation-ratio recovery rates."""
+        """应用惰行与惰行后调制比恢复速率。"""
         if not self._require_serial():
             return
         try:
@@ -1985,12 +1843,7 @@ class UpperComputer(tk.Tk):
             self._report_serial_error("调制比速度设置失败", exc)
 
     def _load_offline_poly_model(self):
-        """Seed the switch-angle metadata straight from poly_model.c / .h.
-
-        Runs before a board is connected so the editors already show the right
-        modulation shape. Once connected, STRATEGY,CATALOG (which the firmware
-        builds from the very same tables) takes over.
-        """
+        """从 poly_model.c/.h 载入开关角元数据。"""
         try:
             from poly_model_reader import load_switchangle_banks, describe_bank
         except ImportError:
@@ -2003,11 +1856,11 @@ class UpperComputer(tk.Tk):
             if banks and apply_poly_model_banks(banks):
                 self.log("[INFO] 已从 Core/Src/poly_model.c 读取开关角模型：" +
                          "；".join(describe_bank(bank) for bank in banks))
-        except Exception as exc:  # offline convenience only, never fatal
+        except Exception as exc:  # 仅用于离线显示，失败不致命
             self.log(f"[WARN] 未能读取 poly_model：{exc}")
 
     def vofa_interval_ms(self) -> int:
-        """Telemetry period selected in the toolbar, clamped to the firmware range."""
+        """工具栏选择的遥测周期，钳制到固件范围。"""
         try:
             value = int(self.vofa_interval_var.get())
         except (AttributeError, TypeError, ValueError):
@@ -2015,12 +1868,7 @@ class UpperComputer(tk.Tk):
         return max(VOFA_INTERVAL_MIN_MS, min(VOFA_INTERVAL_MAX_MS, value))
 
     def _vofa_send(self, enable: bool) -> tuple:
-        """Send VOFA,<0|1>[,<ms>] and return (enabled, interval_ms|None).
-
-        The optional rate field is only understood by current firmware. If the
-        reply is a VOFA format error the two-field legacy form is retried, so a
-        host update can never leave telemetry dead against older firmware.
-        """
+        """发送 VOFA,<0|1>[,<ms>]，返回使能与间隔。"""
         interval = self.vofa_interval_ms()
         response = self.send_one(f"VOFA,{1 if enable else 0},{interval}", timeout=1.5)
         if response.startswith("ERR,VOFA"):
@@ -2048,7 +1896,7 @@ class UpperComputer(tk.Tk):
             pass
 
     def _sync_vofa_state(self):
-        """Recover the telemetry state after (re)connecting: VOFA,GET."""
+        """重连后恢复遥测状态：VOFA,GET。"""
         self._udp_enabled = False
         interval = None
         try:
@@ -2064,8 +1912,7 @@ class UpperComputer(tk.Tk):
                                    min(VOFA_INTERVAL_MAX_MS, int(float(parts[2]))))
             except (IndexError, ValueError, tk.TclError):
                 self._udp_enabled = False
-        # Widget refresh runs on the GUI thread even when this is reached from
-        # the connect worker.
+        # 控件刷新在 GUI 线程执行，即使由连接工作线程触发。
         self._ui_on_main(self._apply_vofa_state_ui, interval)
 
     def _apply_vofa_state_ui(self, interval):
@@ -2077,16 +1924,7 @@ class UpperComputer(tk.Tk):
         self._update_vofa_button()
 
     def refresh_telemetry_subscription(self, reason="", force=False, interval=None):
-        """Re-arm the firmware VOFA stream without ever blocking Tk.
-
-        ``_udp_enabled`` only controls the local UDP mirror. It used to be
-        treated as proof that the firmware was still sending, so a board reset
-        or another VOFA consumer left the numeric panels blank while the
-        button still read ``VOFA+ 停止``. This worker asks the firmware every
-        time and re-enables the stream when needed. The serial transaction lock
-        is taken non-blocking: a busy link simply schedules a retry instead of
-        freezing the GUI for two timeouts.
-        """
+        """后台重订阅固件 VOFA 流，不阻塞 Tk 主线程；事务锁非阻塞获取，链路忙时排重试。"""
         if getattr(self, "_telemetry_subscribe_busy", False):
             return
         if self.ser is None or not getattr(self.ser, "is_open", False):
@@ -2097,8 +1935,7 @@ class UpperComputer(tk.Tk):
         if not force and now < getattr(self, "_telemetry_subscribe_retry_at", 0.0):
             return
         self._telemetry_subscribe_busy = True
-        # Read the Tk variable before the worker exists: Tk must never be
-        # touched from the serial worker thread.
+        # 在创建工作线程前读取 Tk 变量：串口工作线程绝不可触碰 Tk。
         if interval is None:
             interval = self.vofa_interval_ms()
 
@@ -2128,8 +1965,8 @@ class UpperComputer(tk.Tk):
                 done()
 
         def worker():
-            # RLock is thread-affine: acquire AND release in this worker, never
-            # in the caller. Taking it non-blocking keeps Tk responsive.
+            # RLock 线程相关：获取与释放必须都在本工作线程，不能放到调用方；
+            # 非阻塞取锁使 Tk 保持响应。
             if not self._serial_transaction_lock.acquire(blocking=False):
                 finish("", "", quiet=True, retry_delay=0.4)
                 return
@@ -2158,17 +1995,17 @@ class UpperComputer(tk.Tk):
             self._telemetry_subscribe_retry_at = now + 0.4
 
     def _sync_carrier_lock_state(self):
-        """The integer-ratio carrier lock has been removed: carrier is free."""
+        """整数载波比锁定已移除，载波自由运行。"""
         return
 
     def on_vofa_interval_changed(self):
-        """Re-send the rate while the stream is running so it takes effect at once."""
+        """流运行中重发速率，立即生效。"""
         interval = self.vofa_interval_ms()
         self._pending_vofa_interval = interval
         self._ui_settings["vofa_interval_ms"] = interval
         self._save_ui_settings()
         if not getattr(self, "_udp_enabled", False):
-            return          # applied the next time the stream is started
+            return          # 下次启动流时生效
         if not self._require_serial():
             return
         try:
@@ -2188,10 +2025,7 @@ class UpperComputer(tk.Tk):
             current_open = (self.current_waveform_window is not None and
                             self.current_waveform_window.winfo_exists())
             if self._udp_enabled:
-                # UDP forwarding is NOT the firmware subscription. Turning the
-                # mirror off must not send VOFA,0 while a scope is consuming
-                # the same numeric rows; that used to blank the strip even
-                # though the button said telemetry was still available.
+                # UDP 转发不是固件订阅；关闭镜像时不得发送 VOFA,0 而清空数值条。
                 if wave_open or current_open:
                     self._udp_enabled = False
                     if wave_open:
@@ -2222,7 +2056,7 @@ class UpperComputer(tk.Tk):
         self.waveform_window = WaveformWindow(self)
 
     def open_current_waveform_window(self):
-        """Open the four-lane Iu/Iv/Iw + Vdc scope (one instance at a time)."""
+        """打开 Iu/Iv/Iw + Vdc 四通道示波器（单实例）。"""
         if (self.current_waveform_window is not None
                 and self.current_waveform_window.winfo_exists()):
             self.current_waveform_window.lift()
@@ -2231,7 +2065,7 @@ class UpperComputer(tk.Tk):
         self.current_waveform_window = CurrentWaveformWindow(self)
 
     def open_flux_window(self):
-        """Open the stator flux-linkage (α-β locus) window for any modulation."""
+        """打开任意调制方式的定子磁链（α-β 轨迹）窗口。"""
         if self.flux_window is not None and self.flux_window.winfo_exists():
             self.flux_window.lift()
             self.flux_window.focus_force()
@@ -2256,15 +2090,13 @@ class UpperComputer(tk.Tk):
         }
 
     def acquire_wave_stream(self, owner, window_ms=100):
-        """Join the shared binary stream, starting it if nobody else owns it.
+        """加入共享二进制流，无人占用时启动它。
 
-        Independent of any other window: the flux-locus window calls this
-        directly and can run with the line-voltage scope closed. ``window_ms``
-        is the caller's DISPLAY window; the firmware only accepts 0..100 for
-        this compatibility field, so it is clamped here. (Sending the flux
-        window's default 1000 ms used to make the firmware answer
-        ERR,CAPTURE,STREAM_WINDOW_RANGE, which is exactly why the flux window
-        could not start on its own and appeared to need the waveform window.)
+        与任何其他窗口无关：磁链轨迹窗口直接调用本方法，可在线电压示波器关闭时
+        独立运行。window_ms 是调用方的显示窗口；固件的兼容字段只接受 0..100，
+        因此在此钳位。（此前发送磁链窗口默认的 1000 ms 会使固件应答
+        ERR,CAPTURE,STREAM_WINDOW_RANGE，导致磁链窗口无法独立启动，看似必须
+        依赖波形窗口。）
         """
         if owner not in self._wave_stream_users:
             self._wave_stream_users.append(owner)
@@ -2277,8 +2109,7 @@ class UpperComputer(tk.Tk):
             stream_window = 100
         stream_window = max(0, min(100, stream_window))
 
-        # A stream left running by a previous session makes START answer
-        # ALREADY_ACTIVE; stop unconditionally and ignore its reply.
+        # 上一会话遗留的流会使 START 应答 ALREADY_ACTIVE；无条件停止并忽略其应答。
         self.send_nowait("CAPTURE,STREAM,STOP")
         time.sleep(0.02)
         response = self.send_one(f"CAPTURE,STREAM,START,{stream_window}", timeout=1.2)
@@ -2297,11 +2128,11 @@ class UpperComputer(tk.Tk):
         return self._wave_stream_snapshot(True)
 
     def release_wave_stream(self, owner, *, send_command=True):
-        """Leave the shared stream; stop it only when the last user leaves."""
+        """退出共享流；仅最后使用者离开时停止。"""
         if owner in self._wave_stream_users:
             self._wave_stream_users.remove(owner)
         if self._wave_stream_users:
-            return False                      # another window still needs it
+            return False                      # 仍有其他窗口占用
         was_active = self._wave_stream_active
         self._wave_stream_active = False
         if (send_command and was_active and self.ser is not None
@@ -2313,7 +2144,7 @@ class UpperComputer(tk.Tk):
         return True
 
     def invalidate_wave_stream(self):
-        """The link dropped: a fresh connection has no active firmware stream."""
+        """链路断开：新连接没有活动的固件流。"""
         self._wave_stream_active = False
 
     def refresh_curves(self):
@@ -2580,12 +2411,7 @@ class UpperComputer(tk.Tk):
         self.log_text.configure(yscrollcommand=scrollbar.set)
 
     def _ui_on_main(self, callback, *args):
-        """Run a Tk update on the GUI thread, wherever the caller runs.
-
-        Serial work is deliberately kept off the GUI thread, so any widget or
-        Tk-variable write reached from a worker must be marshalled here;
-        touching Tk from a worker thread is what makes the window hang.
-        """
+        """在 GUI 线程执行 Tk 更新，与调用线程无关。"""
         if threading.current_thread() is getattr(self, "_main_thread", None):
             callback(*args)
             return
@@ -2600,7 +2426,7 @@ class UpperComputer(tk.Tk):
         if threading.current_thread() is getattr(self, "_main_thread", None):
             self._log_impl(text)
         else:
-            # Route widget writes through Tk's main thread from worker threads.
+            # 控件写入从工作线程经 Tk 主线程转发。
             try:
                 self.after(0, self._log_impl, text)
             except (tk.TclError, RuntimeError):
@@ -2610,9 +2436,7 @@ class UpperComputer(tk.Tk):
         try:
             self.log_text.configure(state="normal")
             self.log_text.insert("end", text + "\n")
-            # Keep the widget bounded: Text insert/reflow cost grows with the
-            # line count, so an all-day session used to get progressively
-            # slower until the window felt frozen.
+            # 保持控件有界：Text 插入/重排成本随行数增长，全天会话会越来越慢。
             line_count = int(self.log_text.index("end-1c").split(".")[0])
             if line_count > 4000:
                 self.log_text.delete("1.0", f"{line_count - 3000}.0")
@@ -2634,15 +2458,7 @@ class UpperComputer(tk.Tk):
                 pass
 
     def _show_disconnect_notice(self, detail=""):
-        """Report a link outage WITHOUT any modal dialog.
-
-        A modal messagebox runs a nested Tk event loop. The watchdog and the
-        live-state poll keep firing inside that loop, and every reconnect cycle
-        re-armed the one-shot latch, so a Bluetooth drop piled up several
-        identical windows and pinned the GUI until each one was dismissed.
-        Link outages are routine on SPP; they belong in the log and the status
-        strip, never in a dialog.
-        """
+        """报告链路中断，不使用弹窗。"""
         self._disconnect_notice_pending = False
         try:
             if not self.winfo_exists():
@@ -2657,26 +2473,18 @@ class UpperComputer(tk.Tk):
             pass
 
     def _mark_link_disconnected(self, detail=""):
-        """Record a link failure and emit the single reconnect event.
-
-        The event starts (at most) one self-limiting reconnect loop. It never
-        clears or resets any state, so no timer is needed to unstick anything.
-        """
+        """记录链路失败并发出唯一重连事件。"""
         self._link_dead = True
-        # A freshly reopened port has no firmware stream running, even though
-        # open windows still hold a reference. Let them re-acquire on recovery.
+        # 重新打开的端口上没有固件流；让已开窗口在恢复时重新获取。
         self.invalidate_wave_stream()
         if self._user_disconnected:
             return
-        # Marshal to the GUI thread: _connect_gen is only ever incremented there,
-        # which keeps the monotonic counter race-free by construction.
+        # 转发到 GUI 线程：_connect_gen 只在此递增，使单调计数天然无竞态。
         try:
             self.after(0, self._request_reconnect)
         except (tk.TclError, RuntimeError):
             pass
-        # A failed initial HELLO is reported by the connection workflow itself.
-        # Suppress reader-thread alerts until a protocol session has been
-        # established, otherwise one failed connect attempt can show two dialogs.
+        # 初次 HELLO 失败由连接流程自身报告；协议会话建立前抑制读线程告警。
         if getattr(self, "ser", None) is not None and not getattr(self, "_protocol_confirmed", False):
             return
         with self._disconnect_alert_lock:
@@ -2690,12 +2498,11 @@ class UpperComputer(tk.Tk):
             self._disconnect_notice_pending = False
 
     def _reset_disconnect_notice(self):
-        """Start a new alert episode after the serial handshake succeeds."""
+        """串口握手成功后开启新一轮告警。"""
         with self._disconnect_alert_lock:
             self._disconnect_alerted = False
             self._disconnect_notice_pending = False
-        # A fresh handshake is definitive proof of life; discard any heartbeat
-        # failures accumulated on the previous (now gone) link generation.
+        # 新握手是明确的存活证据；丢弃上一代链路累积的心跳失败。
         self._clear_probe_streak()
 
     @staticmethod
@@ -2711,11 +2518,7 @@ class UpperComputer(tk.Tk):
         return any(marker in message for marker in markers)
 
     def _report_serial_error(self, title, exc, *, warning=False):
-        """Show operation errors normally, but coalesce all outage errors.
-
-        The dialog is routed through Tk's main thread so this stays safe when
-        called from a background reconnect/connect worker.
-        """
+        """常规错误正常显示，链路类错误合并。"""
         serial_open = self.ser is not None and getattr(self.ser, "is_open", False)
         if self._link_dead or not serial_open or self._looks_like_link_failure(exc):
             self._mark_link_disconnected(f"{title}：{exc}")
@@ -2737,15 +2540,7 @@ class UpperComputer(tk.Tk):
                 pass
 
     def refresh_ports(self):
-        """Enumerate ports on a worker.
-
-        ``serial.tools.list_ports`` on Windows walks the SetupAPI device tree
-        and, with a Bluetooth virtual COM port registered, can block for
-        hundreds of milliseconds (sometimes seconds) while the BT stack answers.
-        Calling it from the GUI thread - at startup, on every 2 s port-watch tick
-        and on each scan - is what made the window freeze for no visible reason
-        while the MCU was already streaming.
-        """
+        """在工作线程枚举串口。"""
         if list_ports is None:
             self.port_combo.configure(values=[])
             self.log("缺少 pyserial。请运行：python -m pip install pyserial")
@@ -2762,7 +2557,7 @@ class UpperComputer(tk.Tk):
         self._ui_on_main(self._apply_port_list, ports, None)
 
     def _apply_port_list(self, ports, keep=None):
-        """GUI half: fill the combo, keeping the current choice when possible."""
+        """GUI 侧：填充下拉框，尽量保留当前选择。"""
         try:
             self.port_combo.configure(values=ports)
             current = self.port_var.get()
@@ -2773,17 +2568,9 @@ class UpperComputer(tk.Tk):
         except tk.TclError:
             pass
 
-    # ---------------------------------------------------------- port autoscan
+    # 端口自动扫描
     def scan_and_connect(self, announce_failure=False):
-        """Find the board among ALL existing ports and connect.
-
-        Called from three places, all of which want the same behaviour: the
-        startup scan, the toolbar button, and port auto-discovery. NOTHING here
-        touches the device tree or the wire - enumeration plus the per-port
-        HELLO handshake all happen in ``_scan_connect_worker``. Port enumeration
-        alone can block for seconds on a machine with a Bluetooth COM port, and
-        doing it here used to freeze the window on every startup.
-        """
+        """在所有现有端口中查找板卡并连接。"""
         if self.ser is not None and getattr(self.ser, "is_open", False):
             self.log("[INFO] 串口已连接，跳过自动扫描。")
             return
@@ -2809,7 +2596,7 @@ class UpperComputer(tk.Tk):
                             preferred, role="scan")
 
     def _scan_connect_worker(self, probe, announce_failure, preferred, my_gen):
-        """Enumerate ports and handshake each one; never touches Tk."""
+        """枚举端口并逐个握手，不触碰 Tk。"""
         failures = []
         try:
             try:
@@ -2819,7 +2606,7 @@ class UpperComputer(tk.Tk):
                 failures.append(f"枚举串口失败：{exc}")
                 ports = []
             if preferred and preferred in ports:
-                # Previously used port first, so a restart reconnects instantly.
+                # 优先上次用过的端口，使重启即时重连。
                 ports.remove(preferred)
                 ports.insert(0, preferred)
             self._ui_on_main(self._apply_port_list, ports, preferred or None)
@@ -2862,9 +2649,7 @@ class UpperComputer(tk.Tk):
         self.log(f"[WARN] 自动扫描没有找到设备：{detail}")
         if not announce_failure:
             return
-        # The operator explicitly asked (startup scan / button), so say so once
-        # instead of leaving a silent log line. A disconnect alert already on
-        # screen owns the message.
+        # 操作员显式请求，提示一次而非只留静默日志。
         if self._disconnect_alerted or self._disconnect_notice_pending:
             return
         messagebox.showerror(
@@ -2880,13 +2665,7 @@ class UpperComputer(tk.Tk):
             self._port_watch_after_id = None
 
     def _port_watch_tick(self):
-        """Schedule one port enumeration on a worker, then re-arm.
-
-        The enumeration itself must not run here: on Windows a registered
-        Bluetooth COM port makes ``list_ports.comports()`` block for hundreds of
-        milliseconds, and a 2 s tick doing that on the GUI thread turned into a
-        window that froze for a moment every couple of seconds.
-        """
+        """安排一次端口枚举，之后重新布防。"""
         self._port_watch_after_id = None
         try:
             if not self._port_autoscan_enabled or serial is None or list_ports is None:
@@ -2910,18 +2689,12 @@ class UpperComputer(tk.Tk):
         self._ui_on_main(self._port_watch_result, ports)
 
     def _port_watch_result(self, ports):
-        """GUI half: a NEWLY appeared port triggers one autoscan.
-
-        Never fights the operator: a manual "disconnect" and an in-flight
-        connect both suppress it, and only an ADDED port is an event - a port
-        that stays absent is not retried in a loop.
-        """
+        """GUI 侧：新出现的端口触发一次自动扫描。"""
         self._port_watch_busy = False
         if ports is None:
             return
         if not self._port_watch_primed:
-            # First pass only records the baseline, so devices present at
-            # launch are handled by the startup scan, not re-scanned here.
+            # 首轮仅记录基线，启动即存在的设备由启动扫描处理。
             self._port_watch_known = ports
             self._port_watch_primed = True
             return
@@ -2933,12 +2706,7 @@ class UpperComputer(tk.Tk):
             self.scan_and_connect()
 
     def _start_serial_reader(self, connect_gen=None):
-        """Start one reader bound to a generation, with its OWN stop signal.
-
-        Each attempt owns a private Event. A stale worker stopping its reader
-        can therefore never stop the reader of a newer attempt - the previous
-        single shared Event allowed exactly that cross-talk.
-        """
+        """启动绑定到代次、自带停止信号的读线程。"""
         stop = threading.Event()
         thread = threading.Thread(
             target=self._serial_reader_loop, args=(stop, connect_gen),
@@ -2949,8 +2717,7 @@ class UpperComputer(tk.Tk):
         return (thread, stop)
 
     def _stop_serial_reader(self, owned=None):
-        """Stop the current reader, or only ``owned`` when a worker passes its
-        private handle (so it cannot tear down a newer worker's reader)."""
+        """停止当前读线程，或仅停止工作线程传入的句柄。"""
         if owned is not None:
             thread, stop = owned
         else:
@@ -2963,11 +2730,7 @@ class UpperComputer(tk.Tk):
             self._reader_thread = None
 
     def _serial_reader_loop(self, stop, connect_gen=None):
-        """Single raw-byte reader that demultiplexes ASCII protocol lines and binary wave frames.
-
-        Self-limiting: a stale generation makes this reader exit on its own, so
-        no external cleanup (and no timer) is required to retire it.
-        """
+        """单字节读线程，分离 ASCII 协议行与二进制波形帧。"""
         while not stop.is_set():
             if connect_gen is not None and self._connect_gen != connect_gen:
                 return
@@ -2982,10 +2745,7 @@ class UpperComputer(tk.Tk):
                     continue
                 data = ser.read(min(waiting, 4096))
             except Exception as exc:
-                # A removed/disappeared USB-UART raises here. Emit one bounded
-                # disconnect event; the event (not a timer) drives reconnection.
-                # A stale reader stays silent so it cannot re-alert for a link
-                # that a newer generation now owns.
+                # 移除/消失的 USB-UART 在此抛错；发出一次有界断连事件驱动重连。
                 if (not stop.is_set()
                         and (connect_gen is None or self._connect_gen == connect_gen)):
                     self._mark_link_disconnected(f"串口读取失败：{exc}")
@@ -2995,19 +2755,11 @@ class UpperComputer(tk.Tk):
                 self._process_serial_bytes(data)
 
     def _process_serial_bytes(self, data: bytes):
-        """Decode VESC frames only.
-
-        COMM_PRINT carries command replies / telemetry text; COMM_CUSTOM_APP_DATA
-        carries the A5 5A waveform record. No raw ASCII or compact byte reaches
-        this point any more, so parsing can be a single byte-wise stream decoder
-        that tolerates split and coalesced serial reads.
-        """
+        """仅解码 VESC 帧。"""
         if not data:
             return
         self._last_rx_byte_time = time.monotonic()
-        # Real inbound traffic is proof of life: cancel any pending heartbeat
-        # failure streak so a recovered link never gets declared dead by stale
-        # probe failures.
+        # 真实入站流量即存活证据：清零待处理心跳失败计数。
         self._clear_probe_streak()
         frames = self._vesc_parser.feed(data)
 
@@ -3031,8 +2783,7 @@ class UpperComputer(tk.Tk):
                 events.append(("binary", inner[:size]))
                 events.append(("packet", packet))
 
-        # Dispatch only after decoding, so a subscriber cannot re-enter the
-        # parser while it indexes frame data.
+        # 解码后再分发，防止订阅者在解析器索引帧数据时重入。
         for kind, item in events:
             if kind == "line":
                 self._handle_received_line(item)
@@ -3078,15 +2829,15 @@ class UpperComputer(tk.Tk):
                     self.log(f"[WARN] 波形帧订阅者异常：{exc}")
 
     def describe_mode_id(self, mode_id: int) -> str:
-        """Format live modulation strategy; the concrete CHM bank name is read from firmware."""
+        """格式化实时调制策略；CHM bank 名从固件读取。"""
         generic_names = {
             0: "异步调制（ASYNC）",
             1: "同步调制（SYNC）",
             2: "开关角调制（CHM）",
             # 方波只显示「方波」字眼，不带英文标注。
             3: "方波",
-            # CASCADE is 4 in the internal enum; 255 is the textual PARAM,CASCADE
-            # marker. Accept both so a strategy row can never show "未知策略".
+            # CASCADE 内部枚举值为 4，255 是文本应答 PARAM,CASCADE 的标记；
+            # 两者都接受，避免策略行显示"未知策略"。
             4: "级联调制（CASCADE）",
             # DTC 无载波，改为显示具体磁链轨迹形状（六边形/十八边形/…）。
             5: f"DTC（{self._dtc_flux_type_label()}）",
@@ -3101,49 +2852,22 @@ class UpperComputer(tk.Tk):
         return generic_names.get(mode_id, f"未知策略（ID {mode_id}）")
 
     def _dtc_flux_type_label(self) -> str:
-        """从当前 DTC 策略段的几何设置推导磁链轨迹形状，用于主界面显示。
-
-        固件 DTC 实际只跑 12c+6 内折多边形族或 AUTO 自适应；圆形磁链是上位机
-        预览的另一种轨迹，不进固件。因此这里只给出六边形/十八边形等具体形状，
-        避免把预览用的圆形误当成设备实际磁链。
-        """
+        """从当前 DTC 策略段的边数推导磁链轨迹形状，用于主界面显示。"""
         editors = list(getattr(self, "editors", [])) + list(getattr(self, "decel_editors", []))
         for editor in editors:
             try:
                 mode_var = getattr(editor, "mode_var", None)
                 if mode_var is None or mode_var.get() != "磁链滞环（DTC）":
                     continue
-                geom = editor.dtc_geometry_mode.get()
                 edges_text = (editor.dtc_edges.get() or "").strip().upper()
             except (AttributeError, tk.TclError):
                 continue
-            if geom == "自动(18Hz 切换 6/18 边)":
-                return "自适应磁链(六/十八边)"
-            if geom == "频率自适应(12c+6)":
-                return "频率自适应磁链"
-            # 固定边数：按边数给出具体形状。
-            if edges_text in ("", "AUTO", "0"):
-                return "自适应磁链"
-            try:
-                edges = int(edges_text)
-            except ValueError:
-                return "自适应磁链"
-            if edges == 6:
+            if edges_text in ("圆", "圆形", "CIRCLE"):
+                return "圆形磁链"
+            if edges_text == "6":
                 return "六边形磁链"
-            if edges == 18:
-                return "十八边形磁链"
-            if edges == 30:
-                return "三十边形磁链"
-            if edges == 42:
-                return "四十二边形磁链"
-            if edges == 54:
-                return "五十四边形磁链"
-            if edges == 66:
-                return "六十六边形磁链"
-            if edges > 6 and (edges - 6) % 12 == 0:
-                return f"{edges}边形磁链"
-            return f"{edges}边形磁链"
-        # 没有 DTC 策略段时退回到固件默认（十八边）。
+            # 其余（18/AUTO/旧高边数/无效值）按十八边形显示。
+            return "十八边形磁链"
         return "十八边形磁链"
 
     def _carrier_display_segment(self, mode_id, waveform, fundamental_hz, carrier_hz, raw_carrier_param=None):
@@ -3175,7 +2899,7 @@ class UpperComputer(tk.Tk):
         return f" 参考波形 {waveform} | 载波比 {ratio_text}分频 |"
 
     def _strategy_bank_variables(self):
-        """Yield all editor StringVars whose values refer to a firmware bank ID."""
+        """产出引用固件 bank ID 的编辑器 StringVar。"""
         for editor in list(getattr(self, "editors", [])) + list(getattr(self, "decel_editors", [])):
             if hasattr(editor, "bank"):
                 yield editor.bank
@@ -3184,7 +2908,7 @@ class UpperComputer(tk.Tk):
                     yield tier.bank
 
     def _apply_firmware_strategy_catalog(self, response: str) -> bool:
-        """Populate CHM strategy names from STRATEGY,CATALOG firmware response."""
+        """从 STRATEGY,CATALOG 应答填充 CHM 策略名。"""
         fields = (response or "").split(",")
         if len(fields) < 3 or fields[:2] != ["STRATEGY", "CATALOG"]:
             return False
@@ -3194,9 +2918,7 @@ class UpperComputer(tk.Tk):
             if count < 1 or len(rest) % count != 0:
                 return False
             per_bank = len(rest) // count
-            # Current firmware reports id,a_num,seg_num.  Strategy names are
-            # resolved from the local poly_model.h/.c parser, not duplicated in
-            # main.c.  Accept the two older catalog layouts for compatibility.
+            # 当前固件上报 id,a_num,seg_num；策略名从本地 poly_model.h/.c 解析，兼容两种较旧目录布局。
             if per_bank not in (2, 3, 4):
                 return False
             entries = []
@@ -3204,8 +2926,7 @@ class UpperComputer(tk.Tk):
                 base = i * per_bank
                 bank_id = int(rest[base])
                 if per_bank == 3:
-                    # CP/EP computed banks have no local poly_model entry;
-                    # resolve their names from the shared computed catalog.
+                    # CP/EP 计算得到的 bank 无本地 poly_model 条目；从共享计算目录解析其名称。
                     name = (BANK_FROM_ID.get(bank_id)
                             or computed_bank_name(bank_id)
                             or f"固件策略 ID {bank_id}")
@@ -3217,7 +2938,7 @@ class UpperComputer(tk.Tk):
                 else:
                     entries.append((bank_id, rest[base + 1]))
             bank_vars = list(self._strategy_bank_variables())
-            # Preserve current selected numeric IDs while the human-readable names change.
+            # 名称变化时保留当前选中的数字 ID。
             old_ids = [ALT_BANK_TO_ID.get(var.get(), 65535) for var in bank_vars]
             set_firmware_bank_catalog(entries)
             self._syncing_strategies = True
@@ -3233,9 +2954,7 @@ class UpperComputer(tk.Tk):
             finally:
                 self._syncing_strategies = False
             self.refresh_curves()
-            # Report only the strategy names resolved from poly_model.h/.c.
-            # No per-cycle pulse/angle count is derived: the waveform stream
-            # records every real gate edge and anchors on electrical angle 0.
+            # 仅上报从 poly_model.h/.c 解析的策略名；波形流记录每个真实门极边沿。
             detail = ", ".join(name for _bank_id, name, *_ in entries)
             self.log("[INFO] 已从固件 poly_model 策略枚举读取开关角策略：" + detail)
             return True
@@ -3243,10 +2962,9 @@ class UpperComputer(tk.Tk):
             return False
 
     def _handle_received_line(self, line: str):
-        # Every firmware line reaches the second host unchanged.
+        # 每行固件数据原样送达第二上位机。
         self.host_bridge.broadcast(line)
-        # Unsolicited protection events must refresh the panel even when no
-        # command is waiting for a reply.
+        # 主动上报的保护事件必须刷新面板，即使没有命令在等应答。
         if line == "FAULT,BKIN" or line.startswith(("FAULT,DETAIL,", "FAULT,RELEASED,")):
             try:
                 self._handle_fault_event_line(line)
@@ -3297,22 +3015,14 @@ class UpperComputer(tk.Tk):
             except queue.Empty:
                 return
 
-    # ------------------------------------------------------------------
-    # Baud-rate selection, handshake retries and link supervision
-    # ------------------------------------------------------------------
+    # 波特率选择、握手重试与链路监视
     @staticmethod
     def _normalize_baud(text):
-        """Whitelist-only baud parsing (see protocol_utils.normalize_baud)."""
+        """仅允许白名单波特率解析。"""
         return normalize_baud(text)
 
     def _selected_baud(self):
-        """Numeric baud from the combo, or ``None`` for the auto-scan entry.
-
-        Tk variables may only be read on the GUI thread, so worker threads use
-        the last persisted rate instead. Reading ``baud_var`` from the connect
-        worker is a cross-thread Tk call, which is exactly what can hang the
-        window while a handshake is running.
-        """
+        """下拉框数值波特率，自动扫描项为 None。"""
         if threading.current_thread() is not getattr(self, "_main_thread", None):
             try:
                 return self._normalize_baud(self._ui_settings.get("baud", ""))
@@ -3321,7 +3031,7 @@ class UpperComputer(tk.Tk):
         return self._normalize_baud(self.baud_var.get())
 
     def _preferred_baud(self):
-        """Last whitelisted rate that worked (persisted), else the default."""
+        """上次成功的白名单速率，否则默认值。"""
         try:
             candidate = self._normalize_baud(self._ui_settings.get("baud", BAUD_DEFAULT))
         except ValueError:
@@ -3333,25 +3043,16 @@ class UpperComputer(tk.Tk):
         return default
 
     def _candidate_bauds(self):
-        """One rate only for every automatic path: no escalation ladder.
-
-        Previously this returned 9600...921600; when the real-time waveform
-        stream saturated the link, the reconnect watchdog walked that list and
-        could silently settle on 921600. Automatic connects/reconnects now use
-        exactly the rate the operator chose in the combo - which may be 921600
-        if they set it by hand - or the 115200 default. The program itself
-        never raises the rate; choosing a higher one is a manual action.
-        """
+        """所有自动路径只用一个速率，不逐级升档。"""
         selected = self._selected_baud()
         if selected is None:
             return [int(BAUD_DEFAULT)]
         return [selected]
 
     def _retry_settings(self):
-        """(attempts, interval_seconds) from the toolbar controls."""
+        """从工具栏控件读取（次数、间隔秒）。"""
         if threading.current_thread() is not getattr(self, "_main_thread", None):
-            # Worker threads must not read Tk variables; use the snapshot the
-            # GUI thread left behind (defaults on the very first connect).
+            # 工作线程不得读 Tk 变量；使用 GUI 线程留下的快照。
             try:
                 attempts = int(self._ui_settings.get("retry_attempts", 3))
             except (TypeError, ValueError):
@@ -3372,18 +3073,13 @@ class UpperComputer(tk.Tk):
         except (ValueError, TypeError, tk.TclError):
             interval = 0.4
         settings = (max(1, min(20, attempts)), max(0.0, min(5.0, interval)))
-        # Snapshot for worker threads, which cannot read the Tk variables.
+        # 供工作线程使用的快照，它们无法读取 Tk 变量。
         self._ui_settings["retry_attempts"] = settings[0]
         self._ui_settings["retry_interval"] = settings[1]
         return settings
 
     def _sleep_with_pump(self, seconds: float):
-        """Short wait; pumps Tk only when called from the GUI thread.
-
-        The connect/reconnect workers call this too, and Tk must never be
-        pumped from a background thread - doing so froze the window during
-        retry waits.
-        """
+        """短暂等待；仅 GUI 线程调用时泵 Tk。"""
         deadline = time.monotonic() + max(0.0, seconds)
         on_main = threading.current_thread() is getattr(self, "_main_thread", None)
         while time.monotonic() < deadline:
@@ -3395,10 +3091,7 @@ class UpperComputer(tk.Tk):
             time.sleep(min(0.05, max(0.0, deadline - time.monotonic())))
 
     def _remember_baud(self, baud: int):
-        # Just records the rate that was actually established. It must not
-        # invent a rate: automatic paths always use _candidate_bauds(), which
-        # never escalates, so a value above the default can only come from an
-        # explicit operator selection.
+        # 仅记录实际建立的速率，不得臆造；高于默认的值只能来自显式选择。
         self._ui_settings["baud"] = str(baud)
         self._save_ui_settings()
         if threading.current_thread() is getattr(self, "_main_thread", None):
@@ -3411,13 +3104,7 @@ class UpperComputer(tk.Tk):
 
     def _connect_with_retries(self, port: str, bauds=None, attempts=None,
                               interval=None, quick=None, connect_gen=None):
-        """Handshake ``port`` across candidate baud rates with N retries each.
-
-        ``quick`` shortens the HELLO timeout so a broad scan stays responsive.
-        ``connect_gen`` is the generation id of the owning worker; when a newer
-        connect request supersedes it, the handshake raises _ConnectSuperseded.
-        Returns (ok, failure_detail).
-        """
+        """在各候选波特率上与 port 握手，每个 N 次重试。"""
         if bauds is None:
             bauds = self._candidate_bauds()
         ui_attempts, ui_interval = self._retry_settings()
@@ -3426,9 +3113,7 @@ class UpperComputer(tk.Tk):
         if interval is None:
             interval = ui_interval
 
-        # For Bluetooth SPP, the retry loop inside _connect_port_and_handshake
-        # already waits on one open COM handle. Do not cycle through baud rates
-        # or close/reopen the virtual COM port after a transient RFCOMM delay.
+        # 蓝牙 SPP 下重试循环已在同一 COM 句柄等待；短暂 RFCOMM 延迟后不要切换波特率或重开串口。
         if self._port_uses_bluetooth_spp(port):
             if not bauds:
                 selected = self._selected_baud()
@@ -3462,13 +3147,7 @@ class UpperComputer(tk.Tk):
         return False, "\n".join(failures[-8:])
 
     def _close_link_keep_state(self, connect_gen=None):
-        """Tear down the port without touching strategy/UI state.
-
-        A background reconnect loop passes its generation: if a newer request
-        took over while this worker was between checkpoints, it must not close
-        that worker's port or stop that worker's reader. GUI-thread teardown
-        (baud switch, user disconnect, shutdown) passes None and owns the link.
-        """
+        """释放端口，不触碰策略/UI 状态。"""
         if connect_gen is not None and self._connect_gen != connect_gen:
             return
         owned = (self._reader_thread, self._reader_stop)
@@ -3490,7 +3169,7 @@ class UpperComputer(tk.Tk):
         self._set_connect_button_text("连接")
 
     def apply_baudrate(self):
-        """Switch the link (MCU + PC) to the rate selected in the combo."""
+        """把 MCU 与 PC 链路切换到下拉框选定速率。"""
         try:
             target = self._selected_baud()
         except ValueError as exc:
@@ -3505,14 +3184,12 @@ class UpperComputer(tk.Tk):
             self._remember_baud(target)
             self.log(f"[INFO] 波特率设为 {target}，下次连接时生效")
             return
-        # Only this button handler may change the link rate. Any other caller
-        # is an automatic path and is rejected by the guard below.
+        # 仅本按钮处理器可改变链路速率；其他调用者属自动路径，被守卫拒绝。
         self._switch_link_baudrate(target, user_requested=True)
 
     def _switch_link_baudrate(self, target: int, *, user_requested: bool = False):
-        # The ONLY path allowed to send BAUD,<rate> is the operator's 切换
-        # button. Starting the real-time waveform display, VOFA telemetry, a
-        # reconnect or a link watchdog must never change the rate on its own.
+        # 唯一允许发送 BAUD,<rate> 的路径是操作员点击"切换"按钮；启动实时
+        # 波形显示、VOFA 遥测、重连或链路看门狗都不得自行改变波特率。
         if not user_requested:
             return
         port = getattr(self, "_active_connect_port", "") or self.port_var.get().strip()
@@ -3526,7 +3203,7 @@ class UpperComputer(tk.Tk):
             self.log(f"[INFO] 当前已经是 {target}")
             return
         self.log(f"[INFO] 请求单片机把波特率从 {previous} 切到 {target}")
-        # Stop best-effort streams first; binary frames would be torn in half.
+        # 先停止尽力型流，否则二进制帧会被拦腰截断。
         for stopper in ("CAPTURE,STREAM,STOP", "VOFA,0"):
             try:
                 self.send_one(stopper, timeout=0.4, log_io=False)
@@ -3540,9 +3217,7 @@ class UpperComputer(tk.Tk):
             return
         if not reply.startswith("OK,BAUD"):
             reason = reply or "单片机没有应答 BAUD 命令，需要升级到支持 BAUD 指令的固件。"
-            # An empty response can coincide with the reader thread detecting
-            # unplugged hardware. Route it through the same disconnect latch
-            # so this command cannot create a second dialog for that outage.
+            # 空应答可能与读线程检测到硬件拔出同时发生；经同一断连闩锁处理。
             if not reply:
                 self._report_serial_error("切换波特率失败", RuntimeError(reason))
             else:
@@ -3550,7 +3225,7 @@ class UpperComputer(tk.Tk):
             return
 
         self._close_link_keep_state()
-        self._sleep_with_pump(0.15)  # MCU applies the change once its TX is idle
+        self._sleep_with_pump(0.15)  # MCU 在发送空闲后应用该变更
         ok, detail = self._connect_port_and_handshake(port, target)
         tries = 1
         while not ok and bool(self.auto_retry_var.get()) and tries < 3:
@@ -3606,14 +3281,7 @@ class UpperComputer(tk.Tk):
             self._watchdog_after_id = None
 
     def _link_watchdog(self):
-        """Heartbeat-only link supervision.
-
-        This timer NEVER resets connection state and NEVER starts a reconnect.
-        Its sole job is detecting a *silent* RFCOMM drop (Windows keeps the
-        handle 'open'), which no other event can observe. Reconnection is driven
-        by the disconnect event itself plus a self-limiting worker loop, so no
-        timed self-heal is needed: there is no latch that could get stuck.
-        """
+        """仅心跳的链路监视。"""
         self._watchdog_after_id = None
         try:
             if not self.winfo_exists():
@@ -3623,22 +3291,19 @@ class UpperComputer(tk.Tk):
             now = time.monotonic()
             if (self.ser is not None and getattr(self.ser, "is_open", False)
                     and not self._link_dead):
-                # A quiet but healthy SPP link is normal. Never declare it dead
-                # on silence alone; a one-byte background probe decides. The
-                # probe emits a disconnect event; that event owns reconnection.
+                # 静默但健康的 SPP 链路属正常；单字节后台探测决定，探测发出断连事件。
                 self._detect_silent_disconnect(now)
         finally:
             self._schedule_link_watchdog(1500)
 
     def _detect_silent_disconnect(self, now):
-        """A quiet SPP link is not a dead link; verify with a one-byte heartbeat.
+        """安静的 SPP 链路不等于断链，用一个字节的心跳探测确认。
 
-        Windows keeps a Bluetooth SPP handle 'open' after RFCOMM drops, so
-        ``is_open`` never reports the outage - but the inverter also sends
-        nothing at all while no stream/poll is active. Judging by silence alone
-        produced a false outage every 4 s, a reconnect, a re-armed dialog latch
-        and another outage: the stacked "串口连接中断" windows. A real probe is
-        unambiguous and costs two bytes.
+        Windows 在 RFCOMM 掉线后仍把 Bluetooth SPP 句柄保持为"打开"，
+        is_open 无法反映中断；而逆变器在没有流或轮询时也不发任何数据。
+        仅凭静默判断会每 4 s 误判一次断链，触发重连、重置对话框闩锁，
+        再造成一次断链，形成堆叠的"串口连接中断"窗口。
+        实际探测结果明确，且只需两个字节。
         """
         if self.ser is None or not getattr(self.ser, "is_open", False):
             return
@@ -3646,8 +3311,7 @@ class UpperComputer(tk.Tk):
             return
         if now - self._last_rx_byte_time <= self.SILENT_DEAD_SECONDS:
             return
-        # Latch-free: an Event that must be cleared in a finally can stay set
-        # forever if the probe dies early. Thread liveness needs no cleanup.
+        # 无闩锁：必须在 finally 清除的 Event 若探测提前退出会永久置位；线程存活状态无需清理。
         probe = self._probe_thread
         if probe is not None and probe.is_alive():
             return
@@ -3656,19 +3320,12 @@ class UpperComputer(tk.Tk):
         self._probe_thread.start()
 
     def _clear_probe_streak(self):
-        """Any real traffic proves the link is alive; forget past failures."""
+        """任何真实流量证明链路存活，清零失败计数。"""
         with self._probe_lock:
             self._probe_fail_streak = 0
 
     def _note_probe_failure(self, detail: str):
-        """Count a failed probe and only declare the link dead after a streak.
-
-        Never treat one miss as an outage: a single HELLO can be lost to a
-        waveform frame draining, a parameter dump holding the transaction, or a
-        transient RFCOMM hiccup. Requiring N consecutive failures - with ANY
-        inbound byte resetting the streak - removes the false disconnects that
-        used to arrive while the board was healthy but silent.
-        """
+        """统计探测失败，连续多次才判定链路断开。"""
         with self._probe_lock:
             self._probe_fail_streak += 1
             streak = self._probe_fail_streak
@@ -3685,7 +3342,7 @@ class UpperComputer(tk.Tk):
         try:
             reply = self.send_one("HELLO", timeout=self.PROBE_TIMEOUT, log_io=False)
             if reply == PROTOCOL_HELLO:
-                # Reply already refreshed _last_rx_byte_time in the reader.
+                # 读线程中应答已刷新 _last_rx_byte_time。
                 self._last_rx_byte_time = time.monotonic()
                 self._clear_probe_streak()
             else:
@@ -3694,12 +3351,7 @@ class UpperComputer(tk.Tk):
             self._note_probe_failure(f"心跳失败：{exc}")
 
     def _request_reconnect(self):
-        """GUI-thread handler for a disconnect event: start at most one loop.
-
-        The guard is derived from thread liveness, not from a stored flag. A
-        loop that has ended (for any reason) cannot block a new one, and no
-        state is reset here - so this is event handling, not self-healing.
-        """
+        """GUI 线程处理断开事件：最多启动一个循环。"""
         try:
             if not self.winfo_exists():
                 return
@@ -3707,10 +3359,7 @@ class UpperComputer(tk.Tk):
             return
         if self._user_disconnected or not self._auto_reconnect_enabled:
             return
-        # Only a *live reconnect loop* already covers this outage. If a one-shot
-        # connect/scan worker is still alive (e.g. it just failed and emitted
-        # this very event), supersede it with the persistent loop. Role lives on
-        # the thread object, so it expires with the thread - no latch to clear.
+        # 只有存活的重连循环才覆盖本次中断；一次性工作线程由持久循环取代。
         current = self._connect_thread
         if (current is not None and current.is_alive()
                 and getattr(current, "_connect_role", None) == "reconnect"):
@@ -3725,11 +3374,7 @@ class UpperComputer(tk.Tk):
         self._begin_connect(self._reconnect_loop, port, role="reconnect")
 
     def _sleep_bounded(self, seconds, my_gen):
-        """Interruptible, strictly bounded backoff.
-
-        Sliced so a generation change (manual click) or a user disconnect is
-        noticed within one slice instead of after a long sleep.
-        """
+        """可中断、严格限时的退避。"""
         deadline = time.monotonic() + min(max(seconds, 0.0), 2.0)
         while time.monotonic() < deadline:
             if self._connect_gen != my_gen or self._user_disconnected:
@@ -3738,34 +3383,20 @@ class UpperComputer(tk.Tk):
         return self._connect_gen == my_gen
 
     def _reconnect_loop(self, port, my_gen):
-        """Self-limiting reconnect loop - no timer is needed to retire it.
-
-        Exit is structural, never time-based:
-
-          * a newer request increments ``_connect_gen`` -> loop condition fails;
-          * the operator disconnects or disables auto-reconnect -> exit;
-          * a handshake succeeds -> publish link state and exit.
-
-        Every blocking call is bounded (serial read/write timeouts, HELLO
-        deadline, reader join timeout, bounded backoff), so the thread always
-        finishes. It holds no busy latch, therefore no path can leave the app
-        permanently "connecting" and no timed reset can ever be required.
-        """
+        """自限制重连循环，无需定时器回收。"""
         backoff = 0.4
         while (self._connect_gen == my_gen
                and not self._user_disconnected
                and self._auto_reconnect_enabled):
             if self.ser is not None:
-                # Pass our generation: if a newer request took over in the gap
-                # between the loop check and here, leave its link untouched.
+                # 传入本代次：若检查之后有新请求接管，则不触碰其链路。
                 self._close_link_keep_state(connect_gen=my_gen)
             try:
                 ok, _detail = self._connect_with_retries(
                     port, bauds=[self._candidate_bauds()[0]], attempts=1,
                     interval=0.0, quick=True, connect_gen=my_gen)
                 if not ok and self._connect_gen == my_gen:
-                    # Firmware may return at a different baud after a reset. A
-                    # full sweep mirrors what a program restart would do.
+                    # 复位后固件可能以不同波特率返回；完整扫掠等价于程序重启。
                     ok, _detail = self._connect_with_retries(
                         port, bauds=list(BAUD_RATES), quick=True,
                         connect_gen=my_gen)
@@ -3787,14 +3418,7 @@ class UpperComputer(tk.Tk):
             backoff = min(backoff * 1.5, 2.0)
 
     def _connect_worker(self, port, my_gen):
-        """Background runner for an explicit connect click / startup connect.
-
-        Runs the handshake off the GUI thread so a slow or dead link can never
-        freeze Tk's event loop (the original 'cannot reconnect' freeze). A first
-        attempt at the selected rate is followed by a full multi-baud scan before
-        giving up, so a device that returned at a non-default rate is not
-        stranded (this is why a fresh program start always succeeds).
-        """
+        """显式连接点击/启动连接的后台执行体。"""
         try:
             if self._connect_gen != my_gen:
                 return
@@ -3814,39 +3438,27 @@ class UpperComputer(tk.Tk):
                 try:
                     self._sync_vofa_state()
                     self.read_deadtime(quiet=True)
-                except Exception as exc:  # never fail a handshake over a state query
+                except Exception as exc:  # 不因状态查询失败而中断握手
                     self.log(f"[WARN] 未能同步 VOFA/死区状态：{exc}")
                 self.log(f"[INFO] 已在 {port} @ {self._ui_settings.get('baud', '?')} 完成握手")
             else:
-                # _report_serial_error raises one disconnect event, whose GUI
-                # handler starts the self-limiting reconnect loop (superseding
-                # this one-shot worker via the generation counter). No separate
-                # retry path is needed here.
+                # _report_serial_error 发出一次断连事件，其 GUI 处理器启动自限重连循环。
                 self._report_serial_error(
                     "单片机握手失败", RuntimeError(f"端口 {port} 握手失败：\n{detail}"))
         except _ConnectSuperseded:
             return
         except Exception as exc:
             self.log(f"[WARN] 手动连接异常：{exc}")
-        # No finally cleanup: this worker holds no shared busy latch. Superseded
-        # work simply returns; liveness is derived from the thread object.
+        # 无 finally 清理：本工作线程不持有共享忙碌闩锁；被取代的工作直接返回。
 
     def _port_uses_bluetooth_spp(self, port: str) -> bool:
-        """Best-effort detection of Windows Bluetooth SPP / Linux RFCOMM ports.
-
-        Bluetooth virtual COM ports may open before the RFCOMM link is ready.
-        Keep one file handle open while the remote link is establishing rather
-        than treating the first short HELLO timeout as a dead UART.
-        """
+        """尽力检测 Windows SPP / Linux RFCOMM 端口。"""
         markers = ("bluetooth", "bthenum", "rfcomm", "jdy-31", "jdy31")
         if any(marker in str(port).lower() for marker in markers):
             return True
         if list_ports is None:
             return False
-        # Enumerating ports costs hundreds of milliseconds when a Bluetooth COM
-        # port is registered. A scan asks this question once per port, so the
-        # uncached version made an N-port scan take N times as long - long
-        # enough to look like "the startup scan never connects".
+        # 注册蓝牙 COM 口时枚举端口耗时数百毫秒；未缓存版本使 N 端口扫描慢 N 倍。
         now = time.monotonic()
         cached = getattr(self, "_bt_probe_cache", None)
         if cached is None or now - cached[0] > 3.0:
@@ -3867,14 +3479,7 @@ class UpperComputer(tk.Tk):
     def _connect_port_and_handshake(self, port: str, baud: int | None = None,
                                     quick: bool = False,
                                     connect_gen: int | None = None) -> tuple[bool, str]:
-        """Open a port and handshake; tolerate asynchronous Bluetooth SPP startup.
-
-        ``candidate`` and ``reader_owned`` are PRIVATE to this attempt. Cleanup
-        only ever releases those private objects, and shared link state is
-        touched only while this attempt still owns the current generation. A
-        stale worker can therefore neither close a newer worker's port nor
-        blank the link status that worker just established.
-        """
+        """打开端口并握手，容忍蓝牙 SPP 异步启动。"""
         if serial is None:
             return False, "缺少 pyserial，请运行：python -m pip install pyserial"
         if baud is None:
@@ -3891,8 +3496,7 @@ class UpperComputer(tk.Tk):
                 self._wire_rx_buffer.clear()
                 self._wire_rx_generation += 1
             self._vesc_parser.reset()
-            # A newer connect request superseded this attempt before we even opened
-            # the port; abandon immediately so the new worker owns the link.
+            # 打开端口前已被更新连接请求取代；立即放弃，让新工作线程接管。
             if connect_gen is not None and self._connect_gen != connect_gen:
                 raise _ConnectSuperseded("连接被新的连接请求取代")
             while True:
@@ -3900,16 +3504,14 @@ class UpperComputer(tk.Tk):
                     self._wave_stream_queue.get_nowait()
                 except queue.Empty:
                     break
-            # Windows Bluetooth SPP often fails the FIRST CreateFile after an
-            # RFCOMM drop with OSError(22, "信号灯超时时间已到") and succeeds on
-            # the next attempt. Treating that as a dead port made every auto
-            # reconnect fail and left the parameter buttons unusable until the
-            # whole program was restarted. Retry the open itself, not just HELLO.
+            # Windows Bluetooth SPP 在 RFCOMM 掉线后首次 CreateFile 常以
+            # OSError(22, "信号灯超时时间已到")失败，下一次即成功。若据此判为
+            # 死端口，会导致所有自动重连失败，参数按钮直至重启程序才恢复。
+            # 应重试打开动作本身，而不只是重试 HELLO。
             candidate = None
             open_error = None
             if str(port).upper().startswith("TCP:"):
-                # Reverse bridge: the phone owns the serial, PC joins over TCP.
-                # Address form: TCP:host:port (e.g. TCP:192.168.1.50:1349).
+                # 反向桥接：手机持有串口，PC 经 TCP 加入。地址格式 TCP:host:port。
                 try:
                     from bridge_serial import BridgeSerial
                     _addr = str(port)[4:]
@@ -3938,13 +3540,7 @@ class UpperComputer(tk.Tk):
                 raise _ConnectSuperseded("连接被新的连接请求取代")
             self.ser = candidate
             reader_owned = self._start_serial_reader(connect_gen)
-            # If the MCU is already running it starts streaming telemetry (and
-            # possibly wave frames) the instant the port opens. Those lines sit
-            # ahead of the HELLO reply in the RX queue, so the handshake burned
-            # its whole timeout scanning past them and failed - exactly the
-            # "restart the PC app while the board is running and it never
-            # connects" symptom. Mute the periodic streams, drain what is
-            # already queued, then handshake on a quiet link.
+            # MCU 若已在运行，端口一打开就推遥测，排在 HELLO 应答之前导致握手超时；先静默周期流、排空已排队内容再握手。
             for stopper in ("VOFA,0", "CAPTURE,STREAM,STOP"):
                 try:
                     self._write_terminal(stopper)
@@ -3956,17 +3552,13 @@ class UpperComputer(tk.Tk):
             except Exception:
                 pass
             self._clear_rx_queue()
-            # The open can take ~1.75 s of retries; a newer request may have
-            # arrived meanwhile. Bail before the (possibly long) HELLO wait.
+            # 打开可能耗时约 1.75 s 重试；执行长 HELLO 等待前先检查是否被取代。
             if connect_gen is not None and self._connect_gen != connect_gen:
                 raise _ConnectSuperseded("连接被新的连接请求取代")
 
             is_bluetooth_spp = self._port_uses_bluetooth_spp(port)
             if is_bluetooth_spp:
-                # JDY-31 exposes a Bluetooth Classic SPP virtual COM port. On
-                # Windows the COM handle can open before RFCOMM/transparent mode
-                # is ready. Re-opening it after a short timeout often restarts
-                # that negotiation, so retry HELLO on this same handle.
+                # JDY-31 暴露蓝牙经典 SPP 虚拟 COM 口；RFCOMM 就绪前 COM 句柄可能已打开，在同一句柄上重试 HELLO。
                 handshake_budget_s = 5.0 if quick else 12.0
                 retry_interval_s = 0.25
                 deadline = time.monotonic() + handshake_budget_s
@@ -4021,7 +3613,7 @@ class UpperComputer(tk.Tk):
                     self.log("[WARN] 固件未返回有效的开关角策略目录；暂时显示策略 ID，其他通信不受影响。")
             except Exception as catalog_exc:
                 self.log(f"[WARN] 读取固件开关角策略目录失败：{catalog_exc}")
-            # One INIT row replaces four separate GET round-trips (f, d, q, g).
+            # 一行 INIT 取代四次独立 GET 往返（f, d, q, g）。
             init_reply = self.send_one("INIT", timeout=0.9)
             init_fields = init_reply.split(",")
             if len(init_fields) != 7 or init_fields[0] != "I":
@@ -4040,8 +3632,7 @@ class UpperComputer(tk.Tk):
             if threading.current_thread() is getattr(self, "_main_thread", None):
                 self._apply_init_snapshot(*snapshot)
             else:
-                # The handshake runs on the connect worker; Tk variables may
-                # only be written from the GUI thread.
+                # 握手在连接工作线程执行；Tk 变量只能从 GUI 线程写。
                 try:
                     self.after(0, self._apply_init_snapshot, *snapshot)
                 except (tk.TclError, RuntimeError):
@@ -4051,11 +3642,9 @@ class UpperComputer(tk.Tk):
             # 状态栏能在 1 s 内进入实时数据，而不是被「正在后台建立连接」
             # 按住整个参数回读时长。
             self._handshake_done = True
-            # Read the modulation strategy (cascade segments + cascade tiers)
-            # directly from the firmware so the strategy editors reflect the
-            # device's stored configuration instead of local PC defaults. This
-            # mirrors the explicit "读参数" button but runs automatically on every
-            # successful connect; a failure here must not abort the connection.
+            # 直接从固件读取调制策略（级联段 + 级联层），使策略编辑器反映设备
+            # 实际存储的配置而非本机默认值。该过程与显式"读参数"按钮一致，
+            # 但在每次连接成功后自动执行；此处失败不得中断连接。
             try:
                 self.read_configuration()
             except Exception as exc:
@@ -4069,13 +3658,7 @@ class UpperComputer(tk.Tk):
             return False, str(exc)
 
     def _release_attempt(self, candidate, reader_owned, connect_gen):
-        """Release ONLY what this attempt created.
-
-        Ownership rule: shared link state (self.ser, _protocol_confirmed, the
-        button caption) may be cleared only by the generation that still owns
-        it. A superseded worker closes its own private handle and stops its own
-        private reader, then leaves the newer worker's link untouched.
-        """
+        """仅释放本次尝试创建的资源。"""
         if reader_owned is not None:
             self._stop_serial_reader(owned=reader_owned)
         if candidate is not None:
@@ -4083,9 +3666,7 @@ class UpperComputer(tk.Tk):
                 candidate.close()
             except Exception:
                 pass
-        # Identity check is safe even when superseded: it only ever clears the
-        # handle THIS attempt published. A newer worker's handle is a different
-        # object, so it cannot be blanked by this stale worker.
+        # 身份检查即使被取代也安全：只清除本次尝试发布的句柄。
         if candidate is not None and self.ser is candidate:
             self.ser = None
         owns = (connect_gen is None) or (self._connect_gen == connect_gen)
@@ -4097,12 +3678,7 @@ class UpperComputer(tk.Tk):
         self._set_connect_button_text("连接")
 
     def _apply_init_snapshot(self, freq_x10, direction, down, up, coast, gain, port):
-        """Apply the INIT reply on the GUI thread.
-
-        The serial handshake runs on a worker thread, so the INIT values are
-        marshalled here instead of being written straight into Tk variables
-        from that worker.
-        """
+        """在 GUI 线程应用 INIT 应答。"""
         try:
             if not self.winfo_exists():
                 return
@@ -4115,24 +3691,13 @@ class UpperComputer(tk.Tk):
             self.ratio_up_rate_var.set(f"{up / 1000.0:.3f}")
         self._set_traction_lever_display(9 if coast else 10)
         if 0 <= gain <= 200:
-            # Guarded echo: must not trigger the live GAIN write trace and
-            # re-send a command during the connection handshake.
+            # 带保护的回显：不得触发实时 GAIN 写跟踪而在握手期间重发命令。
             self._set_gain_display(gain / 100.0)
             self._save_ui_settings()
         self.port_var.set(port)
 
     def _auto_connect_on_start(self):
-        """Startup scan: try EVERY port that already exists, not just a new one.
-
-        The scan itself (enumeration, per-port x per-baud HELLO handshake) runs
-        entirely on a worker; nothing here touches the device tree, because
-        enumerating a Bluetooth COM port on the GUI thread froze the window.
-
-        Two attempts are made, 5 s apart. A board that is already running needs
-        the first HELLO to get past its telemetry stream; when that race is lost
-        the retry usually wins, and reporting "connection failed" after a single
-        fast probe is what made this look like it never worked at all.
-        """
+        """启动扫描：尝试所有已存在端口。"""
         if self.ser is not None and getattr(self.ser, "is_open", False):
             return
         if serial is None or list_ports is None:
@@ -4146,7 +3711,7 @@ class UpperComputer(tk.Tk):
         if self.ser is not None and getattr(self.ser, "is_open", False):
             return
         if self._connect_busy():
-            # A scan is still running; wait for it instead of superseding it.
+            # 扫描仍在运行；等待它而非取代它。
             try:
                 self.after(1500, self._startup_scan_step)
             except tk.TclError:
@@ -4167,18 +3732,7 @@ class UpperComputer(tk.Tk):
         self._reset_disconnect_notice()
 
     def _begin_connect(self, target, *args, role="once"):
-        """Publish a new generation and start its worker. Latch-free by design.
-
-        Called only from the GUI thread (after-dispatched disconnect events,
-        button handlers, startup scan), so the monotonic counter is bumped
-        atomically. State written here is exactly two values: the counter and
-        the thread object. Neither can be left in a "stuck" state - a thread
-        that fails to start simply has is_alive() == False, which allows the
-        next request through immediately. No timer or reset path exists.
-
-        An older worker notices the counter change at its next checkpoint and
-        returns without touching link state now owned by the new generation.
-        """
+        """发布新代次并启动工作线程，无锁存设计。"""
         self._connect_gen += 1
         gen = self._connect_gen
         thread = threading.Thread(
@@ -4189,26 +3743,18 @@ class UpperComputer(tk.Tk):
         try:
             thread.start()
         except Exception as exc:
-            # A thread that failed to start is simply NOT alive. That is the
-            # whole point of deriving "busy" from is_alive(): no catch-up logic
-            # is needed; the next disconnect event or click starts a fresh
-            # generation and proceeds immediately.
+            # 启动失败的线程就是"不存活"；忙碌状态由 is_alive() 派生，无需补偿逻辑。
             self.log(f"[WARN] 连接线程启动失败（下次事件会自动重试）：{exc}")
         return gen
 
     def connect_android_bridge(self):
-        """Connect as a TCP client to the phone's reverse bridge.
-
-        The phone owns the MCU serial (Bluetooth/USB) and serves raw bytes on
-        port 1349. Reusing the normal connect worker means the same HELLO
-        handshake, parameter read-back, telemetry and wave-frame parsing apply.
-        """
+        """作为 TCP 客户端连接手机反向桥接。"""
         host = self.android_host_var.get().strip()
         if not host:
             messagebox.showerror("连接安卓桥接", "请填写手机 IP 地址。")
             return
         self._save_ui_settings()
-        # Tear down any existing link (serial or previous bridge) first.
+        # 先拆除任何现有链路（串口或此前的桥接）。
         if self.ser is not None:
             self._close_link_keep_state()
         self._user_disconnected = False
@@ -4218,12 +3764,7 @@ class UpperComputer(tk.Tk):
         self._begin_connect(self._connect_worker, target)
 
     def toggle_connection(self):
-        # Only treat the click as "disconnect" when we are genuinely connected:
-        # a confirmed handshake, not a transient reconnect/connect worker holding
-        # a half-open handle. While a reconnect attempt is in flight the button
-        # must mean "connect / reconnect" - otherwise the click would tear down
-        # the very attempt it is supposed to trigger, which is why manual
-        # reconnect appeared to do nothing.
+        # 仅在真正连接（握手已确认）时才把点击视为"断开"；重连进行中时按钮必须是"连接/重连"。
         genuinely_connected = (
             self.ser is not None
             and getattr(self.ser, "is_open", False)
@@ -4231,10 +3772,7 @@ class UpperComputer(tk.Tk):
             and not self._connect_busy()
         )
         if genuinely_connected:
-            # Propagate the operator's intent through the monotonic generation
-            # too: any in-flight worker must see itself superseded and stop,
-            # instead of reconnecting behind the user's back. This is a state
-            # transition, not a reset - the counter only ever increases.
+            # 操作员意图经单调代次传播：进行中的工作线程须看到自己被取代而停止。
             self._connect_gen += 1
             self._user_disconnected = True
             self._autoscan_user_block = True
@@ -4270,16 +3808,10 @@ class UpperComputer(tk.Tk):
         if not port:
             messagebox.showerror("单片机握手失败", "没有可用串口，请连接 USB-UART 并刷新端口。")
             return
-        # A reconnect/connect worker may currently hold a transient handle; tear
-        # it down so the manual connect starts from a clean state. The click then
-        # supersedes that worker via the generation token and proceeds.
+        # 重连工作线程可能持有临时句柄；先拆除使手动连接从干净状态开始。
         if self.ser is not None:
             self._close_link_keep_state()
-        # Never block the GUI on a (possibly dead) link: run the handshake in a
-        # background worker and let it update the UI on success/failure.
-        # A click always supersedes any in-flight reconnect worker (which aborts
-        # cleanly via the generation token) instead of being silently dropped,
-        # so manual reconnect works even while the watchdog is retrying.
+        # 绝不让 GUI 阻塞在链路上：握手放到后台工作线程，点击总是取代进行中的重连。
         self._user_disconnected = False
         self._autoscan_user_block = False
         self._active_connect_port = port
@@ -4293,7 +3825,7 @@ class UpperComputer(tk.Tk):
         return True
 
     def _readline(self, timeout: float = 2.0) -> str:
-        """Get a protocol line from the single background serial reader."""
+        """从唯一后台读线程取一条协议行。"""
         if self.ser is None or not getattr(self.ser, "is_open", True):
             return ""
         try:
@@ -4317,18 +3849,14 @@ class UpperComputer(tk.Tk):
 
     @staticmethod
     def _response_matches_command(command: str, response: str) -> bool:
-        """Match a reply to its request; never consume an unrelated ERR line."""
-        # The compact NAK is a valid (failed) answer to any pending command.
+        """把应答与请求配对，不消费无关的 ERR 行。"""
+        # 紧凑 NAK 对任何待处理命令都是有效（失败）应答。
         if response == COMPACT_ERR:
             return True
-        # INIT returns the single combined state row, not an acknowledgement.
+        # INIT 返回单行组合状态，而非确认应答。
         if command == "INIT":
             return response.startswith("I,")
-        # JDY-31 V1.3 can emit connection/MAC status text on its UART (ENLOG is
-        # enabled by default). The MCU may answer that unsolicited text with
-        # ERR,UNKNOWN_COMMAND. Such a line is NOT a HELLO reply: keep waiting for
-        # the explicit firmware identity/READY response instead of aborting the
-        # Bluetooth handshake on module status output.
+        # JDY-31 V1.3 会在 UART 上输出状态文本，MCU 可能以 ERR,UNKNOWN_COMMAND 应答；该行不是 HELLO 应答，继续等待 READY。
         if command == "HELLO":
             return response.startswith("HELLO,")
         if response.startswith("ERR,"):
@@ -4440,9 +3968,7 @@ class UpperComputer(tk.Tk):
             return response.startswith(("PARAM,", "OK,PARAM,"))
         return True
 
-    # Commands the operator drives directly (slider, direction, stop). They are
-    # what "the program froze" is about, so they take the link ahead of state
-    # polling, parameter dumps and block captures.
+    # 操作员直接驱动的指令（滑条、方向、停止）先于状态轮询、参数导出和块捕获获取链路。
     _CONTROL_COMMAND_PREFIXES = (
         "FREQ,SET,", "DIR,SET,", "RATIO,RATE,", "RATIO,COAST,",
         "STOP", "GAIN,",
@@ -4454,7 +3980,7 @@ class UpperComputer(tk.Tk):
         return bool(text) and text.startswith(cls._CONTROL_COMMAND_PREFIXES)
 
     def _yield_to_control_command(self, timeout: float = 1.5):
-        """Wait, briefly, while an operator control command needs the link."""
+        """操作员控制命令需要链路时短暂等待。"""
         if not self._control_pending:
             return
         deadline = time.monotonic() + max(0.0, timeout)
@@ -4462,15 +3988,7 @@ class UpperComputer(tk.Tk):
             time.sleep(0.003)
 
     def send_one(self, command: str, timeout: float = 2.0, *, log_io: bool = True) -> str:
-        """Serialize one command/reply exchange against capture block transfers.
-
-        Control commands are announced through ``_control_pending`` before they
-        queue for the transaction lock, so best-effort senders (state poll,
-        parameter rows, block reads) step aside instead of grabbing the lock
-        again the instant it is released. Without this the operator's command
-        could lose the lock repeatedly to a 500 ms poll and look like a freeze
-        even though every individual exchange was fast.
-        """
+        """命令/应答交换与捕获块传输串行化。"""
         priority = self._is_control_command(command)
         if priority:
             with self._control_gate_lock:
@@ -4487,22 +4005,20 @@ class UpperComputer(tk.Tk):
                         self._control_pending -= 1
 
     def _write_terminal(self, command: str) -> None:
-        """Send one canonical command inside a VESC COMM_TERMINAL_CMD frame."""
+        """在 VESC COMM_TERMINAL_CMD 帧内发送一条规范命令。"""
         payload = bytes((VESC_COMM_TERMINAL_CMD,)) + command.encode("ascii")
         self.ser.write(vesc_frame(payload))
         self.ser.flush()
 
     def _send_one_unlocked(self, command: str, timeout: float = 2.0, *,
                            log_io: bool = True) -> str:
-        """Send one command and return its matching protocol response."""
+        """发送一条命令并返回匹配的协议应答。"""
         if self.ser is None or not getattr(self.ser, "is_open", True):
             raise RuntimeError("串口未连接")
-        # A stale dead-link flag must never lock out operator commands for the
-        # rest of the session. Give every command one real attempt with a short
-        # bounded timeout: a truly dead port fails on write immediately, while
-        # a recovered port succeeds and clears the flag through the watchdog.
-        # The old hard fast-fail is exactly why "发参数" stopped working after
-        # one Bluetooth drop.
+        # 过期的断链标志不得在整个会话中持续屏蔽操作员命令。给每条命令一次
+        # 真实尝试并设短超时：死端口会在写入时立即失败，恢复的端口则成功，
+        # 并由看门狗清除该标志。原先的硬快速失败正是"发参数"在一次蓝牙掉线
+        # 后失效的原因。
         if self._link_dead:
             timeout = min(timeout, 0.4)
         command = command.strip("\r\n")
@@ -4512,8 +4028,7 @@ class UpperComputer(tk.Tk):
         wire = compact_command(command)
         if log_io:
             self.log(f">> {wire}")
-        # Mirror the canonical name: the phone speaks the verbose dialect and
-        # would otherwise log the PC's compressed wire form.
+        # 镜像规范名称：手机使用冗长方言，否则会把 PC 压缩形式记入日志。
         self.host_bridge.broadcast_pc_command(command)
         try:
             self._write_terminal(command)
@@ -4547,14 +4062,7 @@ class UpperComputer(tk.Tk):
         return ""
 
     def send_nowait(self, command: str, *, log_io: bool = True) -> None:
-        """Write one command and return immediately, without waiting for its reply.
-
-        Used where the reply carries nothing the caller needs - a stream stop
-        issued purely to be sure the board is idle before starting again. The
-        caller keeps receiving frames asynchronously instead of blocking on a
-        handshake, and any late reply is discarded by the next match instead of
-        being mistaken for an answer.
-        """
+        """写一条命令并立即返回，不等待应答。"""
         if self.ser is None or not getattr(self.ser, "is_open", True):
             return
         command = command.strip("\r\n")
@@ -4578,30 +4086,20 @@ class UpperComputer(tk.Tk):
         return f"发送 {command} 后未收到应答，请检查连接和设备状态。"
 
     def _read_parameter_group(self, group: str, expected_count: int, expected_tier_count: int):
-        # A group dump holds the link for its whole (short) duration. If the
-        # operator is already waiting with a control command, let it through
-        # first rather than making the click wait behind the dump.
+        # 组导出短暂占用链路；若操作员已有控制命令在等，先放行它。
         self._yield_to_control_command()
         with self._serial_transaction_lock:
             return self._read_parameter_group_unlocked(group, expected_count, expected_tier_count)
 
     def _read_parameter_group_unlocked(self, group: str, expected_count: int, expected_tier_count: int):
-        """Read parent rows and cascade child rows in a single, ordered group dump.
-
-        The budget is derived from the real link rate and the group is retried
-        once. A fixed 3.2 s deadline used to declare a healthy dump dead on a
-        9600-baud Bluetooth SPP module, where eight rows plus the module's own
-        latency need several seconds, and a firmware that aborted its dump on a
-        busy TX ring produced the same "0/8 rows" report with no error line.
-        """
+        """一次有序组读取父行与级联子行。"""
         command = f"PARAM,GET,{group}"
         try:
             baud = int(getattr(self.ser, "baudrate", 0) or 0)
         except Exception:
             baud = 0
         rows = max(1, expected_count + expected_tier_count)
-        # ~150 bytes per row at 10 bits per byte, times three for the module
-        # latency and the firmware's one-row-per-pass pacing.
+        # 每行约 150 字节、每字节 10 位，再乘三倍计入模块延迟与固件节奏。
         per_row = (150.0 * 10.0 / baud) if baud > 0 else 0.12
         budget = min(15.0, max(3.0, rows * per_row * 3.0 + 1.5))
 
@@ -4682,13 +4180,7 @@ class UpperComputer(tk.Tk):
                 f"（预算 {budget:.1f} s @ {baud or '未知'} baud{note}）")
 
     def _run_serial_job(self, label, worker):
-        """Run a multi-row serial exchange without blocking the window.
-
-        The exchange itself is already GUI-free (only ``after``-marshalled
-        widget updates), so the only thing missing was to stop running it on the
-        event loop: twenty-odd request/response pairs on a slow link froze the
-        window for seconds even though the link was healthy.
-        """
+        """执行多行串口交换，不阻塞窗口。"""
         running = self._serial_job_thread
         if running is not None and running.is_alive():
             self.log(f"[INFO] {label}仍在进行中，请稍候")
@@ -4707,23 +4199,11 @@ class UpperComputer(tk.Tk):
         self._serial_job_thread.start()
 
     def read_configuration(self):
-        """Read the stored strategy and reflect it in the strategy editors.
-
-        The UART transaction runs on the calling thread (which may be the
-        background connect worker), but every Tk widget update is marshalled
-        onto the GUI thread. Building and destroying ttk editors from the
-        connect worker is exactly what used to freeze the window right after a
-        successful handshake: Tk is not thread-safe.
-        """
+        """读取已存策略并反映到策略编辑器。"""
         if not self._require_serial():
             return
         try:
-            # No outer transaction lock: each exchange locks on its own, so a
-            # control command can slip in between the metadata row and the two
-            # group dumps instead of waiting for the whole read to finish. The
-            # firmware keeps control commands enabled during a PARAM
-            # transaction and only pauses its row dump while RX bytes are
-            # pending, so interleaving is safe in both directions.
+            # 无外层事务锁：每次交换各自加锁，控制命令可插在元数据行与组导出之间；固件双向交错均安全。
             payload = self._read_configuration_records()
         except Exception as exc:
             self.log(f"[ERROR] 读取参数失败：{exc}")
@@ -4745,7 +4225,7 @@ class UpperComputer(tk.Tk):
                 pass
 
     def _read_configuration_records(self):
-        """Pure-UART half of read_configuration: never touches a Tk widget."""
+        """read_configuration 的纯串口部分，不触碰 Tk 控件。"""
         meta = self.send_one("PARAM,GET,META", timeout=2.0)
         fields = meta.split(",")
         if len(fields) != 7 or fields[:2] != ["PARAM", "META"]:
@@ -4775,7 +4255,7 @@ class UpperComputer(tk.Tk):
         return (same, ac, dc, atc, dtc, ar, dr, atr, dtr, dtc_adv)
 
     def _apply_configuration_records(self, payload):
-        """GUI-thread half of read_configuration: rebuild the strategy editors."""
+        """read_configuration 的 GUI 线程部分，重建策略编辑器。"""
         try:
             if not self.winfo_exists():
                 return
@@ -4837,13 +4317,7 @@ class UpperComputer(tk.Tk):
             self._report_serial_error("读取参数失败", exc)
 
     def _capture_square_plan(self, line):
-        """Remember N and pwm_mode of a square strategy row.
-
-        The telemetry row carries the fundamental and the modulation ratio, but
-        not the pulses-per-step nor the topology. The waveform window rebuilds
-        the gate pattern locally, so it needs exactly those two numbers from the
-        row the operator is downloading.
-        """
+        """记录方波策略行的 N 与 pwm_mode。"""
         fields = [part.strip() for part in (line or "").split(",")]
         try:
             start = fields.index("SQUARE")
@@ -4851,8 +4325,7 @@ class UpperComputer(tk.Tk):
             return
         pwm_mode = 0
         pulses = 1
-        # Row layout: <tag>,<index>,SQUARE,<f_start>,<f_end>,<pwm_mode>,<carrier>...
-        # so the topology field sits three slots after the mode name.
+        # 行布局：<tag>,<index>,SQUARE,<f_start>,<f_end>,<pwm_mode>,<carrier>...；拓扑字段在模式名之后三个槽位。
         pos = start + 3
         if pos < len(fields) and fields[pos].lstrip("+-").isdigit():
             pwm_mode = int(fields[pos])
@@ -4906,15 +4379,7 @@ class UpperComputer(tk.Tk):
         return cascade_total
 
     def send_configuration(self):
-        """Upload the strategy table.
-
-        The transaction lock is taken per row by ``send_one`` instead of for the
-        whole upload: a full table is 20-30 exchanges, and holding the link for
-        all of them made a STOP or a frequency change wait seconds behind the
-        upload. The firmware keeps control commands enabled during a PARAM
-        transaction and pauses its row dump while RX bytes are pending, so
-        letting one slip in between rows is safe in both directions.
-        """
+        """上传策略表。"""
         return self._send_configuration_transaction()
 
     def _send_configuration_transaction(self):
@@ -4950,22 +4415,13 @@ class UpperComputer(tk.Tk):
                         output.append(tier.to_protocol_fields(group, len(output), parent, local))
             begin = f"PARAM,BEGIN,{len(al)},{len(dl)},{same},{len(acascade)},{len(dcascade)}"
             expected = f"OK,PARAM,BEGIN,{len(al)},{len(dl)},{same},{len(acascade)},{len(dcascade)}"
-            # Drop protocol lines left over from an earlier exchange. A late
-            # ERR,PARAM,* (for example the firmware transaction-timeout notice)
-            # would otherwise be accepted as this upload's reply and fail it.
-            # Done under the lock so an in-flight control exchange cannot lose
-            # its reply to this flush.
+            # 丢弃早前交换残留的协议行；迟到的 ERR,PARAM,* 否则会被误判为本 Upload 应答。
             with self._serial_transaction_lock:
                 self._clear_rx_queue()
             transaction_open = True
             response = self.send_one(begin, timeout=2.0)
             if response == "ERR,PARAM,TRANSACTION_ACTIVE":
-                # A previous upload was left open on the firmware side - a row
-                # timed out, the ABORT reply was lost, or the board was mid
-                # transaction when this session connected. Board firmware older
-                # than the transaction watchdog stays locked until reset, so
-                # clear it here and start over instead of failing every later
-                # upload until the user reconnects.
+                # 上一次上传在固件侧未闭合；早于看门狗的固件会一直锁住，故在此清除并重来。
                 self.log("[WARN] 固件仍有未结束的参数事务，先发送 PARAM,ABORT 后重试")
                 self.send_one("PARAM,ABORT", timeout=2.0)
                 response = self.send_one(begin, timeout=2.0)
@@ -5196,28 +4652,19 @@ class UpperComputer(tk.Tk):
         self.destroy()
 
 
-# Windows bitmap-stretches a DPI-unaware process, which is why a Tk window looks
-# soft on a 125-150% display: every glyph is drawn at 96 DPI and then scaled by
-# the compositor. Declaring the process DPI aware makes Windows ask Tk for a
-# native-resolution window instead, and ``tk scaling`` below then turns the font
-# sizes (given in points) into the right number of physical pixels.
+# Windows 对 DPI 未感知进程做位图拉伸使 Tk 窗口发虚；声明 DPI 感知后由 tk scaling 把磅值换算为物理像素。
 _DPI_SCALE = 1.0
 
 
 def _enable_windows_dpi_awareness() -> float:
-    """Make the process DPI aware and return its scale factor (1.0 on failure).
-
-    Must run before ``tk.Tk()`` is created: Tk reads the display DPI once, when
-    the interpreter is initialised.
-    """
+    """设置进程 DPI 感知并返回缩放系数，失败返回 1.0。"""
     if sys.platform != "win32":
         return 1.0
     try:
         import ctypes
 
         try:
-            # 1 = system DPI aware. Tk handles one system DPI consistently;
-            # per-monitor v2 would need Tk to re-layout on a monitor change.
+            # 1 = 系统 DPI 感知；Tk 能一致处理单一系统 DPI。
             ctypes.windll.shcore.SetProcessDpiAwareness(1)
         except Exception:
             ctypes.windll.user32.SetProcessDPIAware()
@@ -5235,7 +4682,7 @@ def _enable_windows_dpi_awareness() -> float:
 
 
 def main():
-    """Create the application window and start Tk's event loop."""
+    """创建应用窗口并启动 Tk 事件循环。"""
     global _DPI_SCALE
     _DPI_SCALE = _enable_windows_dpi_awareness()
     app = UpperComputer()

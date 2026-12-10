@@ -49,10 +49,6 @@ LUT_A_BYTES = 2           # LUT 中每个 Q14 角度的字节数(int16_t)
 SEG_BOUNDARY_BYTES = 2    # 每段边界 b[] 一项(uint16_t)
 LUT_SEG_OVERHEAD = 4      # 每个 LUT 段的 lut_off[]+lut_n[] 各一项(uint16_t)
 
-# 旧的震荡前缀检测常量保留但不再使用（见 STRATEGY 说明）。
-OSC_JUMP_DEG = 1.0
-OSC_MIN_POINTS = 2
-
 # 【全局 Q16 映射范围（调制比 m）】
 # None            : 不限制调制比，完全由参与生成的 CSV 的 m 极值自动推导。
 #                  个别文件延伸到 1.47 的解支也会被完整保留；配合下面的
@@ -406,35 +402,6 @@ def choose_strategy(xv, yv, na, x0, x1, mk, qa, qb, depth=0):
     return {'kind': 'lut', 'coeffs': None, 'deg': None,
             'mx': lut_mx, 'ma': lut_ma, 'err': lut_err,
             'bytes': lut_b, 'n': n}
-
-
-def detect_oscillation_prefix(m, A):
-    """检测从 m=0 开始的连续震荡区（逐点跳变，多项式不可拟合）。
-
-    返回 (osc_n, osc_m, osc_angles)：
-      osc_n      震荡区包含的采样点数（从索引 0 开始连续震荡的点数）
-      osc_m      震荡区的 m 值数组（等步长）
-      osc_angles 震荡区的角度值数组 shape=(osc_n, na)
-    若震荡区长度 < OSC_MIN_POINTS，返回 (0, None, None)。
-    震荡判定：任一角度列在相邻采样点间跳变 > OSC_JUMP_DEG。
-    """
-    if len(m) < 3:
-        return 0, None, None
-    na = A.shape[1]
-    osc = np.zeros(len(m), dtype=bool)
-    for j in range(na):
-        d = np.abs(np.diff(A[:, j]))
-        for k in np.where(d > OSC_JUMP_DEG)[0]:
-            osc[k] = True
-            osc[k + 1] = True
-    # 从索引 0 开始连续震荡的终点
-    end = 0
-    while end < len(m) and osc[end]:
-        end += 1
-    # 震荡区至少要包含 OSC_MIN_POINTS 个点，且不能吃掉全部数据
-    if end < OSC_MIN_POINTS or end >= len(m) - MIN_PTS:
-        return 0, None, None
-    return end, m[:end], A[:end]
 
 
 def process_file(csv_file, data, global_m_min, global_m_max):

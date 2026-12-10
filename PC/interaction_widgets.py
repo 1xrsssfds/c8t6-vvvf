@@ -856,18 +856,7 @@ class WaveformWindow(tk.Toplevel):
             self._stream_phase_markers.popleft()
 
     def _live_now_rel(self):
-        """Sweep position in CAPTURE time, never in host wall time.
-
-        Bluetooth SPP hands the PC a burst of frames at once and then goes quiet
-        for 15-47 ms (measured on every modulation strategy). The old code added
-        that wall-clock gap to the sweep position, so ``now_rel`` jumped by up to
-        five 10 ms display windows between two redraws. ``choose_scope_trigger``
-        then picked a different phase marker on each redraw and the whole trace
-        slid sideways - the "torn / one-jump-at-a-time" waveform. Every edge is
-        already timestamped by the MCU, so wall time must not enter the sweep at
-        all. It is used only for the output-off (mode 0) idle baseline, where no
-        records exist to advance the timeline.
-        """
+        """Sweep position in CAPTURE time, never in host wall time."""
         if self._stream_mode_code == 0:
             return max(0.0, time.monotonic() - self._stream_idle_start_wall)
         return max(0.0, self._stream_last_sample_rel)
@@ -1487,14 +1476,7 @@ class FluxTrajectoryWindow(tk.Toplevel):
         self._accept_frames = True
         self.app.add_wave_stream_subscriber(self._stream_sink)
 
-        # Independent acquisition: this window starts/joins the shared binary
-        # stream itself and takes the time base from the firmware reply held in
-        # the app. It never inspects the line-voltage window. NOTE: window_ms
-        # is this window's DISPLAY window (default 1000 ms); the firmware only
-        # accepts 0..100 for CAPTURE,STREAM,START, and acquire_wave_stream()
-        # clamps it. Sending 1000 here used to fail with
-        # ERR,CAPTURE,STREAM_WINDOW_RANGE, which is why the flux window could
-        # only show data when the waveform window happened to be open.
+        # window_ms: local display window (default 1000 ms)
         try:
             info = self.app.acquire_wave_stream(self, window_ms)
             self._mode_code = info["mode_code"]
@@ -1641,13 +1623,6 @@ class FluxTrajectoryWindow(tk.Toplevel):
             self._mode_code = mode_code
             return
 
-        # Link discontinuity (dropped frame / re-synced sequence). The old code
-        # called _reset_view() here, which cleared the entire reconstructed orbit
-        # and integral on EVERY such event; in a lossy / "messy" stream that
-        # happens constantly, so the locus never accumulated past a few points
-        # ("only 3 points drawn"). We now keep the orbit and only mark the next
-        # gate edge as ambiguous (its dt spans a gap we cannot reconstruct), so a
-        # discontinuity shows as a single truthful jump instead of a wiped trace.
         prev_dropped = self._dropped
         discontinuity = (self._seq is not None and seq != ((self._seq + 1) & 0xFFFF)) or \
                        (prev_dropped is not None and dropped != prev_dropped)

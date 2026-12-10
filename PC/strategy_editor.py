@@ -22,8 +22,8 @@ try:
         chm_equivalent_switching_hz,
         BANK_FAMILIES, BANK_FAMILY_LOOKUP, BANK_FAMILY_CP, BANK_FAMILY_EP,
         bank_family, bank_names_for_family, computed_bank_name, COMPUTED_BANK_BASE,
-        dtc_shape_encode, dtc_shape_decode, dtc_edges_valid, DTC_EDGES_AUTO,
-        DTC_EDGES_CHOICES, DTC_FIRMWARE_MAX_EDGES,
+        dtc_shape_encode, dtc_shape_decode, dtc_edges_text,
+        DTC_EDGES_CIRCLE, DTC_EDGE_TEXT_CIRCLE,
         FREQ_MAX_X10, CARRIER_MAX_X10, RANDOM_AMPLITUDE_MAX_X10,
         INTERVAL_SCALE, RANDOM_INTERVAL_MIN_US, RANDOM_INTERVAL_MAX_US,
     )
@@ -43,8 +43,8 @@ except ImportError:
         chm_equivalent_switching_hz,
         BANK_FAMILIES, BANK_FAMILY_LOOKUP, BANK_FAMILY_CP, BANK_FAMILY_EP,
         bank_family, bank_names_for_family, computed_bank_name, COMPUTED_BANK_BASE,
-        dtc_shape_encode, dtc_shape_decode, dtc_edges_valid, DTC_EDGES_AUTO,
-        DTC_EDGES_CHOICES, DTC_FIRMWARE_MAX_EDGES,
+        dtc_shape_encode, dtc_shape_decode, dtc_edges_text,
+        DTC_EDGES_CIRCLE, DTC_EDGE_TEXT_CIRCLE,
         FREQ_MAX_X10, CARRIER_MAX_X10, RANDOM_AMPLITUDE_MAX_X10,
         INTERVAL_SCALE, RANDOM_INTERVAL_MIN_US, RANDOM_INTERVAL_MAX_US,
     )
@@ -87,16 +87,13 @@ DTC_DEFAULTS = {
     "dtc_mpow_x1": "", "dtc_mpow_x2": "", "dtc_mpow_y1": "",
     "dtc_mpow_y2": "", "dtc_prewarm": False,
     "dtc_fold_angle_deg": "", "dtc_flux_radius_norm": "",
-    "dtc_edges": "", "dtc_ratio_limit_1f": False,
+    "dtc_edges": "18", "dtc_ratio_limit_1f": False,
     "dtc_flux_track_limit": "",
     "dtc_lowpass_s": "", "dtc_updates_per_second": "",
     "dtc_geometry_mode": "",
 }
-# Index in this list is the wire value sent in DTCGEONORM field [7].
-#   1 AUTO   : usesDsc(), <18 Hz hexagon / >=18 Hz 十八边
-#   2 AUTO       : firmware frequency-adaptive 12c+6 family
-DTC_GEOMETRY_MODE_LABELS = ["固定边数", "自动(18Hz 切换 6/18 边)",
-                            "频率自适应(12c+6)"]
+# DTCGEONORM field [7]，保留线协议布局，几何模式固定为 0。
+DTC_GEOMETRY_MODE_LABELS = ["固定边数"]
 # CHM 计算型策略的两级选择与 EP 可选线协议字段 EDGE=<deg>（0..30°，仅 EP 生效）。
 # 它属于 CHM 频段而非 DTC，单独维护，不会被写进 DTC 参数行。
 CHM_DEFAULTS = {
@@ -105,12 +102,8 @@ CHM_DEFAULTS = {
     "chm_ep_edge_deg": "",
 }
 DTC_WIRE_SCALE = 1000
-DTC_TICKS_PER_SECOND = 441000  # 44.1 kHz 控制节拍 × 10（与 resolve_folds 的 freq_x10 同尺度）
-DTC_MIN_TICKS_PER_EDGE = 13     # 6 × 44100 / 20000，与 Core/Src/dtc.c 一致
-# 12c+6 族可持续增加：6 / 18 / 30 / … / 102 边；圆形磁链为连续参数轨迹。
-DTC_EDGE_STYLES = (["跟随设置(12c+6)", "六边形(6)", "内折十八边(DTC)"]
-                   + [f"内折{6 + 12 * c}边" for c in range(2, 9)]
-                   + ["圆形磁链(SVPWM 矢量)"])
+# 磁链轨迹对下开放六边形/十八边形/圆形；圆形编码为线协议边数 1。
+DTC_EDGE_CHOICES = ("6", "18", DTC_EDGE_TEXT_CIRCLE)
 
 
 def _dtc_protocol_fields(values):
@@ -294,9 +287,7 @@ def _load_dtc_protocol_fields(fields, start, values):
         ratio_limit_value = None
         if next_pos < len(fields) and fields[next_pos].isdigit():
             edges, ratio_limit = dtc_shape_decode(int(fields[next_pos]))
-            if edges and not dtc_edges_valid(edges):
-                raise ValueError(f"DTC shape 中的边数 {edges} 不属于 12c+6 族")
-            edges_value = "AUTO" if edges == DTC_EDGES_AUTO else str(edges)
+            edges_value = dtc_edges_text(edges) if edges in (6, 18, DTC_EDGES_CIRCLE) else "18"
             ratio_limit_value = ratio_limit
             next_pos += 1
         # 可选第 5 字段：1/f 频率降低标定 K。旧上位机只发 4 个字段，
@@ -778,17 +769,16 @@ class SegmentEditor(ttk.Frame):
         for key, default in CHM_DEFAULTS.items():
             setattr(self, key, tk.StringVar(value=default))
         self.dtc_geometry_hint = tk.StringVar(value="")
-        # 磁链轨迹预览配置：默认跟随实际下发的 12c+6 边数，与固件几何一致。
-        self.dtc_trajectory_style = tk.StringVar(value=DTC_EDGE_STYLES[0])
+        # 磁链轨迹预览直接跟随 dtc_edges 实际下发值，不设独立形状选择。
         self._dtc_preview_canvas = None
         self._dtc_preview_after_id = None
         self._sync_bank_family()
         self._update_dtc_geometry_hint()
         # DTC 预览只在 DTC 面板真正存在时绘制；批量回填会连续写十几个变量，
         # 合并到一次空闲回调，避免每个 trace 都同步重画整张轨迹。
-        for var in (self.dtc_trajectory_style, self.dtc_fold_angle_deg,
-                    self.dtc_flux_radius_norm, self.dtc_edges,
-                    self.dtc_ratio_limit_1f, self.freq_start, self.freq_end):
+        for var in (self.dtc_fold_angle_deg, self.dtc_flux_radius_norm,
+                    self.dtc_edges, self.dtc_ratio_limit_1f,
+                    self.freq_start, self.freq_end):
             var.trace_add("write", lambda *_: self._schedule_dtc_preview())
         common = ttk.LabelFrame(self, text="频段", padding=4)
         common.pack(fill="x")
@@ -929,34 +919,16 @@ class SegmentEditor(ttk.Frame):
         self._schedule_refresh()
 
     def _dtc_edges_for_preview(self) -> tuple[int, str]:
-        """返回 (实际边数, 说明)。AUTO 时按频段中点基波频率复现固件 resolve_folds()。"""
+        """返回 (线协议边数编码, 说明)。6/18 为多边形，圆形编码为 1。"""
         text = str(self.dtc_edges.get()).strip().upper()
-        if text in ("", "AUTO", "0"):
-            try:
-                fs, fe = float(self.freq_start.get()), float(self.freq_end.get())
-            except (TypeError, ValueError):
-                fs, fe = 0.0, 50.0
-            freq = max(0.1, (fs + fe) / 2.0)
-            ticks = DTC_TICKS_PER_SECOND / (freq * 10.0)
-            folds = 0
-            max_folds = (DTC_FIRMWARE_MAX_EDGES - 6) // 12
-            for k in range(1, max_folds + 1):
-                if (6 + 12 * k) * DTC_MIN_TICKS_PER_EDGE > ticks:
-                    break
-                folds = k
-            edges = 6 + 12 * folds
-            return edges, f"AUTO→约{edges}边(f≈{freq:g}Hz)"
+        if text in ("圆", "圆形", "CIRCLE") or text == str(DTC_EDGES_CIRCLE):
+            return DTC_EDGES_CIRCLE, "圆形磁链"
         try:
             edges = int(float(text))
         except (TypeError, ValueError):
-            return 18, "边数无效，按 18 边预览"
-        if edges < 6:
-            return 6, "边数下限为 6，按 6 边预览"
-        if not dtc_edges_valid(edges):
-            lower = 6 + 12 * ((edges - 6) // 12)
-            upper = lower + 12
-            nearest = lower if (edges - lower) <= (upper - edges) else upper
-            return nearest, f"{edges} 不属于 12c+6 族，按最近 {nearest} 边预览"
+            return 18, "按 18 边预览"
+        if edges not in (6, 18):
+            return 18, "边数只支持 6/18/圆，按 18 边预览"
         return edges, f"固定{edges}边"
 
     def _schedule_dtc_preview(self):
@@ -988,21 +960,20 @@ class SegmentEditor(ttk.Frame):
             self.dtc_geometry_hint.set("FOLD 允许范围为 1～20°；POLYGON_K = 1 − FOLD/60°。")
             return
         edges, note = self._dtc_edges_for_preview()
-        fold_limit = dtc_geometry.max_fold_for_edges(edges)
         k = 1.0 - fold / 60.0
         extra = ""
-        if edges > DTC_FIRMWARE_MAX_EDGES:
-            extra = (f" 固件当前编译上限为 {DTC_FIRMWARE_MAX_EDGES} 边，将自动钳到该上限；"
-                     "不会退回 18 边。")
-        if fold > fold_limit:
-            extra += f" FOLD 将被固件钳到 {fold_limit:.3f}° 以保持 {edges} 边可构造。"
+        if edges == DTC_EDGES_CIRCLE:
+            extra = " 圆形轨迹由固件 SVPWM 矢量合成，按 30 等分参考圆进入滞环 ISR，FOLD 不参与圆形构造。"
+        else:
+            fold_limit = dtc_geometry.max_fold_for_edges(edges)
+            if fold > fold_limit:
+                extra += f" FOLD 将被固件钳到 {fold_limit:.3f}° 以保持 {edges} 边可构造。"
         self.dtc_geometry_hint.set(
             f"当前 POLYGON_K = {k:.6f}（K = 1 − FOLD/60°）；{note}。"
-            "固件按 FOLD + 边数用定点整数实时重建整张 12c+6 几何表并进入 DTC 滞环 ISR，"
-            "上位机预览与固件同构，不再是单独的示意图形。"
+            "固件按 FOLD + 边数用定点整数实时重建几何表并进入 DTC 滞环 ISR，"
+            "上位机预览与固件同构。"
             "无量纲基准半径 R_n 只改变轨迹尺度，最终尺度为 R_n×调制比 m。"
-            "磁链边数填入具体值即为硬设置，严格按该边数重建（不受几何模式/频率覆盖）；"
-            "只有填 AUTO 时才由几何模式/频率决定，高频允许自然坍缩为六脉冲。"
+            "轨迹只开放六边形/十八边形/圆形，全频率按设置值重建，不做自动切换。"
             "1/f 钳位为可选模式（默认关闭）。"
             "运行中修改几何参数后，停止并重新启动 DTC 生效。" + extra)
 
@@ -1028,7 +999,7 @@ class SegmentEditor(ttk.Frame):
         # 参考圆（虚线）
         canvas.create_oval(cx - R, cy - R, cx + R, cy + R, outline="#bbbbbb", dash=(3, 3))
 
-        style_disp = self.dtc_trajectory_style.get()
+        edges, note = self._dtc_edges_for_preview()
         try:
             fold = float(self.dtc_fold_angle_deg.get())
         except ValueError:
@@ -1037,34 +1008,24 @@ class SegmentEditor(ttk.Frame):
             radius = float(self.dtc_flux_radius_norm.get())
         except ValueError:
             radius = 1.0
-        # "跟随设置" 直接用固件实际边数；其余为手动对比用的固定形状。
-        kind = None
-        edges = None
-        label = style_disp
-        if style_disp.startswith("跟随"):
-            edges, note = self._dtc_edges_for_preview()
-            label = f"内折{edges}边 · {note}"
-        elif style_disp.startswith("六边形"):
-            kind, label = "HEX", "六边形(6边)"
-        elif style_disp.startswith("圆"):
+        # 预览严格跟随实际下发边数：圆形走 SVPWM 矢量合成轨迹，其余走 12c+6 内折族。
+        if edges == DTC_EDGES_CIRCLE:
             kind, label = "CIRCLE", "圆形磁链(SVPWM 矢量合成)"
-        elif style_disp.startswith("内折"):
-            digits = "".join(ch for ch in style_disp if ch.isdigit())
-            edges = int(digits) if digits else 18
-            label = f"内折{edges}边"
+        elif edges == 6:
+            kind, label = "HEX", "六边形(6边)"
         else:
-            kind, label = "FOLDED18", "内折十八边(DTC)"
-        if edges is not None:
-            # 与固件一致：为保持 (c+1)·FOLD < 60°，高边数时钳制 FOLD。
+            edges, label = 18, "内折十八边(DTC)"
+        if edges != DTC_EDGES_CIRCLE:
             fold = min(fold, dtc_geometry.max_fold_for_edges(edges))
         try:
             # 预览以半径=1 绘制（避免 R>1 时溢出画布），真实半径在标题中标注。
-            verts = (dtc_geometry.build_flux_trajectory(edges=edges, fold_deg=fold, radius=1.0)
-                     if edges is not None else
-                     dtc_geometry.build_flux_trajectory(kind, fold_deg=fold, radius=1.0))
+            if edges == DTC_EDGES_CIRCLE:
+                verts = dtc_geometry.build_flux_trajectory(kind, fold_deg=fold, radius=1.0)
+            else:
+                verts = dtc_geometry.build_flux_trajectory(edges=edges, fold_deg=fold, radius=1.0)
         except Exception:
             verts = []
-        vertex_count = edges if edges is not None else len(verts)
+        vertex_count = len(verts)
 
         pts = []
         seen = set()
@@ -1179,11 +1140,11 @@ class SegmentEditor(ttk.Frame):
             row += 1
         self.add_field(row, 0, "预热环宽", self.dtc_prewarm, "check")
         row += 1
-        self.add_field(row, 0, "几何模式（提供的几种方式）", self.dtc_geometry_mode, "combo",
+        self.add_field(row, 0, "几何模式", self.dtc_geometry_mode, "combo",
                        DTC_GEOMETRY_MODE_LABELS, 30)
         row += 1
-        self.add_field(row, 0, "磁链边数（可编辑：AUTO 或任意 6+12c）", self.dtc_edges,
-                       "entry", width=18)
+        self.add_field(row, 0, "磁链轨迹", self.dtc_edges, "combo",
+                       DTC_EDGE_CHOICES, width=18)
         self.add_field(row, 1, "1/f 钳位（可选，默认关闭）", self.dtc_ratio_limit_1f, "check")
         row += 1
         self.add_field(row, 0, "1/f 降低拐点标定 K（拐点频率≈K/10000 Hz）", self.dtc_flux_track_limit)
@@ -1192,25 +1153,17 @@ class SegmentEditor(ttk.Frame):
         self.add_field(row, 0, "无量纲轨迹基准半径 R（默认1.0 n.u.）", self.dtc_flux_radius_norm)
         row += 1
         ttk.Label(self.detail, text=(
-            "磁链边数可填任意 12c+6（6/18/30/42/54/66/…）或 AUTO："
-            "填入具体边数即为硬设置，固件严格按该边数重建几何（不受几何模式与频率覆盖）；"
-            "填 AUTO 时才由几何模式/基波频率决定边数。"),
+            "磁链轨迹只提供六边形(6)/十八边形(18)/圆形(圆)，全频率按设置轨迹重建，不做自动切换。"),
             wraplength=900).grid(row=row, column=0, columnspan=4, sticky="w", padx=3, pady=2)
         row += 1
 
-        # 磁链轨迹预览：与固件 dtc.c::build_geometry() 同构的 6/18 几何。
-        preview = ttk.LabelFrame(self.detail, text="磁链轨迹预览（六边形/十八边形）", padding=4)
+        # 磁链轨迹预览与固件 dtc.c 几何同构，直接跟随上方"磁链轨迹"实际下发值。
+        preview = ttk.LabelFrame(self.detail, text="磁链轨迹预览（跟随实际设置）", padding=4)
         preview.grid(row=row, column=0, columnspan=4, sticky="w", padx=3, pady=4)
         row += 1
-        ttk.Label(preview, text="轨迹形状").grid(row=0, column=0, sticky="w", padx=3, pady=2)
-        shape_cb = ttk.Combobox(preview, textvariable=self.dtc_trajectory_style,
-                                values=DTC_EDGE_STYLES,
-                                state="readonly", width=28)
-        shape_cb.grid(row=0, column=1, sticky="w", padx=3, pady=2)
-        shape_cb.bind("<<ComboboxSelected>>", lambda _e: self._schedule_dtc_preview())
         canvas = tk.Canvas(preview, width=320, height=240, bg="#ffffff",
                            relief="sunken", borderwidth=1)
-        canvas.grid(row=1, column=0, columnspan=2, sticky="w", padx=3, pady=3)
+        canvas.grid(row=0, column=0, columnspan=2, sticky="w", padx=3, pady=3)
         self._dtc_preview_canvas = canvas
         self._draw_dtc_trajectory(canvas)
 
