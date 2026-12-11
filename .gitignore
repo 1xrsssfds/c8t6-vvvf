@@ -40,6 +40,9 @@ local.properties
 Thumbs.db
 mx.scratch
 
+# 本地保留、不入仓库的开关角原始数据
+poly_switchangle/from_swangle/
+
 # 保留工程配置
 !.settings/
 !.vscode/
