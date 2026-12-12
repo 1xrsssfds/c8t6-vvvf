@@ -14,13 +14,13 @@
 
 固件控制拍为 44.1 kHz，与参考应用的音频线程采样率一致。这样滞环带宽、每拍切向误差、最大开关速率在物理上可比。
 
-![图 4 DTC 控制环数据流（每 44.1 kHz 一拍）](images/dtc_04_control_loop.png)
+![图 4 DTC 控制环数据流（每 44.1 kHz 一拍）](https://raw.githubusercontent.com/1xrsssfds/c8t6-vvvf/main/theory/images/dtc_04_control_loop.png)
 
 图 4 给出一拍内的数据流：按当前频率与几何生成参考轨迹，积分虚拟磁链，把误差投影到参考切线并累积，再判决零矢量或有源矢量，写 TIM1 强制电平并反馈到下一拍。输出电压改变磁链，构成闭环。
 
 ### 1.2 六个有源电压矢量
 
-![图 1 两电平逆变器六个有源电压矢量](images/dtc_01_active_vectors.png)
+![图 1 两电平逆变器六个有源电压矢量](https://raw.githubusercontent.com/1xrsssfds/c8t6-vvvf/main/theory/images/dtc_01_active_vectors.png)
 
 六个有源矢量相隔 60°，构成正六边形：
 
@@ -45,7 +45,7 @@ step_q15 = dir × 2π × (4/3) / 44100 × f × 32768
 
 ### 1.3 磁链轨迹：六边形 / 十八边形 / 圆形
 
-![图 2 磁链轨迹：六边形 / 十八边形 / 圆形](images/dtc_02_flux_family.png)
+![图 2 磁链轨迹：六边形 / 十八边形 / 圆形](https://raw.githubusercontent.com/1xrsssfds/c8t6-vvvf/main/theory/images/dtc_02_flux_family.png)
 
 固件对外提供三种可下发磁链轨迹：六边形、十八边形与圆形，全频率以设置轨迹为准，不做自动切换。
 
@@ -95,7 +95,7 @@ s_dtc.virtual_flux_beta_norm_q15 = clamp(
 
 ### 1.5 滞环判决：advance_gate()
 
-![图 3 DTC 磁链滞环判决与开关表](images/dtc_03_hysteresis.png)
+![图 3 DTC 磁链滞环判决与开关表](https://raw.githubusercontent.com/1xrsssfds/c8t6-vvvf/main/theory/images/dtc_03_hysteresis.png)
 
 `advance_gate()` 是 DTC 的核心判决，每拍调用一次。它先把误差投影到参考切线并积分：
 
@@ -121,7 +121,7 @@ loop_integral += dot / |tan|;              /* 沿切线的累积误差 */
 
 其余细节：切向投影只关心沿轨迹前进方向的误差，法向误差由轨迹几何约束处理；`set_output_state()` 中的 `DTC_ADV_MIN_SWITCH_TICKS` 作为硬上限，防止扇区翻转时一拍内两次跳变进入近奈奎斯特区；当 `|tan|² < 64` 时切线无方向，本拍不累积误差。阈值由 `loopThresholdForMicroseconds(w_us)` 换算：`w_us × 1e-6` 秒再按控制拍折算为 Q15 积分阈值，滞环带宽由此与物理量对应，而不是拍数。
 
-![图 5 DTC 每拍判决的程序执行分支](images/dtc_05_decision_branches.png)
+![图 5 DTC 每拍判决的程序执行分支](https://raw.githubusercontent.com/1xrsssfds/c8t6-vvvf/main/theory/images/dtc_05_decision_branches.png)
 
 图 5 按 `advance_gate()` 的实际控制流给出判决分支：先判切线是否有效，再判累积误差是否越阈，越阈后按误差符号在零矢量与有源矢量之间选择，两条分支汇合后统一清零并输出。判断为假的分支保持 HOLD 或旁路，不产生额外跳变。
 
@@ -131,7 +131,7 @@ loop_integral += dot / |tan|;              /* 沿切线的累积误差 */
 
 DTC 用强制比较模式输出，不依赖载波：`TIM1->CCMR1/CCMR2` 的 `OCxM` 位设为强制有效/无效，`TIM1->EGR = COMG` 更新。每拍由 `advance_gate()` 判决零/有源矢量，`set_output_state()` 把 3 位状态写入三路强制电平，经 `BDTR.DTG` 插入死区、输出控制生成互补的 OCx/OCxN，再经栅极驱动到三相桥。`DTC_ADV_MIN_SWITCH_TICKS` 限制同一拍内的二次换向。这里与 SPWM 的比较匹配模式不同，是 DTC 不依赖载波的结果。
 
-![图 6 DTC 的定时器、输出与电流采样硬件结构](images/dtc_06_hardware.png)
+![图 6 DTC 的定时器、输出与电流采样硬件结构](https://raw.githubusercontent.com/1xrsssfds/c8t6-vvvf/main/theory/images/dtc_06_hardware.png)
 
 图 6 给出与 PWM 生成直接相关的硬件链路与信号流：TIM3 每 44.1 kHz 一拍触发判决，写强制电平，经 DTG 与输出控制驱动 `OCx/OCxN`，再经栅极驱动到三相桥。图下方时序的顶部信号源行是切向滞环积分轨迹，其下的门极波形为积分越阈后产生的真实零矢量/有源矢量交替序列：门极脉冲宽度不等、无固定载波周期，边沿带上升与下降时间，上管与下管互补。
 
