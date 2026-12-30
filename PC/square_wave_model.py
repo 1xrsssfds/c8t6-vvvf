@@ -1,7 +1,6 @@
 """Host-side six-step commutation model (BLHeli structure).
 
 Why this file exists
---------------------
 The MCU is a waveform generator. For an open-loop square drive every gate state
 at time t is a deterministic function of the strategy parameters, so the host
 can rebuild the switching sequence locally instead of asking the MCU to sample
@@ -15,7 +14,6 @@ the gates, which by construction can never show a carrier - the trace stayed a
 six-step level no matter what the duty was.
 
 BLHeli's real structure, reproduced here
-----------------------------------------
 * Six 60-degree sectors, 120-degree conduction.
 * Each sector drives one phase high (PWM leg), one phase low (return leg) and
   leaves the third floating with BOTH outputs disabled.
@@ -46,8 +44,8 @@ from __future__ import annotations
 
 import math
 
-# 120-degree conduction table, one row per 60-degree sector.
-# +1 sources current (PWM leg), -1 sinks current (return leg), 0 floats.
+# 120 度导通表，每 60 度扇区一行。
+# +1 输出电流（PWM 桥臂），-1 吸收电流（回流桥臂），0 浮空。
 SECTOR_STATES = (
     (1, -1, 0),    #   0- 60 deg   U+ V- Wf
     (1, 0, -1),    #  60-120 deg   U+ W- Vf
@@ -76,12 +74,12 @@ class SquareWaveModel:
         self.pulses_per_step = 1
         self.pwm_mode = PWM_MODE_NON_SYNC
         self._key = None
-        self._template = []          # [(offset within one electrical period, level)]
+        self._template = []          # [(一个电周期内的偏移, 电平)]
         self._period = 0.0
         self._phase_cache = ([], [], [])
         self._phase_cache_key = None
 
-    # ------------------------------------------------------------------ setup
+    # ------------------------------------------------------------------ 初始化
     def configure(self, freq_hz: float, duty: float, pulses_per_step: int,
                   pwm_mode: int) -> bool:
         """Update parameters; return True when the cached template was rebuilt.
@@ -128,11 +126,11 @@ class SquareWaveModel:
         self._phase_cache = ([], [], [])
         self._phase_cache_key = None
 
-    # -------------------------------------------------------------- primitives
+    # -------------------------------------------------------------- 基础函数
     @staticmethod
     def _pole_120(role: int, sub: float, duty: float, mode: int) -> float:
         if role == 0:
-            return 0.5                       # floating: back-EMF lifts the terminal
+            return 0.5                       # 浮空相：反电动势抬升端电压
         if mode == PWM_MODE_SYNC:
             lo = (1.0 - duty) * 0.5
             hi = (1.0 + duty) * 0.5
@@ -141,7 +139,7 @@ class SquareWaveModel:
             return 1.0 if sub < lo else 0.0
         if role > 0:
             return 1.0 if sub < duty else 0.0
-        return 0.0                           # return leg low side: on all carrier
+        return 0.0                           # 回流桥臂下管：整个载波周期导通
 
     @staticmethod
     def _pole_180(deg: float, sub: float, duty: float) -> float:
@@ -168,7 +166,7 @@ class SquareWaveModel:
             return (0.0, (1.0 - duty) * 0.5, (1.0 + duty) * 0.5, 1.0)
         return (0.0, duty, 1.0)
 
-    # ------------------------------------------------------------------ cache
+    # ------------------------------------------------------------------ 缓存
     def _build_template(self):
         """One electrical period of edges, without duplication per carrier."""
         if self.freq_hz <= 0.0:
@@ -198,7 +196,7 @@ class SquareWaveModel:
         self._template = edges
         self._period = period
 
-    # ------------------------------------------------------------------ query
+    # ------------------------------------------------------------------ 查询
     @classmethod
     def _phase_levels(cls, sector: int, sub: float, duty: float, mode: int):
         """Per-leg terminal voltage in {0.0, 0.5, 1.0}.
@@ -279,8 +277,8 @@ class SquareWaveModel:
         first = int(math.floor((t_start - origin) / period)) - 1
         last = int(math.ceil((t_end - origin) / period)) + 1
         cycle_count = last - first + 1
-        # Guard against a pathological window (e.g. 100 ms at 40 kHz carrier):
-        # the canvas cannot show more than a few thousand segments anyway.
+        # 防止异常窗口（如 40 kHz 载波下 100 ms）：
+        # 画布本就无法显示超过数千个线段。
         budget = max(64, max_points // max(1, len(self._template)))
         if cycle_count > budget:
             first = last - budget + 1
@@ -293,7 +291,7 @@ class SquareWaveModel:
                 if t_start < t <= t_end:
                     out.append((t, level))
         out.sort(key=lambda item: item[0])
-        # Coalesce duplicate timestamps so the renderer never draws zero-width steps.
+        # 合并重复时间戳，避免渲染器绘制零宽阶梯。
         merged = points
         for t, level in out:
             if abs(level - merged[-1][1]) <= 1e-9:

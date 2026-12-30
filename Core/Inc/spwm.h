@@ -18,26 +18,21 @@ extern "C" {
 #include <stdbool.h>
 #include "modifiy.h"
 
-/* Coherent control snapshot: angle, modulation index and time anchor are taken
- * in one masked section, so they always belong to the same carrier. */
+/* 一致控制快照：电角度、调制比与时间锚点在同一临界区读取，
+   确保属于同一载波周期。 */
 typedef struct
 {
-    uint32_t phase_q32;      /* electrical angle at the snapshot instant */
-    uint32_t amplitude_q16;  /* modulation index in force at that instant */
-    uint32_t cycle_anchor;   /* DWT->CYCCNT of the snapshot */
+    uint32_t phase_q32;      /* 快照时刻的电角度 */
+    uint32_t amplitude_q16;  /* 快照时刻生效的调制比 */
+    uint32_t cycle_anchor;   /* 快照时刻的 DWT->CYCCNT */
 } SpwmControlState_t;
 
 void SPWM_Init(void);
-/* Live modulation index for SPWM/THI/DPWM. 1.0 = 65536; values above 65536 give
- * overmodulation. Square mode is exempt.
- *
- * PUBLISH ONLY: the value is adopted by the carrier ISR at the next UEV, so a
- * write from any context - including a current-loop ISR that the carrier can
- * preempt - never changes the duty of the carrier already being synthesized.
- * A control pass must therefore sample SPWM_CaptureControlState() FIRST and
- * publish its result afterwards. */
+/* SPWM/THI/DPWM 的实时调制比，1.0 对应 65536，超过即过调制，方波除外。
+   该值在下一个 UEV 由载波中断采用，任何上下文写入都不会改动正在合成的载波占空比；
+   控制周期应先调用 SPWM_CaptureControlState() 采样，再发布计算结果。 */
 void SPWM_SetAmplitudeQ16(uint32_t amplitude_q16);
-/* Modulation index currently in force (the value the last CCR set used). */
+/* 当前生效的调制比（最近一次写 CCR 使用的值）。 */
 uint32_t SPWM_GetAmplitudeQ16(void);
 bool SPWM_SetPhaseReverse(bool reverse);
 void SPWM_SetFrequency(uint32_t freq_x10, const ModulationConfig_t *cfg);
@@ -51,12 +46,11 @@ uint32_t SPWM_CapturePhaseAndHold(uint8_t *state_mask, uint32_t *cycle_anchor);
 void SPWM_ResumeHeld(void);
 bool SPWM_StartHandover(uint32_t phase_q32, uint8_t held_state_mask,
                         uint32_t cycle_anchor, uint32_t freq_x10);
-/* Deterministic, flux-independent handover: the target carrier count is solved
- * from the requested output state and the source vector's remaining time. */
+/* 不依赖磁链的确定性交接：由请求输出状态与源矢量剩余时间解算目标载波计数。 */
 bool SPWM_StartFromHandover(uint32_t phase_q32, uint8_t state_mask,
                             uint32_t cycle_anchor, uint32_t remaining_core_cycles,
                             uint32_t freq_x10);
-/* Remaining time to the next compare edge of the live carrier, in DWT core cycles. */
+/* 当前载波到下一次比较边沿的剩余时间，单位 DWT 核心周期。 */
 bool SPWM_GetNextEdgeCoreCycles(uint32_t *remaining_core_cycles);
 uint8_t SPWM_GetOutputState(void);
 void SPWM_GetPhaseAndOutputState(uint32_t *phase_q32, uint8_t *state_mask,
@@ -65,23 +59,18 @@ uint8_t SPWM_GetPreparedStateMismatch(uint32_t phase_q32,
                                      uint8_t target_state_mask);
 void SPWM_ResetPhase(void);
 uint32_t SPWM_GetPhaseQ32(void);
-/* Snapshot for a current-control pass. Call it BEFORE computing the voltage
- * command and publish the result through SPWM_SetAmplitudeQ16() afterwards:
- * the published index is adopted by the carrier ISR at the next UEV, so the
- * applied vector always follows the angle it was computed from. Returns false
- * when no carrier is running (the phase is then the held phase). */
+/* 电流控制周期的快照，先调用本函数再计算电压指令，随后通过
+   SPWM_SetAmplitudeQ16() 发布；无载波运行时返回 false，相位保持原值。 */
 bool SPWM_CaptureControlState(SpwmControlState_t *state);
-/* Phase associated with the CCR duty values already loaded at the current TIM1
-   update boundary. Capture code calls this before SPWM_TIM1_UpdateISR advances
-   the reference and writes the next duty set. */
+/* 当前 TIM1 更新边界已装入 CCR 的占空比所对应的相位。
+   捕获代码在 SPWM_TIM1_UpdateISR 推进参考并写入下一组占空比前调用。 */
 uint32_t SPWM_GetActiveDutyPhaseQ32(void);
 void SPWM_SetPhaseQ32(uint32_t phase_q32);
 bool SPWM_IsRunning(void);
 void SPWM_TIM1_UpdateISR(void);
 void SPWM_ConfigureBase(void);
-/* The asynchronous carrier is intentionally free-running: it follows the
-   strategy table (including random/sliding carrier segments) and is never
-   re-quantized to an integer multiple of the fundamental. */
+/* 异步载波自由运行，跟随策略表（含随机/滑动载波段），
+   不重新量化为基波频率的整数倍。 */
 
 #ifdef __cplusplus
 }

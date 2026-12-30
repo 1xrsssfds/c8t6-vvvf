@@ -6,18 +6,12 @@ from __future__ import annotations
 import math
 
 BAUD_DEFAULT = "115200"
-# Rates both the firmware (36 MHz APB1 USART2) and common USB-UART bridges
-# (CH340 / CP210x / FT232) accept. This list is authoritative: the host may
-# only ever request one of these, never an arbitrary number, so the MCU's
-# whitelist and the PC combo box can never disagree.
-# Standard UART rate ladder (integer divisions of 1.8432 MHz), which is also
-# what every mainstream USB-UART bridge accepts:
-#   9600 / 19200 / 38400 / 57600 / 115200 / 230400 / 460800 / 921600
-# 921600 is the ladder ceiling and the only top speed supported by ALL common
-# bridges (classic CP2102 tops out there; CH340/FT232 allow more). 1 Mbps and
-# 2 Mbps divide exactly on this MCU but are not standard rates and are dropped:
-# CP2102 cannot do 1 Mbps, and 2 Mbps leaves only a 5 us RXNE interrupt period.
-# Keep this list byte-identical to s_supported_baud[] in Core/Src/usart2_io.c.
+# 固件（36 MHz APB1 USART2）与常见 USB 转串口芯片（CH340/CP210x/FT232）
+# 均支持的波特率列表。上位机仅请求列表中的值，与 MCU 白名单一致。
+# 上限 921600，为所有常见桥接芯片支持的最高标准速率；
+# 1 Mbps 与 2 Mbps 虽可整除但非标准速率，CP2102 不支持 1 Mbps，
+# 2 Mbps 的 RXNE 中断间隔仅 5 us。列表须与 Core/Src/usart2_io.c 的
+# s_supported_baud[] 一致。
 BAUD_RATES = [9600, 19200, 38400, 57600, 115200, 230400, 460800, 921600]
 BAUD_AUTO = "自动扫描"
 
@@ -60,9 +54,8 @@ def deadtime_us_to_dtg(microseconds: float,
         raise ValueError("死区时间必须是非负有限数值")
     if clock <= 0:
         raise ValueError("TIM1 时钟必须大于 0")
-    # Firmware reports actual time as integer nanoseconds. Subtract half a
-    # nanosecond before ceiling so reading 667 ns for DTG=48 and applying it
-    # again remains DTG=48 instead of drifting upward to 49.
+    # 固件以整数纳秒上报实际时间，向上取整前先减去半个纳秒，
+    # 使 DTG=48 读回 667 ns 再换算仍为 48。
     exact_ticks = value * clock / 1_000_000.0
     half_reported_ns_ticks = clock / 2_000_000_000.0
     ticks = int(math.ceil(exact_ticks - half_reported_ns_ticks - 1e-12))
@@ -102,17 +95,14 @@ def normalize_baud(text):
 RATIO_SCALE = 1_000_000
 EXP_SCALE = 1_000
 FREQ_SCALE = 10
-# Sized against the firmware SRAM budget (STM32F103C8T6: 20 KiB). Each segment
-# costs SRAM three times over (acceleration set + deceleration set + UART
-# staging buffer), so these must stay equal to MODIFIY_PARAMETER_CAPACITY /
-# MODIFIY_CASCADE_TIER_CAPACITY in Core/Inc/modifiy.h.
+# 按固件 SRAM 预算（20 KiB）设定，每段在加速度表、减速表与串口暂存区
+# 各占一份，须与 Core/Inc/modifiy.h 的容量宏一致。
 MAX_DEVICE_SEGMENTS = 16
 MAX_DEVICE_CASCADE_TIERS = 8
 DEFAULT_SEGMENT_COUNT = 8
 
-# Frequency ceilings, kept in sync with the firmware MODIFIY_* macros.
-# Wire units are 0.1 Hz for every frequency field and microseconds for the
-# random-carrier interval.
+# 频率上限与固件 MODIFIY_* 宏同步；频率字段单位 0.1 Hz，
+# 随机载波间隔单位微秒。
 FUNDAMENTAL_MAX_HZ = 20_000.0
 CARRIER_MAX_HZ = 100_000.0
 RANDOM_AMPLITUDE_MAX_HZ = 19_999.9
@@ -121,24 +111,23 @@ RANDOM_INTERVAL_MAX_MS = 65_535.0
 FREQ_MAX_X10 = int(round(FUNDAMENTAL_MAX_HZ * FREQ_SCALE))
 CARRIER_MAX_X10 = int(round(CARRIER_MAX_HZ * FREQ_SCALE))
 RANDOM_AMPLITUDE_MAX_X10 = int(round(RANDOM_AMPLITUDE_MAX_HZ * FREQ_SCALE))
-INTERVAL_SCALE = 1_000  # milliseconds on screen -> microseconds on the wire
+INTERVAL_SCALE = 1_000  # 界面毫秒换算为线路微秒
 RANDOM_INTERVAL_MIN_US = int(round(RANDOM_INTERVAL_MIN_MS * INTERVAL_SCALE))
 RANDOM_INTERVAL_MAX_US = int(round(RANDOM_INTERVAL_MAX_MS * INTERVAL_SCALE))
 PROTOCOL_HELLO = "HELLO,VESC_VVVF,READY"
+BOOTLOADER_HELLO = "HELLO,VESC_VVVF,BOOTLOADER"
 
-# --- VESC standard wire format --------------------------------------------
-# One format only: control/config text travels in COMM_TERMINAL_CMD (20) frames
-# and the board answers with COMM_PRINT (21) frames. Waveform batches travel in
-# COMM_CUSTOM_APP_DATA (36) frames. No raw ASCII or single-byte dialect remains.
+# VESC 标准帧格式：控制与配置文本走 COMM_TERMINAL_CMD (20)，
+# 应答走 COMM_PRINT (21)，波形批次走 COMM_CUSTOM_APP_DATA (36)。
 VESC_START_SHORT = 0x02
 VESC_START_MEDIUM = 0x03
 VESC_END = 0x03
 VESC_COMM_FW_VERSION = 0
+VESC_COMM_SET_CURRENT_BRAKE = 7
+VESC_COMM_SET_RPM = 8
 VESC_COMM_TERMINAL_CMD = 20
 VESC_COMM_PRINT = 21
 VESC_COMM_CUSTOM_APP_DATA = 36
-COMPACT_OK = "OK"
-COMPACT_ERR = "ERR"
 
 
 def vesc_crc16(data: bytes | bytearray) -> int:
@@ -164,88 +153,65 @@ def vesc_frame(payload: bytes | bytearray) -> bytes:
 
 
 class VescStreamParser:
-    """Byte-wise VESC frame decoder; tolerates split and coalesced reads."""
+    """Byte-stream VESC frame decoder with sliding resynchronisation.
+
+    Tolerates split and coalesced reads. A candidate header that fails the
+    CRC/end-byte check only discards its first byte instead of trusting its
+    length field, so a stray / lost byte can never trap the decoder on a
+    fabricated length while many valid frames keep arriving behind it.
+
+    设备链路只使用短帧（载荷 ≤255），因此解析器仅认 0x02 为帧起始；
+    0x03 一律按帧结束字节或杂散处理。若把 0x03 当候选中帧头，杂散字
+    节可伪造出恰落在合法区间的长度（1..15 高字节），与真实中帧无法
+    区分，等待不到后续字节时会让整条流停顿、吞掉后面的有效帧。
+    """
+
+    _MAX_PAYLOAD = 4096
 
     def __init__(self) -> None:
-        self.reset()
+        self._buffer = bytearray()
 
     def reset(self) -> None:
-        self._state = 0          # 0 idle, 1 length, 2 payload, 3 crc
-        self._length = 0
-        self._header_bytes = 0
-        self._pos = 0
-        self._payload = bytearray()
-        self._crc_high = 0
-        self._crc_low = 0
+        self._buffer.clear()
 
     def feed(self, data: bytes | bytearray) -> list[bytes]:
         frames: list[bytes] = []
-        for byte in data:
-            retried = False
-            while True:
-                if self._state == 0:
-                    if byte == VESC_START_SHORT:
-                        self._state = 1
-                        self._header_bytes = 1
-                        self._length = 0
-                        self._pos = 0
-                        break
-                    if byte == VESC_START_MEDIUM:
-                        self._state = 1
-                        self._header_bytes = 2
-                        self._length = 0
-                        self._pos = 0
-                        break
-                    break
-                if self._state == 1:
-                    self._length = (self._length << 8) | byte
-                    self._pos += 1
-                    if self._pos >= self._header_bytes:
-                        if self._length == 0 or self._length > 4096:
-                            self.reset()
-                            retried = True
-                            continue
-                        self._payload = bytearray()
-                        self._pos = 0
-                        self._state = 2
-                    break
-                if self._state == 2:
-                    self._payload.append(byte)
-                    if len(self._payload) >= self._length:
-                        self._state = 3
-                    break
-                # state 3: CRC high, CRC low, end byte
-                if self._pos == 0:
-                    self._crc_high = byte
-                    self._pos = 1
-                    break
-                if self._pos == 1:
-                    self._crc_low = byte
-                    self._pos = 2
-                    break
-                crc_rx = (self._crc_high << 8) | self._crc_low
-                if byte == VESC_END and crc_rx == vesc_crc16(self._payload):
-                    frames.append(bytes(self._payload))
-                self.reset()
+        if not data:
+            return frames
+        buf = self._buffer
+        buf.extend(data)
+        n = len(buf)
+        pos = 0
+        while True:
+            while pos < n and buf[pos] != VESC_START_SHORT:
+                pos += 1
+            if pos >= n:
                 break
-            if retried:
-                # Re-process the offending byte as a possible new frame start.
-                if byte in (VESC_START_SHORT, VESC_START_MEDIUM):
-                    self._state = 1
-                    self._header_bytes = 1 if byte == VESC_START_SHORT else 2
-                    self._length = 0
-                    self._pos = 0
+            header = 2
+            if pos + header > n:
+                break
+            length = buf[pos + 1]
+            if length == 0 or length > self._MAX_PAYLOAD:
+                pos += 1
+                continue
+            total = header + length + 3
+            if pos + total > n:
+                break
+            payload_start = pos + header
+            payload = bytes(buf[payload_start:payload_start + length])
+            crc_rx = (buf[payload_start + length] << 8) | buf[payload_start + length + 1]
+            if (buf[payload_start + length + 2] == VESC_END
+                    and crc_rx == vesc_crc16(payload)):
+                frames.append(payload)
+                pos += total
+            else:
+                # 假起始字节：只前移一个字节，在已收到的数据里重新找真帧。
+                pos += 1
+        if pos:
+            del buf[:pos]
         return frames
 
 
-def compact_command(canonical: str) -> str:
-    """Canonical CSV text for one command."""
-    return canonical.strip("\r\n")
-
-
-def expand_compact_reply(canonical: str, wire: str) -> str:
-    """VESC replies are already canonical and pass through unchanged."""
-    return wire
 WAVE_STREAM_MAGIC = b"\xA5\x5A"
 WAVE_STREAM_TYPE_PWM = 1
 WAVE_STREAM_TYPE_EVENT = 2
@@ -281,15 +247,14 @@ def decode_wave_stream_frame(buffer: bytes | bytearray, offset: int = 0):
     frame_type = buffer[offset + 2]
     count = buffer[offset + 5]
     if frame_type == WAVE_STREAM_TYPE_PWM and 1 <= count <= 32:
-        # v2: each PWM sample carries all three TRUE phase duties (U/V/W from
-        # TIM1 CCR1/CCR2/CCR3) plus the little-endian period word. No phase is
-        # inferred on the host.
+        # v2：每个 PWM 样本含三相真实占空比（TIM1 CCR1/CCR2/CCR3）
+        # 与小端周期字，上位机不推算任何一相。
         payload_length = count * 5
     elif frame_type == WAVE_STREAM_TYPE_EVENT and 1 <= count <= 64:
         payload_length = count * 2
     elif frame_type == WAVE_STREAM_TYPE_DTC_COMPACT and 1 <= count <= 64:
-        # DTC compact records: one byte normally; code 31 in the 5-bit delta
-        # field escapes to a following uint16 delta (all time units are 8 us).
+        # DTC 紧凑记录：通常为 1 字节，5 位增量字段中的 31 转义为
+        # 后续 uint16 增量；时间单位 8 us。
         cursor = offset + 8
         for _ in range(count):
             if cursor >= len(buffer):
@@ -301,10 +266,9 @@ def decode_wave_stream_frame(buffer: bytes | bytearray, offset: int = 0):
             cursor += record_length
         payload_length = cursor - (offset + 8)
     elif frame_type == WAVE_STREAM_TYPE_CURRENT and 1 <= count <= 16:
-        # Binary current records: 8 bytes each = Iu/Iv/Iw (int16 LE, mA) plus
-        # the DC-bus voltage (uint16 LE, 0.1 V units). All engineering-unit
-        # conversion happened on the MCU via its existing ADC helpers; the host
-        # only rescales mA->A and 0.1 V->V, with no sensor constants involved.
+        # 二进制电流记录每条 8 字节：Iu/Iv/Iw（int16 小端，mA）与母线电压
+        # （uint16 小端，0.1 V）；工程值由 MCU 换算，上位机仅做 mA→A 与
+        # 0.1 V→V 缩放。
         payload_length = count * 8
     elif frame_type == WAVE_STREAM_TYPE_RESET and count == 1:
         payload_length = 1
@@ -360,8 +324,7 @@ def choose_scope_trigger(markers, now_s: float, window_s: float,
         if trigger_time <= complete_end + eps:
             return marker
     if not_before_s is None:
-        # First acquisition: no complete marker yet, anchor to the newest one so
-        # the sweep can start filling towards the right.
+        # 首次采集尚无完整标记，锚定到最新标记使扫描向右填充。
         for marker in reversed(markers):
             trigger_time = float(marker[0])
             if floor_s <= trigger_time <= now_s + eps:
@@ -370,13 +333,24 @@ def choose_scope_trigger(markers, now_s: float, window_s: float,
 
 
 MODE_LABELS = {
-    "异步调制": "ASYNC", "同步调制": "SYNC", "开关角调制": "CHM",
-    "方波调制": "SQUARE", "级联": "CASCADE", "磁链滞环（DTC）": "DTC",
+    "异步调制": "ASYNC", "同步调制": "SYNC", "开关角调制": "SWAngle",
+    "中间60°调制": "MID60", "折角调制": "FOLD", "方波调制": "SQUARE",
+    "磁链滞环（DTC）": "DTC", "级联": "CASCADE",
 }
 MODE_FROM_CODE = {value: key for key, value in MODE_LABELS.items()}
+# 中间60°/折角调制是 UI 分组令牌：下发时映射为开关角调制并锁定 CP/EP 族。
+GROUPED_MODE_TOKENS = ("MID60", "FOLD")
+
+
+def normalize_mode_token(token: str) -> str:
+    """线协议模式令牌归一化，CHM 映射到 SWAngle。"""
+    return "SWAngle" if token == "CHM" else token
 BASE_MODE_LABELS = {key: value for key, value in MODE_LABELS.items() if value != "CASCADE"}
-CASCADE_CHILD_MODE_LABELS = {key: value for key, value in MODE_LABELS.items() if value not in ("CASCADE", "DTC")}
-CARRIER_LABELS = {"固定载波（FIXED）": "FIXED", "自动载波（AUTO）": "AUTO"}
+# 级联子策略固件只认 ASYNC/SYNC/SWAngle/SQUARE；中间60°/折角是主界面的
+# UI 分组令牌，不下发给级联子段。
+CASCADE_CHILD_MODE_LABELS = {key: value for key, value in MODE_LABELS.items()
+                             if value not in ("CASCADE", "DTC", "MID60", "FOLD")}
+CARRIER_LABELS = {"固定载波": "FIXED", "自动载波": "AUTO"}
 CARRIER_FROM_CODE = {value: key for key, value in CARRIER_LABELS.items()}
 # 方波只有一种导通拓扑：120° 浮空（一桥臂斩波、一桥臂常通/斩波、第三相
 # 浮空），所以拓扑没有令牌。剩下两个自由度各一个独立开关。
@@ -389,7 +363,7 @@ SQUARE_DUTY_SCALE = 1.0 / SQUARE_FULL_MODULATION_RATIO
 
 # 开关一：载波来源（下面的 SQUARE_CHOP_LABELS）。
 #   SYNC  - 同步倍频载波：每一步（60° 电角度）固定 N 个脉冲，载波频率 =
-#           6N*f；N = 1 且 m = 1.273 就是原来的六步方波，报文为 SYNC,1。
+#           6N*f；N = 1 且 m = 1.273 即六步方波，报文为 SYNC,1。
 #   ASYNC - 独立斩波频率：取自载波字段，恒定（FIXED）或随基波按斜率变化
 #           （AUTO），并可叠加随机偏移。
 SQUARE_CHOP_LABELS = {
@@ -397,22 +371,20 @@ SQUARE_CHOP_LABELS = {
     "独立斩波频率": "ASYNC",
 }
 SQUARE_CHOP_FROM_CODE = {value: key for key, value in SQUARE_CHOP_LABELS.items()}
-# 开关二：续流方式（与载波来源正交，所以方波共 2x2 种组合）。取值与 VESC
-# 的 pwm_mode 一致，报文里是紧跟模式名的一个纯数字字段。
-#   0 - 非同步续流：回流桥臂低边常通，关断期电流走输出桥臂低边体二极管。
-#   1 - 同步整流  ：回流桥臂低边同步斩波，关断期两个低边 MOSFET 同时续流。
+# 开关二：续流方式（与载波来源正交，所以方波共 2x2 种组合）。值为线协议
+# 名字字符串：DIODE（二极管续流）/ SYNC_RECT（同步整流）/ THREE_PHASE（三相同时斩波）。
 SQUARE_PWM_LABELS = {
-    "二极管续流（120°，回流常通）": 0,
-    "同步整流（120°，回流斩波）": 1,
-    "三相同时斩波（180°）": 2,
+    "二极管续流": "DIODE",
+    "同步整流": "SYNC_RECT",
+    "三相同时斩波": "THREE_PHASE",
 }
 SQUARE_PWM_FROM_CODE = {code: label for label, code in SQUARE_PWM_LABELS.items()}
-SQUARE_PWM_DEFAULT = 0
-# 原来的六步方波 = 同步斩波每步 1 个脉冲、满占空比（调制比 m = 1.273）。
+SQUARE_PWM_DEFAULT = "DIODE"
+# 六步方波 = 同步斩波每步 1 个脉冲、满占空比（调制比 m = 1.273）。
 SQUARE_SIXSTEP_PULSES_PER_STEP = 1
 # 与固件 MODIFIY_SQUARE_MAX_PULSES_PER_STEP 同值：sync_n = 6N 必须落在 uint16 内。
 SQUARE_MAX_PULSES_PER_STEP = 10922
-RATIO_LABELS = {"固定调制比（FIXED）": "FIXED", "自动调制比（AUTO）": "AUTO"}
+RATIO_LABELS = {"固定调制比": "FIXED", "自动调制比": "AUTO"}
 RATIO_FROM_CODE = {value: key for key, value in RATIO_LABELS.items()}
 WAVEFORMS = [
     "SPWM 正弦参考（三角载波）", "DPWM0", "DPWM1", "DPWM2", "DPWM_MIN", "DPWM_MAX",
@@ -420,37 +392,54 @@ WAVEFORMS = [
 ]
 WAVEFORM_TO_ID = {name: index for index, name in enumerate(WAVEFORMS)}
 WAVEFORM_FROM_ID = {index: name for index, name in enumerate(WAVEFORMS)}
-# Bank IDs are protocol indices from the firmware's poly_model.h enum. Until a
-# connected firmware reports its catalog, show neutral placeholders instead of
-# embedding strategy names in the PC application. Lists/dicts are mutated in place
-# because strategy_editor imports these objects directly.
+# 线协议波形名（与固件 s_waveform_names 一致），索引与 WAVEFORMS 对齐。
+WAVEFORM_WIRE_NAMES = [
+    "SPWM", "DPWM0", "DPWM1", "DPWM2", "DPWM_MIN", "DPWM_MAX",
+    "THI_SIN", "THI_TRI", "DPWM3",
+]
+WAVEFORM_TO_WIRE = {name: WAVEFORM_WIRE_NAMES[i] for i, name in enumerate(WAVEFORMS)}
+WAVEFORM_FROM_WIRE = {wire: name for name, wire in WAVEFORM_TO_WIRE.items()}
+# Bank ID 为固件 poly_model.h 枚举中的协议索引；连接固件上报目录前
+# 显示中性占位，不在 PC 端写死策略名。列表与字典就地修改，
+# 供 strategy_editor 直接引用。
 ALT_BANK_AUTO = "自动选择（AUTO）"
-# Populated from the local poly_model.c/.h at startup, then confirmed by the
-# live STRATEGY,CATALOG response.  Do not mirror generated strategy names here.
+# 启动时从本地 poly_model.c/.h 填充，再由 STRATEGY,CATALOG 应答确认。
 BANKS: list[str] = []
 BANK_TO_ID = {name: index for index, name in enumerate(BANKS)}
 BANK_FROM_ID = {index: name for index, name in enumerate(BANKS)}
 ALT_BANKS = list(BANKS)
 ALT_BANK_TO_ID = dict(BANK_TO_ID)
 ALT_BANK_FROM_ID = dict(BANK_FROM_ID)
-# Populated at runtime from STRATEGY,CATALOG returned by the MCU.
-#: Switching angles per quadrant (0..90 deg), straight from poly_model's a_num.
-CHM_PULSES: dict[int, int] = {}
-CHM_MODEL: dict[int, dict] = {}
+# 运行时由 STRATEGY,CATALOG 填充。
+# 每象限开关角数（0..90 度），取自 poly_model 的 a_num。
+SWA_PULSES: dict[int, int] = {}
+SWA_MODEL: dict[int, dict] = {}
 BANK_NAMES_BY_ID: dict[int, str] = {}
 
-# ===== 计算型开关角策略（CP / EP） =====
-# 固件 poly_model.h: 前 4 个 bank 是查表策略，之后连续 11 个 bank 由解析式
-# 实时计算开关角，没有查表模型（STRATEGY,CATALOG 里 a_num/seg_num 上报为 0）。
-COMPUTED_BANK_BASE = 4
-COMPUTED_BANK_NAMES = (
-    "CP15", "CP13", "CP11", "CP9", "CP7", "CP5", "CP3",
-    "EP9", "EP7", "EP5", "EP3",
-)
+# 计算型开关角策略（CP / EP）与查表策略数量均从当前固件源码解析，
+# 不写死查表策略个数。固件 poly_model.h 定义查表枚举，app_switchangle.h
+# 定义 CP/EP 计算型枚举；无法解析时保持空目录，由固件 STRATEGY,CATALOG 补齐。
+try:
+    from poly_model_generator import load_switchangle_layout as _load_switchangle_layout
+    _LAYOUT = _load_switchangle_layout()
+except Exception:
+    _LAYOUT = {"lookup_count": 0, "computed_names": []}
+COMPUTED_BANK_BASE = int(_LAYOUT.get("lookup_count", 0) or 0)
+COMPUTED_BANK_NAMES = tuple(_LAYOUT.get("computed_names") or ())
 BANK_FAMILY_LOOKUP = "查表策略"
 BANK_FAMILY_CP = "CP"
 BANK_FAMILY_EP = "EP"
-BANK_FAMILIES = (BANK_FAMILY_LOOKUP, BANK_FAMILY_CP, BANK_FAMILY_EP)
+BANK_FAMILY_CSV = "开关角表"
+BANK_FAMILIES = (BANK_FAMILY_LOOKUP, BANK_FAMILY_CP, BANK_FAMILY_EP, BANK_FAMILY_CSV)
+
+DYNAMIC_BANK_BASE = COMPUTED_BANK_BASE + len(COMPUTED_BANK_NAMES)
+CSV_PSEUDO_BASE = DYNAMIC_BANK_BASE + 1000
+CSV_BANK_NAMES: list[str] = []
+FLASH_TABLE_NAMES: set[str] = set()
+CSV_DISPLAY_TO_NAME: dict[str, str] = {}
+CSV_NAME_TO_DISPLAY: dict[str, str] = {}
+CSV_FLASH_TAG = ""
+CSV_PENDING_TAG = " [未写入]"
 
 
 def computed_bank_name(bank_id: int) -> str | None:
@@ -463,7 +452,47 @@ def bank_family(bank_id: int) -> str:
     idx = int(bank_id) - COMPUTED_BANK_BASE
     if idx < 0:
         return BANK_FAMILY_LOOKUP
+    if idx >= len(COMPUTED_BANK_NAMES):
+        return BANK_FAMILY_CSV
     return BANK_FAMILY_CP if idx < 7 else BANK_FAMILY_EP
+
+
+_LOCAL_CSV_DISPLAY_CACHE: list[str] | None = None
+
+
+def _local_csv_display_names() -> list[str]:
+    """扫描本地 switchangle 目录，返回未烧录表的显示名（带 [未写入] 标注）。"""
+    global _LOCAL_CSV_DISPLAY_CACHE
+    if _LOCAL_CSV_DISPLAY_CACHE is not None:
+        return _LOCAL_CSV_DISPLAY_CACHE
+    try:
+        from poly_model_generator import list_csv_banks
+        banks = list_csv_banks()
+        device_set = set(CSV_BANK_NAMES)
+        result = []
+        for bank in banks:
+            name = bank["name"]
+            if name not in device_set:
+                result.append(name + CSV_PENDING_TAG)
+        _LOCAL_CSV_DISPLAY_CACHE = result
+        return result
+    except Exception:
+        _LOCAL_CSV_DISPLAY_CACHE = []
+        return []
+
+
+def is_pending_display(display) -> bool:
+    """显示名是否为尚未烧录到设备的本地开关角表。"""
+    text = str(display or "")
+    return bool(CSV_PENDING_TAG) and text.endswith(CSV_PENDING_TAG)
+
+
+def strip_pending_tag(display) -> str:
+    """去掉显示名尾部的 [未写入] 标注，返回原始表名。"""
+    text = str(display or "")
+    if CSV_PENDING_TAG and text.endswith(CSV_PENDING_TAG):
+        return text[:-len(CSV_PENDING_TAG)].strip()
+    return text.strip()
 
 
 def bank_names_for_family(family: str) -> list[str]:
@@ -472,10 +501,109 @@ def bank_names_for_family(family: str) -> list[str]:
         return list(COMPUTED_BANK_NAMES[:7])
     if family == BANK_FAMILY_EP:
         return list(COMPUTED_BANK_NAMES[7:])
+    if family == BANK_FAMILY_CSV:
+        # 开关角表族＝已登记查表策略（现为空）＋设备动态表。
+        builtin = [BANK_FROM_ID[i] for i in sorted(BANK_FROM_ID)
+                   if i < COMPUTED_BANK_BASE]
+        merged = list(builtin)
+        seen = set(builtin)
+        for name in CSV_BANK_NAMES:
+            display = CSV_NAME_TO_DISPLAY.get(name, name)
+            if display not in seen:
+                merged.append(display)
+                seen.add(display)
+        return merged
     return [BANK_FROM_ID[i] for i in sorted(BANK_FROM_ID) if i < COMPUTED_BANK_BASE]
 
 
-# ===== DTC 磁链轨迹：对外开放六边形/十八边形/圆形，内核保留 12c+6 通用构造 =====
+def dynamic_table_names() -> list[str]:
+    """设备已烧录的动态开关角表显示名（开关角调制「具体策略」候选）。"""
+    names = []
+    for name in CSV_BANK_NAMES:
+        display = CSV_NAME_TO_DISPLAY.get(name, name)
+        if display not in names:
+            names.append(display)
+    return names
+
+
+def cp_family_names() -> list[str]:
+    """中间60°调制（CP 计算型族）候选名单。"""
+    return list(COMPUTED_BANK_NAMES[:7])
+
+
+def ep_family_names() -> list[str]:
+    """折角调制（EP 计算型族）候选名单。"""
+    return list(COMPUTED_BANK_NAMES[7:])
+
+
+def is_cp_bank_id(bank_id: int) -> bool:
+    idx = int(bank_id) - COMPUTED_BANK_BASE
+    return 0 <= idx < 7
+
+
+def is_ep_bank_id(bank_id: int) -> bool:
+    idx = int(bank_id) - COMPUTED_BANK_BASE
+    return 7 <= idx < len(COMPUTED_BANK_NAMES)
+
+
+def is_ep_bank_name(name: str) -> bool:
+    """按名称判断是否 EP 计算型策略（目录未回读时 ALT_BANK_TO_ID 为空也能用）。"""
+    text = str(name or "").strip().upper()
+    return text in {n.upper() for n in COMPUTED_BANK_NAMES[7:]}
+
+
+def set_dynamic_bank_base(base: int) -> None:
+    """按固件目录实际长度设置动态表起始 ID（不假设固定查表数量）。"""
+    global COMPUTED_BANK_BASE, DYNAMIC_BANK_BASE
+    base = int(base)
+    COMPUTED_BANK_BASE = max(0, base - len(COMPUTED_BANK_NAMES))
+    DYNAMIC_BANK_BASE = base
+
+
+def is_csv_pseudo_id(bank_id: int) -> bool:
+    return int(bank_id) >= CSV_PSEUDO_BASE
+
+
+def csv_name_from_pseudo_id(bank_id: int) -> str | None:
+    idx = int(bank_id) - CSV_PSEUDO_BASE
+    return CSV_BANK_NAMES[idx] if 0 <= idx < len(CSV_BANK_NAMES) else None
+
+
+def set_flash_table_catalog(flash_names) -> None:
+    """按设备 Flash 中实际存在的开关角表刷新动态表目录。
+
+    本函数只登记设备端（STRATEGY,DYNAMIC）上报的表并推导动态表 ID；
+    「开关角表」下拉的完整可选列表由 bank_names_for_family 给出——它是
+    设备动态表与本地 CSV 目录的合并结果。
+    """
+    global _LOCAL_CSV_DISPLAY_CACHE
+    _LOCAL_CSV_DISPLAY_CACHE = None  # 设备表变化时清除本地 CSV 缓存
+    names = [str(name).strip() for name in flash_names or [] if str(name).strip()]
+    for display in list(CSV_DISPLAY_TO_NAME):
+        ALT_BANK_TO_ID.pop(display, None)
+    for bank_id in list(ALT_BANK_FROM_ID):
+        if bank_id >= DYNAMIC_BANK_BASE:
+            ALT_BANK_FROM_ID.pop(bank_id, None)
+    CSV_BANK_NAMES[:] = names
+    FLASH_TABLE_NAMES.clear()
+    FLASH_TABLE_NAMES.update(names)
+    CSV_DISPLAY_TO_NAME.clear()
+    CSV_NAME_TO_DISPLAY.clear()
+    for idx, name in enumerate(names):
+        display = name + CSV_FLASH_TAG
+        CSV_DISPLAY_TO_NAME[display] = name
+        CSV_NAME_TO_DISPLAY[name] = display
+        bank_id = DYNAMIC_BANK_BASE + idx
+        ALT_BANK_TO_ID[display] = bank_id
+        ALT_BANK_FROM_ID[bank_id] = display
+
+
+def set_csv_bank_catalog(csv_names, flash_names) -> None:
+    """以设备目录为准设置 Flash 表目录。"""
+    set_flash_table_catalog(flash_names if flash_names is not None else csv_names)
+
+
+# DTC 磁链轨迹：对外开放六边形/十八边形/圆形，内核保留 12c+6 通用构造
 DTC_EDGES_AUTO = 0
 DTC_EDGES_CIRCLE = 1          # 圆形轨迹的线协议边数编码（不属于 12c+6 族）
 DTC_EDGES_CHOICES = (6, 18, DTC_EDGES_CIRCLE)
@@ -513,26 +641,26 @@ def dtc_edges_text(edges: int) -> str:
     return DTC_EDGE_TEXT_CIRCLE if edges == DTC_EDGES_CIRCLE else str(edges)
 
 
-def chm_angles_per_quadrant(bank_id: int) -> int:
+def swa_angles_per_quadrant(bank_id: int) -> int:
     """Switching angles in the first quadrant, as reported by the model."""
     try:
-        return int(CHM_MODEL[int(bank_id)].get("a_num", CHM_PULSES.get(int(bank_id), 0)))
+        return int(SWA_MODEL[int(bank_id)].get("a_num", SWA_PULSES.get(int(bank_id), 0)))
     except (KeyError, TypeError, ValueError):
-        return int(CHM_PULSES.get(int(bank_id), 0) or 0)
+        return int(SWA_PULSES.get(int(bank_id), 0) or 0)
 
 
-def chm_edges_per_cycle(bank_id: int) -> int:
+def swa_edges_per_cycle(bank_id: int) -> int:
     """Switching edges per electrical cycle per phase: four quadrants."""
-    return 4 * chm_angles_per_quadrant(bank_id)
+    return 4 * swa_angles_per_quadrant(bank_id)
 
 
-def chm_equivalent_switching_hz(fundamental_hz: float, bank_id: int) -> float:
+def swa_equivalent_switching_hz(fundamental_hz: float, bank_id: int) -> float:
     """Device switching rate: one switching period is an on plus an off edge."""
-    return float(fundamental_hz) * float(chm_edges_per_cycle(bank_id)) * 0.5
+    return float(fundamental_hz) * float(swa_edges_per_cycle(bank_id)) * 0.5
 
 
 def apply_poly_model_banks(banks) -> int:
-    """Replace the CHM catalog using the generated poly_model.c/.h metadata.
+    """Replace the SWAngle catalog using the generated poly_model.c/.h metadata.
 
     The generated header enum defines IDs and the generated C bank table defines
     names/model dimensions.  This function intentionally does not infer model
@@ -558,12 +686,14 @@ def apply_poly_model_banks(banks) -> int:
         seen_ids.add(bank_id)
         seen_names.add(name)
         normalized.append((bank_id, name, a_num, seg_num, m_min, m_max))
-    # CP/EP are computed at runtime by the firmware (no local CSV model), so
-    # they never appear in the generated poly_model.c. Append them with a zero
-    # angle count: they stay selectable in the editor without being injected
-    # into the auto-generated default CHM segments.
+    # CP/EP 由固件运行时计算，不出现在生成的 poly_model.c；
+    # 查表 bank 数量从当前模型目录取得，计算型紧接其后。
+    global COMPUTED_BANK_BASE, DYNAMIC_BANK_BASE
+    lookup_count = len(normalized)
+    COMPUTED_BANK_BASE = lookup_count
+    DYNAMIC_BANK_BASE = lookup_count + len(COMPUTED_BANK_NAMES)
     normalized.extend(
-        (COMPUTED_BANK_BASE + i, name, 0, 0, 0.0, 1.0)
+        (lookup_count + i, name, 0, 0, 0.0, 1.0)
         for i, name in enumerate(COMPUTED_BANK_NAMES)
     )
     normalized.sort(key=lambda item: item[0])
@@ -579,8 +709,8 @@ def apply_poly_model_banks(banks) -> int:
     ALT_BANKS[:] = BANKS
     ALT_BANK_TO_ID.clear()
     ALT_BANK_FROM_ID.clear()
-    CHM_PULSES.clear()
-    CHM_MODEL.clear()
+    SWA_PULSES.clear()
+    SWA_MODEL.clear()
     BANK_NAMES_BY_ID.clear()
     for bank_id, name, a_num, seg_num, m_min, m_max in normalized:
         BANK_TO_ID[name] = bank_id
@@ -588,8 +718,8 @@ def apply_poly_model_banks(banks) -> int:
         ALT_BANK_TO_ID[name] = bank_id
         ALT_BANK_FROM_ID[bank_id] = name
         BANK_NAMES_BY_ID[bank_id] = name
-        CHM_PULSES[bank_id] = a_num
-        CHM_MODEL[bank_id] = {
+        SWA_PULSES[bank_id] = a_num
+        SWA_MODEL[bank_id] = {
             "name": name,
             "a_num": a_num,
             "seg_num": seg_num,
@@ -609,7 +739,7 @@ def set_firmware_bank_catalog(entries) -> None:
     normalized = []
     seen_ids = set()
     seen_names = set()
-    local_models = {int(key): dict(value) for key, value in CHM_MODEL.items()}
+    local_models = {int(key): dict(value) for key, value in SWA_MODEL.items()}
     for entry in entries:
         bank_id = int(entry[0])
         symbol_name = str(entry[1]).strip()
@@ -639,8 +769,8 @@ def set_firmware_bank_catalog(entries) -> None:
     if [item[0] for item in normalized] != list(range(len(normalized))):
         raise ValueError("固件开关角策略 ID 不连续，与 poly_model.h 枚举不一致")
 
-    # Older firmware reports only the four lookup banks. Keep CP/EP selectable
-    # in the editor either way; the computed strategies need no lookup model.
+    # 固件可能只上报查表 bank；无论如何都保留 CP/EP 可选，
+    # 计算型策略无需查表模型。
     known_ids = {item[0] for item in normalized}
     known_names = {item[1] for item in normalized}
     for i, name in enumerate(COMPUTED_BANK_NAMES):
@@ -656,8 +786,8 @@ def set_firmware_bank_catalog(entries) -> None:
     ALT_BANKS[:] = BANKS
     ALT_BANK_TO_ID.clear()
     ALT_BANK_FROM_ID.clear()
-    CHM_PULSES.clear()
-    CHM_MODEL.clear()
+    SWA_PULSES.clear()
+    SWA_MODEL.clear()
     for bank_id, name, firmware_model in normalized:
         BANK_TO_ID[name] = bank_id
         BANK_FROM_ID[bank_id] = name
@@ -668,15 +798,14 @@ def set_firmware_bank_catalog(entries) -> None:
         if firmware_model is not None:
             model.update(firmware_model)
         model["name"] = name
-        # Locally parsed a_num/seg_num are the baseline; firmware values, when
-        # present, take precedence. Report zero if neither source provides them.
+        # 本地解析的 a_num/seg_num 为基准，固件值优先；两者均无时上报 0。
         a_num = int(model.get("a_num", 0) or 0)
         seg_num = int(model.get("seg_num", 0) or 0)
         if a_num > 0:
-            CHM_PULSES[bank_id] = a_num
+            SWA_PULSES[bank_id] = a_num
         model["a_num"] = a_num
         model["seg_num"] = seg_num
-        CHM_MODEL[bank_id] = model
+        SWA_MODEL[bank_id] = model
 
 
 def encode_parameter_segment_command(segment_line: str, group: str) -> str:
@@ -710,20 +839,19 @@ def unscale(value: str, multiplier: int) -> str:
 def carrier_frequency_for_strategy(mode: str, fundamental_hz: float,
                                    async_carrier_hz: float = 0.0,
                                    sync_ratio: float = 1.0,
-                                   chm_bank_id: int = 0,
+                                   swa_bank_id: int = 0,
                                    square_chop: str = "SYNC",
                                    square_pulses_per_step: float = 0.0) -> float:
     """Single source of truth for carrier-Hz reconstruction and strategy plots."""
     fundamental_hz = max(0.0, float(fundamental_hz))
     if mode == "SYNC":
         return fundamental_hz * max(0.0, float(sync_ratio))
-    if mode == "CHM":
-        bank = int(round(chm_bank_id))
-        # Derived from the model's own a_num: four quadrants per cycle and two
-        # switching edges per switching period. No hard-coded pulse table.
-        edges = chm_edges_per_cycle(bank)
+    if mode == "SWAngle":
+        bank = int(round(swa_bank_id))
+        # 由模型自身 a_num 推导：每周期四个象限、每开关周期两个开关沿。
+        edges = swa_edges_per_cycle(bank)
         if edges <= 0:
-            return fundamental_hz * float(CHM_PULSES.get(bank, 1))
+            return fundamental_hz * float(SWA_PULSES.get(bank, 1))
         return fundamental_hz * float(edges) * 0.5
     if mode == "SQUARE":
         # 方波的"载波"就是斩波频率：同步斩波每步 N 个脉冲，每电周期 6N 次；
@@ -735,18 +863,69 @@ def carrier_frequency_for_strategy(mode: str, fundamental_hz: float,
     return max(0.0, float(async_carrier_hz))
 
 
-def carrier_frequency_from_parameter(fundamental_hz: float, mode_id: int, carrier_parameter: float) -> float:
-    """Decode the compact carrier descriptor sent by firmware into Hz."""
+def bank_id_for_wire_name(name: str) -> int:
+    """把线协议 bank 名解析为数字 ID（本地目录查找，未知返回 65535）。"""
+    text = str(name or "").strip()
+    bank_id = ALT_BANK_TO_ID.get(text)
+    if bank_id is not None:
+        return bank_id
+    for idx, comp_name in enumerate(COMPUTED_BANK_NAMES):
+        if comp_name.upper() == text.upper():
+            return COMPUTED_BANK_BASE + idx
+    return 65535
+
+
+def bank_wire_name_for_display(display) -> str:
+    """把「具体策略」下拉显示名转换为线协议 bank 名。
+
+    设备动态表与计算型的显示名即固件策略名；本地 CSV 表按
+    CSV_DISPLAY_TO_NAME 映射回原始表名。AUTO 返回 AUTO。
+    """
+    if is_pending_display(display):
+        raise ValueError(
+            f"开关角表 {strip_pending_tag(display)} 尚未烧录到设备，"
+            f"请先在「固件与开关角表」面板完成烧录后再使用")
+    text = str(display or "").strip()
+    if not text or text.startswith(ALT_BANK_AUTO):
+        return "AUTO"
+    name = CSV_DISPLAY_TO_NAME.get(text)
+    if name:
+        return name
+    for comp_name in COMPUTED_BANK_NAMES:
+        if comp_name.upper() == text.upper():
+            return comp_name
+    return text
+
+
+def carrier_frequency_from_parameter(fundamental_hz: float, mode_id: int, carrier_field) -> float:
+    """Decode the compact carrier descriptor sent by firmware into Hz。
+
+    SWAngle 模式的 carrier_field 为 bank 策略名，其余模式为载波参数（Hz）。
+    """
     if mode_id == 1:
-        return carrier_frequency_for_strategy("SYNC", fundamental_hz, sync_ratio=carrier_parameter)
+        try:
+            sync_ratio = float(carrier_field)
+        except (TypeError, ValueError):
+            return 0.0
+        return carrier_frequency_for_strategy("SYNC", fundamental_hz, sync_ratio=sync_ratio)
     if mode_id == 2:
-        return carrier_frequency_for_strategy("CHM", fundamental_hz, chm_bank_id=int(round(carrier_parameter)))
+        bank = bank_id_for_wire_name(carrier_field)
+        if bank == 65535:
+            return 0.0
+        return carrier_frequency_for_strategy("SWAngle", fundamental_hz, swa_bank_id=bank)
     if mode_id == 3:
-        # 方波上报的是实际斩波频率（Hz），不再是一个占位常数。
-        return max(0.0, float(carrier_parameter))
+        # 方波上报的是实际斩波频率（Hz）。
+        try:
+            return max(0.0, float(carrier_field))
+        except (TypeError, ValueError):
+            return 0.0
     if mode_id == 5:
-        return 0.0  # DTC directly switches voltage vectors; there is no carrier.
-    return carrier_frequency_for_strategy("ASYNC", fundamental_hz, async_carrier_hz=carrier_parameter)
+        return 0.0  # DTC 直接切换电压矢量，无载波。
+    try:
+        async_hz = float(carrier_field)
+    except (TypeError, ValueError):
+        return 0.0
+    return carrier_frequency_for_strategy("ASYNC", fundamental_hz, async_carrier_hz=async_hz)
 
 
 
@@ -754,21 +933,39 @@ VOFA_INTERVAL_MIN_MS = 1
 VOFA_INTERVAL_MAX_MS = 1000
 VOFA_INTERVAL_DEFAULT_MS = 10
 
-MODE_NAMES = {"ASYNC": "异步", "SYNC": "同步", "CHM": "开关角", "SQUARE": "方波", "DTC": "磁链滞环"}
-MODE_COLORS = {"ASYNC": "#1769aa", "SYNC": "#16835b", "CHM": "#b06b00", "SQUARE": "#7b4bb7", "DTC": "#b42318"}
+MODE_NAMES = {"ASYNC": "异步", "SYNC": "同步", "SWAngle": "开关角", "MID60": "中间60°",
+              "FOLD": "折角", "SQUARE": "方波", "DTC": "磁链滞环", "CASCADE": "级联"}
+MODE_COLORS = {"ASYNC": "#1769aa", "SYNC": "#16835b", "SWAngle": "#b06b00", "MID60": "#c2185b",
+               "FOLD": "#00838f", "SQUARE": "#7b4bb7", "DTC": "#b42318", "CASCADE": "#5c6bc0"}
 
 
-def ntc_temperature_c(adc_value: float) -> float:
-    """Convert the NTC divider ADC count to Celsius using the configured beta model.
+def ntc_temperature_c(adc_value: float, config: dict | None = None) -> float:
+    """按固件下发的 NTC 参数把 ADC 码换算为摄氏度。
 
-    The endpoint counts 0 and 4095 are outside the logarithm's domain and
-    are reported as NaN so the UI can display a sensor-range warning.
+    config 缺省时使用 5 k 上拉 + 47 k@25C + B=4130 的原有模型，向后兼容。
+    topology=0 表示 NTC 接地下拉（上拉电阻接 VREF），1 表示 NTC 接 VREF
+    且下拉电阻接地。端点码值超出对数定义域，返回 NaN 供界面提示超量程。
     """
-    n = int(round(float(adc_value)))
-    if n <= 0 or n >= 4095:
+    cfg = config or {}
+    full_scale = float(cfg.get("adc_full_scale", 4095) or 4095)
+    pull = float(cfg.get("ntc_pull_ohms", 5000) or 5000)
+    nominal = float(cfg.get("ntc_nominal_ohms", 47000) or 47000)
+    beta = float(cfg.get("ntc_beta", 4130) or 4130)
+    ref_c = float(cfg.get("ntc_ref_c_x100", 2500)) / 100.0
+    topology = int(cfg.get("ntc_topology", 0) or 0)
+    if cfg.get("ntc_enabled", 1) in (0, False):
         return float("nan")
-    resistance_ratio = (5000.0 * n) / (47000.0 * (4095.0 - n))
-    inverse_kelvin = (1.0 / 298.15) + (1.0 / 4130.0) * math.log(resistance_ratio)
+    n = int(round(float(adc_value)))
+    if n <= 0 or n >= int(full_scale) or beta <= 0.0 or nominal <= 0.0 or pull <= 0.0:
+        return float("nan")
+    if topology == 1:
+        r_ntc = pull * (full_scale - n) / n
+    else:
+        r_ntc = pull * n / (full_scale - n)
+    resistance_ratio = r_ntc / nominal
+    if resistance_ratio <= 0.0:
+        return float("nan")
+    inverse_kelvin = (1.0 / (ref_c + 273.15)) + (1.0 / beta) * math.log(resistance_ratio)
     if inverse_kelvin <= 0.0:
         return float("nan")
     return (1.0 / inverse_kelvin) - 273.15

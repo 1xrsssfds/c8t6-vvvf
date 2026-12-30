@@ -4,32 +4,31 @@
 #include <stdbool.h>
 #include <stdint.h>
 
+#include "swa_catalog.h"
+
 #ifdef __cplusplus
 extern "C" {
 #endif
 
-/*
- * Capture depth is the largest power-of-two ring that still fits the 20 KiB
- * SRAM budget alongside the strategy tables. A PWM record is 5 bytes
- * (U/V/W duty + period), so 256 records use 1280 bytes; the event path still
- * uses 512 16-bit words (1024 bytes) of the same shared region. The stream
- * protocol reports its own capacity and drop counter, so both clients adapt.
- * The extra 256 bytes are well inside the ~2.6 KiB RAM headroom reported by
- * build/Debug/c8t6_vvvf.map.
- */
-/* Doubled from the original 1280/256: a deeper capture ring is the root-cause
-   fix for silent data loss during waveform/flux display. At 115200 baud the link
-   can drain only ~11 KB/s, so whenever the foreground is briefly held by a
-   command/parameter transaction the producers (PWM/phase ISRs) must have room to
-   buffer the burst instead of dropping it. 512 PWM records (2560 B) and 1024
-   event words (2048 B) fit inside the ~2.6 KiB SRAM headroom reported by
-   build/Debug/c8t6_vvvf.map - confirm with your own build if you added tables. */
-#define WAVE_CAPTURE_STORAGE_BYTES 2560U
-#define WAVE_CAPTURE_PWM_CAPACITY 512U
-/* Current stream overlays the SAME shared SRAM (mutually exclusive with the
-   PWM/EVENT modes): 256 records x 8 bytes = 2048 bytes, within the 2560-byte
-   union. No extra SRAM is consumed. */
-#define WAVE_CAPTURE_CURRENT_CAPACITY 256U
+/* 捕获缓冲区取能与策略表共同装入 20 KiB SRAM 的最大 2 的幂深度。
+   PWM 记录 5 字节（U/V/W 占空比 + 周期），事件路径复用同一共享区。
+   流协议上报自身容量与丢帧计数供上位机适配。 */
+/* 115200 波特率链路吞吐约 11 KB/s，前台处理命令或参数事务时，捕获环缓冲 PWM/相位中断产生的突发数据。 */
+#define WAVE_CAPTURE_STORAGE_BYTES 1536U
+#define WAVE_CAPTURE_PWM_CAPACITY 256U
+/* 电流流与 PWM/EVENT 模式互斥，复用同一块共享 SRAM：
+   128 条 × 8 字节 = 1024 字节，不额外占用内存。 */
+#define WAVE_CAPTURE_CURRENT_CAPACITY 128U
+
+/* 上电供给阶段复用波形捕获存储区作为临时目录/表头工作区：
+   捕获流在初始化完成前尚未启动，供给结束后该区域可被捕获数据覆盖。 */
+typedef struct {
+    SwaCatEntry_t entries[SWA_CAT_MAX];
+    SwaCatHeader_t old_hdr;
+    SwaTableHeader_t hdr;
+    uint32_t addrs[SWA_CAT_MAX];
+} WaveCaptureScratch_t;
+WaveCaptureScratch_t *WaveCapture_ProvisionScratch(void);
 
 typedef enum {
     WAVE_CAPTURE_NONE = 0,
@@ -38,13 +37,10 @@ typedef enum {
     WAVE_CAPTURE_CURRENT = 3,
 } WaveCaptureMode_t;
 
-/* High-rate phase-current record for the binary current stream (type 4).
-   Every field is already an ENGINEERING value computed on the MCU with the
-   existing ADC conversion helpers - no sensor/shunt/divider constants are sent
-   to or re-derived on the host:
-     iu_ma/iv_ma/iw_ma : mA, from ADC_CurrentMilliamp()
-     vbus_dv           : 0.1 V units, from ADC_BusMillivolt() / 10
-   Packed to exactly 8 bytes so a frame's payload is a whole number of records. */
+/* 二进制电流流（类型 4）的高速率相电流记录，共 8 字节：
+ * iu_ma/iv_ma/iw_ma：mA，由 ADC_CurrentMilliamp() 计算
+ * vbus_dv：0.1 V，由 ADC_BusMillivolt() / 10 计算
+ * 字段均为 MCU 侧换算好的工程值。 */
 typedef struct __attribute__((packed)) {
     int16_t iu_ma;
     int16_t iv_ma;
@@ -52,10 +48,8 @@ typedef struct __attribute__((packed)) {
     uint16_t vbus_dv;
 } WaveCaptureCurrentRecord_t;
 
-/* Packed so 3 duty bytes + 1 period word occupy exactly 5 bytes with no
-   trailing alignment padding (the shared ring must stay byte-exact). All three
-   phase duties are read straight from TIM1 CCR1/CCR2/CCR3: no phase is inferred
-   on the host. This is raw data acquisition only - no waveform processing. */
+/* 3 字节占空比加 1 字周期紧凑为 5 字节，无对齐填充；
+   三相占空比直接读自 TIM1 CCR1/CCR2/CCR3，仅作原始采集。 */
 typedef struct __attribute__((packed)) {
     uint8_t duty_u_x255;
     uint8_t duty_v_x255;
@@ -63,7 +57,7 @@ typedef struct __attribute__((packed)) {
     uint16_t period_us;
 } WaveCapturePwmRecord_t;
 
-/* Continuous waveform stream; reuses a single 1 KiB SRAM region. */
+/* 连续波形流，复用同一块 SRAM 区域。 */
 bool WaveCapture_StreamStart(WaveCaptureMode_t mode, uint32_t phase_q32,
                              uint8_t state_mask);
 void WaveCapture_StreamStop(void);
@@ -78,8 +72,7 @@ uint16_t WaveCapture_StreamAvailable(void);
 uint16_t WaveCapture_StreamDropped(void);
 bool WaveCapture_StreamPopPwmRecord(WaveCapturePwmRecord_t *record);
 bool WaveCapture_StreamPopEventWord(uint16_t *word);
-/* Push one current sample from the ADC ISR. Returns true if queued, false if
-   the ring was full (the drop counter is incremented internally). */
+/* 从 ADC 中断推入一个电流样本，队列满时返回 false 并递增丢帧计数。 */
 bool WaveCapture_StreamPushCurrent(int16_t iu_ma, int16_t iv_ma,
                                    int16_t iw_ma, uint16_t vbus_dv);
 bool WaveCapture_StreamPopCurrentRecord(WaveCaptureCurrentRecord_t *record);
@@ -88,14 +81,11 @@ uint16_t WaveCapture_CurrentDropped(void);
 void WaveCapture_PwmService(uint32_t phase_q32, uint32_t cycles_now);
 void WaveCapture_PhaseService(uint32_t phase_q32, uint8_t state_mask,
                               uint32_t cycles_now);
-/* Enable/disable the MCU electrical-phase marker in EVENT streams. DTC
-   uses the same per-electrical-cycle marker as the other event-driven modes. */
+/* 使能或关闭 EVENT 流中的 MCU 电角度标记，DTC 与其他事件驱动模式共用。 */
 void WaveCapture_SetMarkerEnabled(bool enabled);
 uint32_t WaveCapture_TickCycles(void);
-/* Deterministic three-phase gate level taken from the TIM1 compare values.
-   For table-driven modes (square) the GPIO input register aliases the
-   centre-aligned PWM carrier when sampled once per UPDATE, inventing tens of
-   thousands of bogus state edges per second and saturating the EVENT ring. */
+/* 由 TIM1 比较值确定三相门极电平。查表方波模式下若按 UPDATE 采样
+   GPIO 输入寄存器，会把中心对齐载波误当作门极跳变，产生大量伪边沿并塞满 EVENT 环。 */
 uint8_t WaveCapture_TimerGateState(void);
 
 #ifdef __cplusplus

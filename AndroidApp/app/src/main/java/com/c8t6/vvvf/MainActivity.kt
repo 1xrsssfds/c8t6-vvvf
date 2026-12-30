@@ -89,7 +89,7 @@ class MainActivity : Activity() {
     @Volatile private var statePollGeneration = 0
     private var rememberedBluetoothDevice: BluetoothDevice? = null
     private var rememberedBluetoothBaud = 115200
-    // 第二上位机：经 PC 的 TCP 桥接共用同一路串口，不再抢占 COM 口。
+    // 第二上位机：经 PC 的 TCP 桥接共用同一路串口，不抢占 COM 口。
     private var bridgeSocket: Socket? = null
     private var bridgeOutput: java.io.OutputStream? = null
     // 反向桥接：本机持有串口，PC 作为 TCP 客户端接入并共享参数。
@@ -174,7 +174,7 @@ class MainActivity : Activity() {
     /** User intent, kept across a dropped link so the stream can be re-armed on reconnect. */
     private var captureDesired = false
     private var sameAccelDecel = true
-    // 策略只从单片机读取，不再用本地默认表；连接前为空并显示未同步提示。
+    // 策略只从单片机读取；连接前为空并显示未同步提示。
     private var accelSegments = mutableListOf<StrategySegment>()
     private var decelSegments = mutableListOf<StrategySegment>()
     private var activeEditorGroup = "A"
@@ -209,7 +209,7 @@ class MainActivity : Activity() {
         chmBanks = withComputedBanks(runCatching { PolyModelCatalog.load(this) }.getOrDefault(emptyList()))
         currentNotch = preferences().getInt("notch", 10).coerceIn(0, 15)
         currentGain = preferences().getFloat("gain", 1.0f).toDouble().coerceIn(0.0, 2.0)
-        // 不再加载内置默认策略或本地缓存；握手成功后由 readStrategiesFromFirmware() 读取。
+        // 不加载内置默认策略或本地缓存；握手成功后由 readStrategiesFromFirmware() 读取。
         registerUsbReceiver()
         buildRootUi()
         refreshCurrentChart()
@@ -616,9 +616,8 @@ class MainActivity : Activity() {
             else -> mode
         }
 
-    // Per-band carrier annotation. Mirrors the PC host rule: ASYNC shows the
-    // carrier frequency in Hz, SYNC shows the carrier ratio (分频), and CHM/DTC/
-    // SQUARE/CASCADE show no carrier.
+    // 频段载波标注：异步调制显示载波频率，同步调制显示载波比，
+    // 方波显示斩波频率（异步斩波为设定频率，同步斩波为脉冲数乘基波频率）。
     private fun bandCarrierText(segment: StrategySegment, banks: List<ChmBank>): String {
         return when (segment.mode) {
             "ASYNC" -> {
@@ -626,13 +625,16 @@ class MainActivity : Activity() {
                 " ｜ 载波 %.0f Hz".format(Locale.US, segment.carrierAt(mid, banks))
             }
             "SYNC" -> " ｜ 载波比 %d分频".format(Locale.US, segment.syncRatio)
+            "SQUARE" -> {
+                val mid = (segment.frequencyStartHz + segment.frequencyEndHz) / 2.0
+                " ｜ 斩波 %.0f Hz".format(Locale.US, segment.carrierAt(mid, banks))
+            }
             else -> ""
         }
     }
 
-    // Live electrical readout carrier annotation. ASYNC -> carrier frequency in Hz
-    // (already in t.carrierHz); SYNC -> carrier ratio (分频, recovered from
-    // carrier Hz / fundamental Hz); CHM/DTC/SQUARE/CASCADE -> no carrier.
+    // 实时载波标注：异步调制显示载波频率，同步调制显示载波比，
+    // 方波显示实际斩波频率（异步为斩波频率，同步为脉冲数乘基波频率）。
     private fun liveCarrierText(t: TelemetrySample): String {
         return when (currentModeId) {
             0 -> " ｜ 载波 %.0f Hz".format(Locale.US, t.carrierHz)
@@ -641,6 +643,7 @@ class MainActivity : Activity() {
                             else t.carrierHz.roundToInt()
                 " ｜ 载波比 %d分频".format(Locale.US, ratio)
             }
+            3 -> " ｜ 斩波 %.0f Hz".format(Locale.US, t.carrierHz)
             else -> ""
         }
     }
@@ -1750,11 +1753,11 @@ class MainActivity : Activity() {
                     val index = fields[3].toInt()
                     val tag = if (group == "A") "ASEG" else "DSEG"
                     val segmentLine = (listOf(tag) + fields.drop(3)).joinToString(",")
-                    segments[index] = StrategySegment.parseProtocolLine(segmentLine)
+                    segments[index] = StrategySegment.parseProtocolLine(segmentLine, chmBanks)
                 }
                 line.startsWith("PARAM,CASCADE,$group,") -> {
                     val fields = line.split(',')
-                    tiers += StrategySegment.parseCascadeProtocol(fields)
+                    tiers += StrategySegment.parseCascadeProtocol(fields, chmBanks)
                 }
                 line.startsWith("PARAM,END,$group,") -> {
                     val f = line.split(',')
@@ -1789,8 +1792,8 @@ class MainActivity : Activity() {
             same = sameAccelDecel
             a = accelSegments.map { it.deepCopy() }
             d = if (same) a.map { it.deepCopy() } else decelSegments.map { it.deepCopy() }
-            aTierCount = validateStrategyRanges(a, "加速", chmBanks.map { it.id }.toSet())
-            dTierCount = if (same) aTierCount else validateStrategyRanges(d, "减速", chmBanks.map { it.id }.toSet())
+            aTierCount = validateStrategyRanges(a, "加速", chmBanks)
+            dTierCount = if (same) aTierCount else validateStrategyRanges(d, "减速", chmBanks)
             require(!same || a.size == d.size)
         } catch (error: Exception) {
             toast("策略参数检查失败：${error.message}")
@@ -1836,14 +1839,14 @@ class MainActivity : Activity() {
     private fun applyStrategyGroup(group: String, list: List<StrategySegment>) {
         val tag = if (group == "A") "ASEG" else "DSEG"
         list.forEachIndexed { index, segment ->
-            val fields = segment.toProtocolLine(tag, index, chmBanks.map { it.id }.toSet()).split(',')
+            val fields = segment.toProtocolLine(tag, index, chmBanks).split(',')
             val command = (listOf("PARAM", "SEG", group) + fields.drop(1)).joinToString(",")
             commandOk(command, "OK,PARAM,SEG,$group,$index")
         }
         var globalIndex = 0
         list.forEachIndexed { parentIndex, segment ->
             segment.cascadeTiers.forEachIndexed { localIndex, tier ->
-                val command = tier.toProtocol(group, globalIndex, parentIndex, localIndex, chmBanks.map { it.id }.toSet())
+                val command = tier.toProtocol(group, globalIndex, parentIndex, localIndex, chmBanks)
                 commandOk(command, "OK,PARAM,CASCADE,$group,$globalIndex")
                 globalIndex++
             }
@@ -1853,16 +1856,15 @@ class MainActivity : Activity() {
     /** Persist editable A/D tables locally so offline edits survive app restarts. */
     private fun persistLocalStrategyProfile() {
         runCatching {
-            val validIds = chmBanks.map { it.id }.toSet()
             fun encodeGroup(group: String, list: List<StrategySegment>): JSONObject {
                 val segmentRows = JSONArray()
                 val cascadeRows = JSONArray()
                 var globalIndex = 0
                 val tag = if (group == "A") "ASEG" else "DSEG"
                 list.forEachIndexed { parent, segment ->
-                    segmentRows.put(segment.toProtocolLine(tag, parent, validIds))
+                    segmentRows.put(segment.toProtocolLine(tag, parent, chmBanks))
                     segment.cascadeTiers.forEachIndexed { local, tier ->
-                        cascadeRows.put(tier.toProtocol(group, globalIndex, parent, local, validIds))
+                        cascadeRows.put(tier.toProtocol(group, globalIndex, parent, local, chmBanks))
                         globalIndex++
                     }
                 }
@@ -1890,7 +1892,7 @@ class MainActivity : Activity() {
                 val tag = if (group == "A") "ASEG" else "DSEG"
                 val result = (0 until rows.length()).map { index ->
                     val line = rows.getString(index)
-                    val parsed = StrategySegment.parseProtocolLine(line)
+                    val parsed = StrategySegment.parseProtocolLine(line, chmBanks)
                     require(line.startsWith("$tag,"))
                     parsed
                 }.toMutableList()
@@ -1899,7 +1901,7 @@ class MainActivity : Activity() {
                 val grouped = mutableMapOf<Int, MutableList<Pair<Int, CascadeTier>>>()
                 for (i in 0 until tierRows.length()) {
                     val fields = tierRows.getString(i).split(',')
-                    val parsed = StrategySegment.parseCascadeProtocol(fields)
+                    val parsed = StrategySegment.parseCascadeProtocol(fields, chmBanks)
                     grouped.getOrPut(parsed.first) { mutableListOf() }.add(parsed.second to parsed.third)
                 }
                 grouped.forEach { (parent, tiers) ->
@@ -1914,7 +1916,7 @@ class MainActivity : Activity() {
                         "本地开关角模型 ID ${segment.bankId} 不存在于当前 poly_model"
                     }
                 }
-                validateStrategyRanges(result, if (group == "A") "加速" else "减速", validIds)
+                validateStrategyRanges(result, if (group == "A") "加速" else "减速", chmBanks)
                 return result
             }
             val a = decodeGroup("A")
@@ -2782,7 +2784,7 @@ class MainActivity : Activity() {
                 Triple("VOFA,GET", 1500L, { s -> s.startsWith("VOFA,") })
             )
             initQueries.forEach { (cmd, timeout, matcher) -> runCatching { sendAndWait(cmd, timeout, matcher = matcher) } }
-            // 每次连接都从固件读取调制策略；不再使用内置默认表或本地缓存。
+            // 每次连接都从固件读取调制策略。
             readStrategiesFromFirmware()
             startLiveStatePolling()
             // A dropped link clears captureEnabled while the user still expects a
@@ -2808,24 +2810,26 @@ class MainActivity : Activity() {
     }
 
     private fun handleProtocolLine(line: String) {
-        val values = C8Protocol.telemetry(line)
-        if (values != null) {
-            val frequency = values[0].coerceAtLeast(0.0)
-            val ratio = values[1]
-            val mode = values[2].roundToInt()
-            val waveform = values[3].roundToInt()
-            val carrierParam = values[4]
+        val frame = C8Protocol.telemetry(line)
+        if (frame != null) {
+            val frequency = frame.frequencyHz.coerceAtLeast(0.0)
+            val ratio = frame.ratio
+            val mode = frame.modeId
+            val waveform = frame.waveformId
             val carrier = when (mode) {
-                1 -> frequency * carrierParam
-                2 -> chmCarrier(frequency, carrierParam.roundToInt(), chmBanks)
+                1 -> frequency * (frame.carrierField.toDoubleOrNull() ?: 0.0)
+                2 -> {
+                    val bank = chmBanks.firstOrNull { it.name.equals(frame.carrierField.trim(), ignoreCase = true) }
+                    if (bank != null) chmCarrier(frequency, bank.id, chmBanks) else 0.0
+                }
                 3 -> frequency
                 5 -> 0.0
-                else -> carrierParam
+                else -> frame.carrierField.toDoubleOrNull() ?: 0.0
             }
-            val temp = ntcTemperature(values[9])
+            val temp = ntcTemperature(frame.tempRaw)
             val sample = TelemetrySample(
                 SystemClock.elapsedRealtime(), frequency, ratio, mode, waveform, carrier,
-                values[5], values[6], values[7], values[8], temp
+                frame.iu, frame.iv, frame.iw, frame.busV, temp
             )
             latestTelemetry = sample
             synchronized(telemetryLock) {
@@ -2874,21 +2878,26 @@ class MainActivity : Activity() {
 
     private fun parseState(line: String) {
         val f = line.split(',')
-        if (f.size != 12) return
+        if (f.size != 14) return
         currentFrequencyHz = (f[1].toDoubleOrNull() ?: 0.0) / 10.0
         currentDirection = f[2].toIntOrNull() ?: 0
         currentModeId = f[3].toIntOrNull() ?: 0
-        currentWaveformId = f[4].toIntOrNull() ?: 0
+        currentWaveformId = C8Protocol.waveformIdFromWire(f[4]) ?: 0
         val ratio = (f[5].toDoubleOrNull() ?: 0.0) / C8Protocol.SCALE_RATIO
         currentVoltage = C8Protocol.displayVoltageRatio(currentModeId, ratio, currentWaveformId)
         currentSpeedKmh = runCatching { speedModel(currentFrequencyHz) }.getOrDefault(0.0)
-        val carrierParam = (f[6].toDoubleOrNull() ?: 0.0) / C8Protocol.SCALE_FREQ
         val carrier = when (currentModeId) {
-            1 -> currentFrequencyHz * carrierParam
-            2 -> chmCarrier(currentFrequencyHz, carrierParam.roundToInt(), chmBanks)
+            1 -> {
+                val syncRatio = (f[6].toDoubleOrNull() ?: 0.0) / C8Protocol.SCALE_FREQ
+                currentFrequencyHz * syncRatio
+            }
+            2 -> {
+                val bank = chmBanks.firstOrNull { it.name.equals(f[6].trim(), ignoreCase = true) }
+                if (bank != null) chmCarrier(currentFrequencyHz, bank.id, chmBanks) else 0.0
+            }
             3 -> currentFrequencyHz
             5 -> 0.0              // DTC hysteresis: no carrier (matches telemetry decoding)
-            else -> carrierParam
+            else -> (f[6].toDoubleOrNull() ?: 0.0) / C8Protocol.SCALE_FREQ
         }
         val sample = TelemetrySample(SystemClock.elapsedRealtime(), currentFrequencyHz, ratio, currentModeId,
             currentWaveformId, carrier, (f[7].toDoubleOrNull() ?: 0.0) / 1000.0,
@@ -2929,7 +2938,7 @@ class MainActivity : Activity() {
             val id = payload[off].toIntOrNull() ?: return@mapNotNull null
             val local = chmBanks.firstOrNull { it.id == id }
             if (width >= 4) {
-                // 旧目录布局：id,name,a_num,seg_num
+                // 四字段目录项：id,name,a_num,seg_num
                 val name = payload[off + 1]
                 ChmBank(id, name, payload[off + 2].toIntOrNull() ?: local?.anglesPerQuadrant ?: 0,
                     payload[off + 3].toIntOrNull() ?: local?.segmentsPerHalf ?: 0,
@@ -2945,7 +2954,7 @@ class MainActivity : Activity() {
             }
         }
         if (catalog.isNotEmpty()) {
-            // 旧固件只上报 4 个查表策略时，保留 CP/EP 选项。
+            // 固件仅上报查表策略时，保留 CP/EP 选项。
             chmBanks = withComputedBanks(catalog.sortedBy { it.id })
             mainHandler.post { updateStrategyCurve(); appendLog("已从固件确认开关角目录：${chmBanks.joinToString { "${it.id}:${it.name}" }}") }
         }
@@ -3450,7 +3459,7 @@ class MainActivity : Activity() {
 
     private fun toast(message: String) = mainHandler.post { Toast.makeText(this, message, Toast.LENGTH_SHORT).show() }
 
-    @Deprecated("Legacy callback for Android 6–13 file picker and Bluetooth enable flow")
+    @Deprecated("Compatibility callback for Android 6–13 file picker and Bluetooth enable flow")
     override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
         super.onActivityResult(requestCode, resultCode, data)
         if (requestCode == bluetoothEnableRequest && resultCode == RESULT_OK) refreshPairedDevicesWithPermission()

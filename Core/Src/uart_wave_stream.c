@@ -7,37 +7,19 @@
 #include "usart2_io.h"
 #include "wave_capture.h"
 
-/* Binary waveform transport v2. Frame layout (little endian where numeric):
- * A5 5A | type | seq16 | count | dropped16 | payload | CRC16-CCITT.
- * Type 1: PWM samples (5 bytes each: U/V/W duty + period word, all three
- * duties read straight from TIM1 CCR1/CCR2/CCR3 - nothing inferred on host);
- * type 2: original 16-bit EVENT words (delta-us, MCU phase marker, U/V/W state);
- * type 0x7F: reset marker. DTC uses type 2 as well, including one MCU marker
- * per electrical cycle, so all event-driven scopes share the same phase-locked path.
- * Each packet is queued atomically. */
+/* 二进制波形传输 v2 帧格式（数值小端）：
+ * A5 5A | type | seq16 | count | dropped16 | payload | CRC16-CCITT
+ * type 1 为 PWM 采样（每条 5 字节）；type 2 为 16 位 EVENT 字；
+ * type 4 为电流流（每条 8 字节）；type 0x7F 为复位标记。
+ * CRC 覆盖 type 至 payload 末尾，按小端附于帧尾。 */
 
-/* TX headroom kept free for one numeric VOFA row (<= 72 bytes, see
-   UART_TELEMETRY_FRAME_MAX) plus command ACKs. The pump sizes EVERY frame to
-   "free - reserve" instead of demanding a fixed-size frame plus a fixed reserve:
-   with a 256-byte TX ring, the old scheme needed >= 208 free bytes for a full
-   EVENT frame, so a single queued VOFA row (about 55 bytes) stranded the pump
-   completely - the waveform froze while the numeric panels kept updating. */
-/* Reserve raised from 80 to 128 bytes. The reserve is what a control reply
-   finds free when it is queued behind a waveform burst: with 80 bytes a reply
-   longer than a short ACK (OK,FREQ,SET,....) still had to wait for the ring to
-   drain, and the wait was proportional to the ring content rather than to the
-   reply. 128 bytes covers every runtime control acknowledgement with room to
-   spare while still leaving 384 bytes for a full waveform frame. */
+/* 波形突发须为控制应答与遥测保留 TX 环余量，不得占满发送环。 */
 #define WAVESTREAM_TX_RESERVE_BYTES 128U
-#define WAVESTREAM_FRAME_OVERHEAD   10U  /* 8-byte header + CRC16 */
+/* 8 字节帧头加 CRC16 */
 #define WAVESTREAM_TYPE_CURRENT     4U
 #define WAVESTREAM_CURRENT_REC_SIZE 8U
-/* Fixed EVENT batch. A frame carries 10 bytes of header/CRC plus 2 bytes per
-   event word, so 32 words cost 74 bytes on the wire (2.31 B/event). At
-   3657 edge/s that is ~8.5 kB/s,
-   leaving headroom at 115200 8-N-1 while remaining equally valid at any
-   higher baud rate. No timer, no baud-dependent timing: the batch is the only
-   flow-control knob. */
+/* EVENT 批量帧：10 字节头尾加每字 2 字节，32 字共 74 字节。
+   DTC 相位服务在 44.1 kHz 控制拍入队，仅在边沿或每电周期标记时产生字。 */
 #define WAVESTREAM_EVENT_BATCH      32U
 
 static uint16_t UART_WaveStreamCRC16(const uint8_t *data, size_t length)
@@ -56,8 +38,9 @@ static uint16_t UART_WaveStreamCRC16(const uint8_t *data, size_t length)
 void UART_WaveStream_Pump(bool parameter_transaction_active)
 {
     static uint16_t sequence = 0U;
-    /* Largest frame: 8-byte header + 32*8 current bytes + CRC16 = 170. */
-    uint8_t frame[170];
+#define WAVESTREAM_FRAME_OVERHEAD   10U  /* 8 字节头加 CRC16 */
+#define WAVESTREAM_MAX_FRAME_SIZE   170U /* 最大帧：8 字节头 + 32×8 电流字节 + CRC16 */
+    uint8_t frame[WAVESTREAM_MAX_FRAME_SIZE];
     uint8_t type;
     uint8_t count = 0U;
     size_t payload_length = 0U;
@@ -65,7 +48,7 @@ void UART_WaveStream_Pump(bool parameter_transaction_active)
     uint16_t dropped;
     uint16_t available;
     uint16_t free_bytes;
-    size_t budget;      /* bytes this frame may occupy, after the VOFA/ACK reserve */
+    size_t budget;
     size_t max_count;
 
     if (!WaveCapture_StreamActive()) return;
@@ -74,29 +57,17 @@ void UART_WaveStream_Pump(bool parameter_transaction_active)
     if (UART_ControlReplyPending()) return;
     if (parameter_transaction_active) return;
 
-    /* Adaptive frame sizing (root fix for a frozen waveform on a busy link):
-       determine how many WHOLE records fit the space that is actually free,
-       instead of always attempting a full-size frame and abandoning the whole
-       batch when a VOFA row or command ACK has consumed part of the 256-byte
-       TX ring. A small frame still drains the capture ring, so the ring can
-       never back up into s_stream_dropped and the host never sees a
-       discontinuity. Every record stays in the ring until its frame is known
-       to fit - this is backpressure, not data loss. */
+/* 自适应帧长：按实际空闲空间装入整数条完整记录，
+   使 TX 环出现少量剩余时仍能排出采集环，避免波形冻结。 */
     free_bytes = USART2_GetTxFreeBytes();
     if (free_bytes <= (uint16_t)(WAVESTREAM_TX_RESERVE_BYTES +
                                 WAVESTREAM_FRAME_OVERHEAD + 1U)) return;
-    /* Keep the reserve free for command replies. The earlier version computed
-       budget = free - overhead and therefore consumed the reserve as well,
-       leaving free_bytes at ~0 after every frame: a control reply then had to
-       wait for the whole ring to drain instead of finding room immediately.
-       The early return above guarantees free_bytes > reserve + overhead, so the
-       subtraction cannot wrap. */
+/* 为命令应答保留预留空间，每帧发送后仍留有可用余量。 */
     budget = (size_t)(free_bytes - WAVESTREAM_FRAME_OVERHEAD -
                       WAVESTREAM_TX_RESERVE_BYTES);
 
     if (WaveCapture_StreamConsumeReset(&mode)) {
-        /* Reset marker: 8-byte header + 1 payload + 2 CRC. The budget check
-           above already guarantees at least one payload byte is available. */
+/* 复位标记帧：8 字节头 + 1 字节载荷 + 2 字节 CRC。 */
         type = 0x7FU;
         count = 1U;
         payload_length = 1U;
@@ -105,13 +76,10 @@ void UART_WaveStream_Pump(bool parameter_transaction_active)
         mode = WaveCapture_StreamMode();
         if (mode == WAVE_CAPTURE_PWM) {
             available = WaveCapture_StreamAvailable();
-            /* Amortise the 10-byte frame header over a few records. With the
-               redundant EVENT filler flood removed, a short wait of a few ms is
-               harmless, and the adaptive count below still lets a small frame
-               through when the TX ring is busy instead of dropping the batch. */
+/* 摊薄 10 字节帧头开销；TX 环忙时允许短帧通过而不丢弃整批。 */
             if (available < 4U) return;
             type = 1U;
-            max_count = budget / 5U;                 /* 5 bytes per PWM record */
+            max_count = budget / 5U;             /* 每条 PWM 记录 5 字节 */
             if (max_count > 32U) max_count = 32U;
             count = (available < max_count) ? (uint8_t)available : (uint8_t)max_count;
             if (count == 0U) return;
@@ -125,15 +93,13 @@ void UART_WaveStream_Pump(bool parameter_transaction_active)
                 frame[8U + payload_length++] = (uint8_t)(record.period_us >> 8U);
             }
         } else if (mode == WAVE_CAPTURE_CURRENT) {
-            /* Binary current stream: each record is 8 bytes (Iu/Iv/Iw in mA,
-               plus the raw DC-bus code). Produced in the ADC JEOC ISR at the
-               full synchronous sample rate, consumed here through the same DMA
-               TX ring as the other stream types - no ASCII telemetry overhead. */
+/* 二进制电流流：每条 8 字节（Iu/Iv/Iw 毫安加母线原始码），
+   由 ADC JEOC 中断按同步采样率生产，经同一 DMA TX 环发送。 */
             available = WaveCapture_CurrentAvailable();
             if (available == 0U) return;
             type = WAVESTREAM_TYPE_CURRENT;
             max_count = budget / WAVESTREAM_CURRENT_REC_SIZE;
-            if (max_count > 16U) max_count = 16U;   /* 16 * 8 = 128 B payload */
+            if (max_count > 16U) max_count = 16U; /* 16 × 8 = 128 字节载荷 */
             count = (available < max_count) ? (uint8_t)available : (uint8_t)max_count;
             if (count == 0U) return;
             for (uint8_t i = 0U; i < count; ++i) {
@@ -152,27 +118,15 @@ void UART_WaveStream_Pump(bool parameter_transaction_active)
             available = WaveCapture_StreamAvailable();
             if (available == 0U) return;
             type = 2U;
-            /* WAVESTREAM_EVENT_BATCH is the UPPER BOUND of a frame, not a
-               quota that has to be filled before anything is sent. Requiring a
-               full batch starved slow event sources completely: the square
-               strategy emits only six edges per electrical revolution, so at
-               20 Hz the ring needed 267 ms to reach 32 words and at 1 Hz it
-               needed 32 s - the scope simply stopped updating, which looks
-               exactly like "misread" data.
-               Sending what is available, capped at the same fixed 32, keeps
-               the property the batch was introduced for (a fixed, baud- and
-               timer-independent count) while no longer depending on how fast
-               edges arrive: dense sources still fill every frame and amortise
-               the 10-byte header, sparse sources go out immediately. */
-            max_count = budget / 2U;                 /* 2 bytes per EVENT word */
+/* WAVESTREAM_EVENT_BATCH 是帧上限；
+   慢速事件源（如方波每电周期仅 6 个边沿）按实际字数发送。 */
+            max_count = budget / 2U;             /* 每个 EVENT 字 2 字节 */
             if (max_count > WAVESTREAM_EVENT_BATCH) {
                 max_count = WAVESTREAM_EVENT_BATCH;
             }
             if (max_count == 0U) return;
-            /* The capture ring is only read when the frame is known to fit, and
-               the loop stops early (never returns) if the ring runs dry
-               mid-frame: returning there would discard the words already
-               popped out of the ring, which is the "swallowed edge" symptom. */
+/* 确认帧可容纳后才读取采集环；环在该帧中途耗尽时提前停止而不返回，
+   以免丢弃已弹出的字。 */
             count = (available < max_count) ? (uint8_t)available : (uint8_t)max_count;
             for (uint8_t i = 0U; i < count; ++i) {
                 uint16_t word;
@@ -205,8 +159,7 @@ void UART_WaveStream_Pump(bool parameter_transaction_active)
         uint16_t crc = UART_WaveStreamCRC16(&frame[2], 6U + payload_length);
         frame[crc_offset] = (uint8_t)(crc & 0xFFU);
         frame[crc_offset + 1U] = (uint8_t)(crc >> 8U);
-        /* VESC-only transport: the A5 5A record is carried verbatim inside a
-         * COMM_CUSTOM_APP_DATA frame, so no second wire format remains. */
+/* VESC 传输：A5 5A 记录原样封装在 COMM_CUSTOM_APP_DATA 帧内。 */
         if (VescComm_SendCustomData(frame, (uint16_t)(crc_offset + 2U))) {
             sequence++;
         }
@@ -216,8 +169,7 @@ void UART_WaveStream_Pump(bool parameter_transaction_active)
 bool UART_WaveStream_StartCurrent(void)
 {
     if (WaveCapture_StreamActive()) {
-        /* Only another current stream is "ours" to restart; a PWM/phase stream
-           must be stopped explicitly first so the host controls the mode. */
+/* 仅另一路电流流可直接重启，PWM/相位流须先显式停止。 */
         return WaveCapture_StreamMode() == WAVE_CAPTURE_CURRENT;
     }
     return WaveCapture_StreamStart(WAVE_CAPTURE_CURRENT, 0U, 0U);
@@ -246,21 +198,15 @@ void UART_WaveStream_UpdateMode(void)
     bool timer_running = ((TIM1->CR1 & TIM_CR1_CEN) != 0U);
 
     if (!WaveCapture_StreamActive()) return;
-    /* The binary current stream is an explicit host-selected mode that is not
-       derived from the running modulation engine. Do not let the engine-driven
-       mode inference below overwrite it while it is active. */
+/* 二进制电流流由上位机显式选择，不由运行中的调制引擎推导，
+   激活时不接受引擎驱动的模式推断覆盖。 */
     if (WaveCapture_StreamMode() == WAVE_CAPTURE_CURRENT) return;
-    /* The switch-angle engine drives the TIM1 channel pins through forced
-       output levels scheduled by TIM2; the pin waveform does not need the
-       TIM1 counter. After a coast/suppress stop (modulation ratio held at
-       zero) SPWM_Stop() has cleared TIM1 CEN, and SwitchAngle_StartAtPhase()
-       never sets it back, so gating this branch on timer_running would latch
-       the stream mode at NONE forever - real switching on the pins, but a
-       flat zero line on the host. The engine's own running flag is the
-       correct condition here. */
+/* 开关角引擎由 TIM2 调度强制输出电平，引脚波形不依赖 TIM1 计数；
+   停输出后 SPWM_Stop() 清 TIM1 CEN，SwitchAngle_StartAtPhase() 不重新置位，
+   故该分支不以定时器运行为条件。 */
     if (DTC_IsRunning()) {
-        /* DTC uses native EVENT words and phase markers from its Q32 angle.
-           PhaseService is called from every 20-kHz DTC tick in TIM2_IRQHandler. */
+        /* DTC 使用原生 EVENT 字与 Q32 相角标记；PhaseService 由 TIM3_IRQHandler
+         * 在每个 44.1 kHz 控制拍调用（波形采集只入队，发送留在前台）。 */
         mode = WAVE_CAPTURE_SWITCHANGLE_PHASE;
         phase_q32 = DTC_GetPhaseQ32();
         align_uv = false;

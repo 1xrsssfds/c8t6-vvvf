@@ -15,7 +15,7 @@
 /* 参考幅值标定：按弧长归一化时 18 边基波 0.8808*mi，APK 参考 0.9848*mi。 */
 #define DTC_REF_GAIN_Q15            36634U   /* 1.11799 x 32768 */
 /* 滞环阈值只由时间宽度 loop_width_us 决定，无频率项。 */
-#define DTC_LOOP_THRESHOLD_MIN_Q15  1U     /* 阈值下限，避免为 0 */
+#define DTC_LOOP_THRESHOLD_MIN_Q15  1U  /* 阈值下限 */
 #define DTC_MIN_FOLD_MDEG          1000U
 #define DTC_MAX_FOLD_MDEG          20000U
 #define DTC_MIN_FLUX_RADIUS_X1000     1U
@@ -32,38 +32,70 @@
 #define DTC_SEGMENTS_PER_SIDE_MAX   (2U * DTC_MAX_FOLDS + 1U)
 /* 阈值整数式：|Σ(e_q15)| >= (w_us/tick_us)*Q15，满量程为一个控制拍。 */
 #define DTC_LOOP_WIDTH_FULL_SCALE_X1000  (s_dtc_tick_ns)
-#define DTC_FORCE_ACTIVE            (0x5U << 4U) /* OCxM = 101 */
-#define DTC_FORCE_INACTIVE           (0x4U << 4U) /* OCxM = 100 */
+#define DTC_FORCE_ACTIVE            (0x5U << 4U) /* OCxM = 101，PWM 模式 1 */
+#define DTC_FORCE_INACTIVE           (0x4U << 4U) /* OCxM = 100，强制输出无效 */
 #define DTC_OUTPUT_ENABLE_MASK      (TIM_CCER_CC1E | TIM_CCER_CC1NE | \
                                        TIM_CCER_CC2E | TIM_CCER_CC2NE | \
                                        TIM_CCER_CC3E | TIM_CCER_CC3NE)
 
+/* 返回默认 DTC 配置，供协议解析与 DTC 初始化共用。 */
+#if defined(__GNUC__)
+__attribute__((noinline))
+#endif
+void DTC_GetDefaultConfig(DTCConfig_t *out)
+{
+    static const DTCConfig_t defaults = DTC_CONFIG_DEFAULT;
+    if (out != NULL) *out = defaults;
+}
+
 /* 高级参数默认值：受控矢量取满母线，参考半径为 MI 限幅值。 */
 static const uint16_t s_adv_default[DTC_ADV_COUNT] = {
-    5U,      /* MUTE_FREQ_X10      0.5 Hz  */
-    20U,     /* MUTE_RATIO         0.020  */
-    5U,      /* SOFTSTART_MS       5 ms   */
-    1U,      /* MIN_SWITCH_TICKS  1 */
+    5U,      /* 静音频率 0.5 Hz */
+    20U,     /* 静音调制比 0.020 */
+    5U,      /* 软启动 5 ms */
+    1U,      /* 最小开关拍数 1 */
     0U,      /* FLUX_STEP_MODE    0=满母线 1=xMI 2=xMI*f/50 */
-    1000U,   /* FLUX_STEP_GAIN              */
-    250U,    /* WIDTH_SLEW         25 %    */
+    1000U,   /* 磁链步进增益 */
+    250U,    /* 环宽变化率 25% */
     0U,      /* MI_MODE           0=策略表 1=V/f 2=手动 */
-    1000U,   /* MI_MANUAL                   */
-    1000U,   /* MI_GAIN                     */
-    10U,     /* VF_OFFSET          0.01     */
-    1273U,   /* VF_SLOPE           1.27324  */
-    600U,    /* VF_KNEE_X10        60.0 Hz  */
-    180U,    /* DSC_MIN_FREQ_X10   18.0 Hz  */
-    DTC_MAX_HEX_MI_X1000  /* MAX_MI  1.200 */
+    1000U,   /* 手动调制比 */
+    1000U,   /* 调制比增益 */
+    10U,     /* 压频偏移 0.01 */
+    1273U,   /* 压频斜率 1.27324 */
+    600U,    /* 压频拐点 60.0 Hz */
+    180U,    /* DSC 起始频率 18.0 Hz */
+    DTC_MAX_HEX_MI_X1000, /* MAX_MI  1.200 */
+    /* 环宽曲线 17 对 (频率×0.1Hz, 环宽×0.01µs)：
+     * 默认 0/25/.../400 Hz、1.10 µs；频率和环宽均可由上位机自由改写。 */
+      0U, DTC_CURVE_DEFAULT_CS,   250U, DTC_CURVE_DEFAULT_CS,
+    500U, DTC_CURVE_DEFAULT_CS,   750U, DTC_CURVE_DEFAULT_CS,
+   1000U, DTC_CURVE_DEFAULT_CS,  1250U, DTC_CURVE_DEFAULT_CS,
+   1500U, DTC_CURVE_DEFAULT_CS,  1750U, DTC_CURVE_DEFAULT_CS,
+   2000U, DTC_CURVE_DEFAULT_CS,  2250U, DTC_CURVE_DEFAULT_CS,
+   2500U, DTC_CURVE_DEFAULT_CS,  2750U, DTC_CURVE_DEFAULT_CS,
+   3000U, DTC_CURVE_DEFAULT_CS,  3250U, DTC_CURVE_DEFAULT_CS,
+   3500U, DTC_CURVE_DEFAULT_CS,  3750U, DTC_CURVE_DEFAULT_CS,
+   4000U, DTC_CURVE_DEFAULT_CS
 };
 static const uint16_t s_adv_min[DTC_ADV_COUNT] = {
-    0U, 0U, 0U, 1U, 0U, 0U, 1U, 0U, 0U, 0U, 0U, 0U, 1U, 0U, 1U
+    0U, 0U, 0U, 1U, 0U, 0U, 1U, 0U, 0U, 0U, 0U, 0U, 1U, 0U, 1U,
+    /* 曲线节点：频率下限 0 Hz，环宽下限 0.01 µs（避免零环宽）。 */
+    0U, 1U, 0U, 1U, 0U, 1U, 0U, 1U, 0U, 1U, 0U, 1U, 0U, 1U, 0U, 1U, 0U, 1U,
+    0U, 1U, 0U, 1U, 0U, 1U, 0U, 1U, 0U, 1U, 0U, 1U, 0U, 1U, 0U, 1U
 };
 static const uint16_t s_adv_max[DTC_ADV_COUNT] = {
     2000U, 2000U, 1000U, 200U, 2U, 4000U, 1000U, 2U, 2000U,
-    2000U, 1000U, 4000U, 2000U, 2000U, 2000U
+    2000U, 1000U, 4000U, 2000U, 2000U, 2000U,
+    /* 曲线节点：频率上限 6553.5 Hz（uint16 ×0.1Hz），环宽上限 600.00 µs。 */
+    65535U, 60000U, 65535U, 60000U, 65535U, 60000U, 65535U, 60000U,
+    65535U, 60000U, 65535U, 60000U, 65535U, 60000U, 65535U, 60000U,
+    65535U, 60000U, 65535U, 60000U, 65535U, 60000U, 65535U, 60000U,
+    65535U, 60000U, 65535U, 60000U, 65535U, 60000U, 65535U, 60000U,
+    65535U, 60000U
 };
 static uint16_t s_adv[DTC_ADV_COUNT];
+static void dtc_curve_normalize(void);
+static void dtc_refresh_curve_width(void);
 /* ISR 节拍、最近换向与软启动计时，置于 DTC_State_t 外以守住 168 B 预算。 */
 static uint32_t s_tick_count;
 static uint32_t s_last_switch_tick;
@@ -77,15 +109,25 @@ uint16_t DTC_AdvancedGet(uint8_t index)
 
 bool DTC_AdvancedSet(uint8_t index, uint16_t value)
 {
+    bool curve_changed;
+
     if (index >= DTC_ADV_COUNT) return false;
     if (value < s_adv_min[index] || value > s_adv_max[index]) return false;
     s_adv[index] = value;
+    /* 曲线节点在命令上下文即时刷新运行环宽与阈值，调音时无需重传策略表。 */
+    curve_changed = (index >= (uint8_t)DTC_ADV_CURVE_FIRST);
+    if (curve_changed) {
+        dtc_curve_normalize();
+        dtc_refresh_curve_width();
+    }
     return true;
 }
 
 void DTC_AdvancedReset(void)
 {
     for (uint8_t i = 0U; i < DTC_ADV_COUNT; ++i) s_adv[i] = s_adv_default[i];
+    dtc_curve_normalize();
+    dtc_refresh_curve_width();
 }
 
 /* V/f: m = 0.01 + 1.27324*f/60，随频率单调上升，限幅 MAX_MI=1.233。 */
@@ -128,11 +170,8 @@ static uint32_t s_flux_threshold_fold_q15;
 static uint32_t s_flux_threshold_main_q15;
 /* loopIntegral 阈值，Q15×拍，仅由 loop_width_us 决定。 */
 static uint32_t s_loop_threshold_q15;
-/* 已安装几何签名：bit7=圆形，低 4 位=折数；避免同参数重复重建顶点表。 */
+/* 已安装几何签名：bit7=圆形，低 4 位=折数 */
 static uint8_t s_geometry_signature;
-/* 当前阈值所用调制比；仅当比例变化时重算缩放阈值。 */
-static uint16_t s_loop_threshold_ratio_milli;
-
 /* 上桥逻辑状态：V1=100 V2=110 V3=010 V4=011 V5=001 V6=101。 */
 static const uint8_t s_active_states[DTC_ACTIVE_VECTOR_COUNT] = {
     0x01U, 0x03U, 0x02U, 0x06U, 0x04U, 0x05U
@@ -173,7 +212,7 @@ static const int16_t s_circle_y_q15[DTC_CIRCLE_VERTEX_COUNT] = {
 #define DTC_FLUX_STEP_SCALE_Q15(f_x10)  ((uint32_t)(6226U * (uint32_t)(f_x10)) / 10000U)
 
 typedef struct {
-    /* 32 位算术状态前置，避免 Cortex-M3 对齐填充。 */
+/* 32 位算术状态前置以保持 Cortex-M3 对齐 */
     uint32_t phase_q32;
     uint32_t phase_step_q32;
     int32_t virtual_flux_alpha_norm_q15;
@@ -321,7 +360,7 @@ static uint32_t segment_at(uint8_t sector, uint8_t j, uint8_t per_side,
                            uint32_t fold_w, uint32_t straight_w,
                            uint8_t *vector)
 {
-    uint8_t c = (uint8_t)((per_side - 1U) / 2U);   /* folds per hexagon vertex */
+    uint8_t c = (uint8_t)((per_side - 1U) / 2U);   /* 六边形每顶点的折数 */
     if (c == 0U) {
         *vector = (uint8_t)((sector + 4U) % 6U);
     } else {
@@ -489,12 +528,15 @@ static uint16_t s_loop_delay_left;
 static uint16_t s_loop_prev_frequency_x10;
 static uint16_t s_loop_prev_ratio_milli;
 static uint32_t s_loop_lpf_alpha_q15;
-static uint32_t s_loop_width_x1000;          /* held BASE, before MI scaling */
+static uint32_t s_loop_width_x1000;          /* 保持 BASE，尚未乘调制比 */
 static uint32_t s_loop_width_pending_x1000;
 
 /* TIM3 时基由实时时钟树解析；解析前两值保持 1，保证除数为有限值。 */
 static uint16_t s_dtc_tim3_arr = 1U;
 static uint32_t s_dtc_tick_ns = 1U;
+/* loopThreshold 换算系数：round(32768 * 2^20 / tick_ns)，仅在时基解析时算一次，
+ * ISR 内只用一次 32x32 乘法移位，避免 64 位软件除法。 */
+static uint32_t s_loop_width_to_q15_q20;
 
 static void dtc_tim3_timing_resolve(void)
 {
@@ -504,6 +546,7 @@ static void dtc_tim3_timing_resolve(void)
     if (tim3_hz == 0U) {
         s_dtc_tim3_arr = 1U;
         s_dtc_tick_ns = 1U;
+        s_loop_width_to_q15_q20 = 0U;
         return;
     }
     divider = (tim3_hz + (DTC_CONTROL_HZ / 2U)) / DTC_CONTROL_HZ;
@@ -513,80 +556,149 @@ static void dtc_tim3_timing_resolve(void)
     s_dtc_tim3_arr = (uint16_t)(divider - 1U);
     s_dtc_tick_ns = (uint32_t)(((uint64_t)divider * 1000000000ULL) / tim3_hz);
     if (s_dtc_tick_ns == 0U) s_dtc_tick_ns = 1U;
+    s_loop_width_to_q15_q20 = (uint32_t)(
+        ((uint64_t)(uint32_t)DTC_NORM_Q15_ONE << 20U) /
+        (uint64_t)s_dtc_tick_ns);
 }
 
 static uint32_t width_to_threshold_q15(uint32_t width_x1000)
 {
-    uint64_t threshold = ((uint64_t)width_x1000 * (uint64_t)DTC_NORM_Q15_ONE) /
-                         DTC_LOOP_WIDTH_FULL_SCALE_X1000;
-    return (threshold < (uint64_t)DTC_LOOP_THRESHOLD_MIN_Q15) ?
-           (uint32_t)DTC_LOOP_THRESHOLD_MIN_Q15 : (uint32_t)threshold;
+    /* 阈值 = width_x1000 * 32768 / tick_ns；改写成 Q20 定点乘法后右移，
+     * 四舍五入，结果恒大于 0。 */
+    uint64_t scaled = ((uint64_t)width_x1000 *
+                       (uint64_t)s_loop_width_to_q15_q20) + (1ULL << 19U);
+    uint32_t threshold = (uint32_t)(scaled >> 20U);
+    return (threshold < (uint32_t)DTC_LOOP_THRESHOLD_MIN_Q15) ?
+           (uint32_t)DTC_LOOP_THRESHOLD_MIN_Q15 : threshold;
 }
 
-/* pow(t,a) 曲线映射到 [lo,hi]，复用已链接的 Q16 log2/exp2。 */
-static uint16_t shape_q15(uint16_t t, uint16_t a_x1000, uint16_t lo, uint16_t hi)
+/* 曲线节点对：偶数位为频率 ×0.1 Hz，奇数位为环宽 ×0.01 µs。 */
+#define DTC_CURVE_FREQ(i)  s_adv[DTC_ADV_CURVE_FIRST + (uint8_t)((i) * DTC_CURVE_STRIDE)]
+#define DTC_CURVE_WIDTH(i) s_adv[DTC_ADV_CURVE_FIRST + (uint8_t)((i) * DTC_CURVE_STRIDE + 1U)]
+
+/* 有符号定点乘并右移：乘数归一化防 32 位溢出，无 64 位除法。 */
+static int32_t curve_mul_shift(int32_t a, uint32_t b, uint8_t shift)
 {
-    uint32_t v = Modifiy_FixedPowQ16((uint32_t)t << 1U, a_x1000) >> 1U;
-    if (v > (uint32_t)DTC_NORM_Q15_ONE) v = (uint32_t)DTC_NORM_Q15_ONE;
-    return (uint16_t)((int32_t)lo +
-                     (((int32_t)hi - (int32_t)lo) * (int32_t)v >> 15));
+    uint32_t ua = (a < 0) ? (uint32_t)(-a) : (uint32_t)a;
+    int32_t result;
+
+    while (ua != 0U && b > (UINT32_MAX / ua)) {
+        ua >>= 1U;
+        b >>= 1U;
+        if (shift > 0U) shift--;
+        else return (a < 0) ? INT32_MIN : INT32_MAX;
+    }
+    result = (int32_t)((ua * b) >> shift);
+    return (a < 0) ? -result : result;
 }
 
-/* 用 Q15 系数替代 64 位除法 /1000。 */
-static uint32_t scale_by_milli(uint32_t value, uint32_t milli)
+/* 命令上下文调用：按频率升序排列 17 对节点并合并同频节点，
+ * 保证插值区间频率严格递增（同频保留最后一次写入的环宽）。 */
+static void dtc_curve_normalize(void)
 {
-    uint32_t factor_q15 = (milli * (uint32_t)DTC_NORM_Q15_ONE) / 1000U;
-    return (uint32_t)(((uint64_t)value * factor_q15) >> 15);
+    uint8_t i, j, k;
+
+    for (i = 1U; i < DTC_CURVE_POINTS; ++i) {
+        uint16_t f = DTC_CURVE_FREQ(i);
+        uint16_t w = DTC_CURVE_WIDTH(i);
+        j = i;
+        while (j > 0U && DTC_CURVE_FREQ(j - 1U) > f) {
+            DTC_CURVE_FREQ(j) = DTC_CURVE_FREQ(j - 1U);
+            DTC_CURVE_WIDTH(j) = DTC_CURVE_WIDTH(j - 1U);
+            --j;
+        }
+        DTC_CURVE_FREQ(j) = f;
+        DTC_CURVE_WIDTH(j) = w;
+    }
+    k = 1U;
+    for (i = 1U; i < DTC_CURVE_POINTS; ++i) {
+        if (DTC_CURVE_FREQ(i) == DTC_CURVE_FREQ(k - 1U)) {
+            DTC_CURVE_WIDTH(k - 1U) = DTC_CURVE_WIDTH(i);
+        } else {
+            DTC_CURVE_FREQ(k) = DTC_CURVE_FREQ(i);
+            DTC_CURVE_WIDTH(k) = DTC_CURVE_WIDTH(i);
+            ++k;
+        }
+    }
+    for (i = k; i < DTC_CURVE_POINTS; ++i) {
+        DTC_CURVE_FREQ(i) = 65535U;
+        DTC_CURVE_WIDTH(i) = DTC_CURVE_WIDTH(k - 1U);
+    }
 }
 
-/* 整形后的 BASE 宽度；MODULATION 源不在此处施加，由 refresh_loop_threshold
- * 每拍重乘。幂律频率曲线为主，段固定宽度为辅。 */
+/* 非等距中心差分切线（对归一化区间参数 t 的斜率，单位 0.001 µs/t）。
+ * 端点用单侧差分；切线限幅到 ±3×本区间宽度差，避免非等距节点过冲，
+ * 平坦区间切线归零，使曲线 C1 光滑且保持单调过渡。 */
+static int32_t curve_tangent_x1000(uint8_t i, uint32_t h, int32_t dw)
+{
+    int32_t tangent = dw;
+    int32_t limit;
+
+    if (i > 0U && i + 1U < DTC_CURVE_POINTS &&
+        DTC_CURVE_FREQ(i + 1U) > DTC_CURVE_FREQ(i - 1U)) {
+        int32_t dw_span = ((int32_t)DTC_CURVE_WIDTH(i + 1U) -
+                           (int32_t)DTC_CURVE_WIDTH(i - 1U)) * 10;
+        uint32_t df_span = (uint32_t)DTC_CURVE_FREQ(i + 1U) -
+                           (uint32_t)DTC_CURVE_FREQ(i - 1U);
+        int32_t slope_q11 = (dw_span * 2048) / (int32_t)df_span;
+        tangent = curve_mul_shift(slope_q11, h, 11U);
+    }
+    limit = 3 * (dw >= 0 ? dw : -dw);
+    if (tangent > limit) tangent = limit;
+    if (tangent < -limit) tangent = -limit;
+    return tangent;
+}
+
+/* 唯一环宽来源：按当前基波频率在 (频率, 环宽) 节点间做三次 Hermite 插值，
+ * 光滑且过节点；高于最高节点或低于最低节点时钳位端点。
+ * 全程定点运算，仅用 32 位硬件除法。 */
 static uint32_t loop_width_target_x1000(void)
 {
-    const DTCConfig_t *cfg = &s_dtc.config;
-    uint32_t width = cfg->loop_width_us_x1000;
-    uint16_t ratio = s_dtc.modulation_ratio_milli;
+    uint32_t f = s_dtc.frequency_x10;
+    uint8_t last = DTC_CURVE_POINTS - 1U;
+    uint8_t i;
+    uint32_t h, frac;
+    int32_t t_q11, t2, t3, h00, h10, h01, h11;
+    int32_t w0, w1, dw, d0, d1;
+    int64_t acc;
 
-    /* 曲线归一化到活动策略段 [fs,fe]：t=(f-fs)/(fe-fs)，Y1/Y2 落在段两端。
-       fe<=fs 时回退到固定宽度。 */
-    if ((cfg->flags & DTC_CFG_CURVE_ENABLE) != 0U &&
-        cfg->curve_f_end_x10 > cfg->curve_f_start_x10) {
-        uint32_t f = s_dtc.frequency_x10;
-        uint32_t fs = cfg->curve_f_start_x10;
-        uint32_t fe = cfg->curve_f_end_x10;
-        uint16_t t;
-        if (f < fs) f = fs;
-        else if (f > fe) f = fe;
-        t = (uint16_t)(((f - fs) << 15) / (fe - fs));
-        width = shape_q15(t, cfg->ref[DTC_P_CURVE_EXP],
-                          cfg->ref[DTC_P_CURVE_Y1], cfg->ref[DTC_P_CURVE_Y2]);
+    if (f <= DTC_CURVE_FREQ(0)) return (uint32_t)DTC_CURVE_WIDTH(0) * 10U;
+    if (f >= DTC_CURVE_FREQ(last)) return (uint32_t)DTC_CURVE_WIDTH(last) * 10U;
+
+    for (i = 0U; i < last; ++i) {
+        if (f <= DTC_CURVE_FREQ(i + 1U)) break;
     }
-    if ((cfg->flags & DTC_CFG_MPOW_ENABLE) != 0U) {
-        uint32_t x1 = cfg->ref[DTC_P_MPOW_X1];
-        uint32_t x2 = cfg->ref[DTC_P_MPOW_X2];
-        uint32_t x = ratio;
-        uint16_t t;
-        uint16_t gain;
-        if (x < x1) x = x1;
-        if (x > x2) x = x2;
-        t = (x2 > x1) ? (uint16_t)(((x - x1) << 15) / (x2 - x1)) : 0U;
-        gain = shape_q15(t, cfg->ref[DTC_P_MPOW_A],
-                         cfg->ref[DTC_P_MPOW_Y1], cfg->ref[DTC_P_MPOW_Y2]);
-        width = scale_by_milli(width, gain);
-    }
-    return width;
+    h = (uint32_t)DTC_CURVE_FREQ(i + 1U) - (uint32_t)DTC_CURVE_FREQ(i);
+    if (h == 0U) return (uint32_t)DTC_CURVE_WIDTH(i + 1U) * 10U;
+    frac = f - (uint32_t)DTC_CURVE_FREQ(i);
+    t_q11 = (int32_t)(((frac * 2048U) + (h / 2U)) / h);
+    if (t_q11 > 2048) t_q11 = 2048;
+    t2 = (t_q11 * t_q11) >> 11U;
+    t3 = (t2 * t_q11) >> 11U;
+    h00 = 2 * t3 - 3 * t2 + 2048;
+    h10 = t3 - 2 * t2 + t_q11;
+    h01 = -2 * t3 + 3 * t2;
+    h11 = t3 - t2;
+
+    w0 = (int32_t)DTC_CURVE_WIDTH(i) * 10;
+    w1 = (int32_t)DTC_CURVE_WIDTH(i + 1U) * 10;
+    dw = w1 - w0;
+    d0 = curve_tangent_x1000(i, h, dw);
+    d1 = curve_tangent_x1000((uint8_t)(i + 1U), h, dw);
+
+    acc = (int64_t)w0 * h00 + (int64_t)d0 * h10 +
+          (int64_t)w1 * h01 + (int64_t)d1 * h11;
+    acc = (acc + 1024) >> 11U;
+    if (acc < 10) acc = 10;
+    if (acc > 600000) acc = 600000;
+    return (uint32_t)acc;
 }
 
-/* 每拍增量补偿：用实时调制比重缩放保持的 BASE，sample-hold 下仍执行。 */
+/* 滞环阈值只由曲线环宽决定，曲线上的 µs 数值即实际环宽，
+ * 音调随频率的变化由该曲线决定。 */
 static void refresh_loop_threshold(void)
 {
-    uint32_t width = s_loop_width_x1000;
-    /* MODULATION 源每拍用实时比例缩放保持的 BASE。 */
-    if (s_dtc.config.source == DTC_LOOP_SOURCE_MODULATION)
-        width = scale_by_milli(width, s_dtc.modulation_ratio_milli);
-    s_loop_threshold_q15 = width_to_threshold_q15(width);
-    /* 快照比例，使阈值与其标记描述同一拍。 */
-    s_loop_threshold_ratio_milli = s_dtc.modulation_ratio_milli;
+    s_loop_threshold_q15 = width_to_threshold_q15(s_loop_width_x1000);
 }
 
 static void apply_loop_width(uint32_t base_x1000)
@@ -628,12 +740,28 @@ static void update_loop_threshold(void)
     s_loop_prev_ratio_milli = s_dtc.modulation_ratio_milli;
     target = loop_width_target_x1000();
     s_loop_width_pending_x1000 = target;
-    /* PREWARM 立即施加整形目标；否则从未整形 BASE 收敛。 */
-    apply_loop_width((cfg->flags & DTC_CFG_PREWARM) ? target :
-                     cfg->loop_width_us_x1000);
+    apply_loop_width(target);
 }
 
-/* 每控制拍调用一次；sample-hold 稳态仅一次比较，整形/LPF/延迟按计划更新。 */
+/* DTCADV 曲线节点变更后立即刷新运行中的环宽与阈值；命令上下文调用，
+ * 短临界区内完成，不改变控制拍与滞环判决逻辑。 */
+static void dtc_refresh_curve_width(void)
+{
+    uint32_t pm;
+    uint32_t target;
+
+    if (!s_dtc.running) return;
+    pm = __get_PRIMASK();
+    __disable_irq();
+    target = loop_width_target_x1000();
+    s_loop_width_x1000 = target;
+    s_loop_width_pending_x1000 = target;
+    s_loop_delay_left = 0U;
+    refresh_loop_threshold();
+    __set_PRIMASK(pm);
+}
+
+/* 每控制拍调用一次；sample-hold 稳态仅一次比较，曲线采样/LPF/延迟按计划更新。 */
 static void service_loop_width_scheduler(void)
 {
     const DTCConfig_t *cfg = &s_dtc.config;
@@ -644,14 +772,10 @@ static void service_loop_width_scheduler(void)
     if (s_loop_delay_left > 0U && --s_loop_delay_left == 0U)
         apply_loop_width(s_loop_width_pending_x1000);
     if ((flags & DTC_CFG_SAMPLE_HOLD) == 0U) {
-        /* 无保持：整形后的 base 每拍重采样。 */
+        /* 无保持：曲线环宽每拍重采样。 */
         apply_loop_width(loop_width_target_x1000());
         return;
     }
-    /* 保持 base，但仍按实时比例补偿 loopThreshold。 */
-    if (cfg->source == DTC_LOOP_SOURCE_MODULATION &&
-        s_loop_threshold_ratio_milli != s_dtc.modulation_ratio_milli)
-        refresh_loop_threshold();
     if (++s_loop_update_counter < s_loop_update_ticks) return;
     s_loop_update_counter = 0U;
 
@@ -683,7 +807,7 @@ static void update_geometry_reciprocals(uint16_t fold_mdeg, uint8_t per_side)
 {
     uint32_t fold_w;
     uint32_t straight_w;
-    /* 不将 uint16_t* 作为 uint32_t* 传入，避免写越界破坏相邻静态量。 */
+/* 按 uint16_t* 传入，不按 uint32_t* 传入。 */
     segment_widths(fold_mdeg, (uint8_t)((per_side - 1U) / 2U),
                    &fold_w, &straight_w);
     s_fold_width_mdeg = (uint16_t)fold_w;
@@ -807,7 +931,7 @@ static uint8_t advance_gate(int32_t reference_alpha_q15,
         uint8_t decision = (s_dtc.loop_integral_q15 > 0LL) ?
                            (uint8_t)DTC_GATE_ZERO : (uint8_t)DTC_GATE_ACTIVE;
         s_dtc.loop_integral_q15 = 0LL;
-        return decision;                            /* ahead -> zero, behind -> active */
+        return decision; /* 超前置零矢量，滞后置有源矢量 */
     }
     if (s_dtc.previous_subinterval != subinterval) {
         s_dtc.previous_subinterval = subinterval;
@@ -900,12 +1024,16 @@ static void integrate_virtual_flux(void)
         gain_q15 = (int32_t)(((uint32_t)s_dtc.modulation_ratio_milli *
                               (uint32_t)DTC_NORM_Q15_ONE) / 1000U);
         if (mode == 2U && s_dtc.frequency_x10 < 500U) {
-            gain_q15 = (int32_t)(((int64_t)gain_q15 *
-                                  (int32_t)s_dtc.frequency_x10) / 500L);
+            /* 32 位常数除法（/500 由编译器化为乘移位）：gain<=65536、
+             * freq<500，乘积在 32 位内，不在每拍 ISR 中调用 64 位软件除法。 */
+            gain_q15 = ((int32_t)gain_q15 *
+                        (int32_t)s_dtc.frequency_x10) / 500;
         }
     }
-    gain_q15 = (int32_t)(((int64_t)gain_q15 *
-                          (int32_t)s_adv[DTC_ADV_FLUX_STEP_GAIN]) / 1000L);
+    /* 32 位常数除法（/1000 由编译器化为乘移位）：gain<=65536、步进增益
+     * <=4000，乘积 < 2^31，满足 32 位内四舍五入。 */
+    gain_q15 = ((int32_t)gain_q15 *
+                (int32_t)s_adv[DTC_ADV_FLUX_STEP_GAIN] + 500) / 1000;
     if (gain_q15 > 131072L) gain_q15 = 131072L;
 
     /* 每拍 dtheta 折算为参考同单位的 Q15 步长，只在指令频率变化时重算。 */
@@ -1076,7 +1204,7 @@ static bool apply_geometry(const DTCConfig_t *cfg)
 
 void DTC_Init(void)
 {
-    DTCConfig_t defaults; Modifiy_GetDefaultDtcConfig(&defaults);
+    DTCConfig_t defaults; DTC_GetDefaultConfig(&defaults);
     DTC_AdvancedReset();
     /* TIM3 为 DTC 专用控制定时器，TIM2 留给开关角引擎；两者共用 APB1 时钟。 */
     __HAL_RCC_TIM3_CLK_ENABLE();
@@ -1120,7 +1248,7 @@ void DTC_SetCommand(uint32_t frequency_x10, uint16_t modulation_ratio_milli,
 
     if (config != NULL) next_config = *config;
     else {
-        DTCConfig_t defaults; Modifiy_GetDefaultDtcConfig(&defaults);
+        DTCConfig_t defaults; DTC_GetDefaultConfig(&defaults);
         next_config = defaults;
     }
     if (modulation_ratio_milli > 2000U) modulation_ratio_milli = 2000U;
@@ -1291,7 +1419,7 @@ bool DTC_StartAtPhase(uint32_t phase_q32, uint8_t output_state,
     /* previousSubinterval 置 0 使启动后首拍强制调度有源矢量。 */
     s_dtc.previous_subinterval = 0U;
 
-    /* 强制电平期间载波比较无效，注入组改用软件启动，由 DTC 自定采样时序。 */
+    /* 强制电平期间载波比较无效，注入组使用软件启动，由 DTC 自定采样时序。 */
     ADC_MeasurementUseCarrierTrigger(false);
 
     TIM1->CNT = 0U;

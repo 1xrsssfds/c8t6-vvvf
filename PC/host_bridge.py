@@ -22,21 +22,17 @@ compact frame with the one-byte dialect, so the PC (compact) and the phone
 from __future__ import annotations
 
 import base64
+import queue
 import socket
 import struct
 import threading
 import time
 
 
-# ---------------------------------------------------------------------------
-# VESC binary protocol (one-way TCP endpoint)
-#
-# The stock VESC Tool asks for values and sends control commands on the SAME
-# link. This endpoint answers only the read/handshake commands locally from
-# the telemetry already parsed by the PC host, and DISCARDS every command that
-# would change the motor. Nothing is ever written to COM from this path, so
-# the original PC host keeps sole control of the hardware.
-# ---------------------------------------------------------------------------
+# VESC 二进制协议（单向 TCP 端点），原生 VESC Tool 在同一链路上请求数值并发送控制命令。
+# 此端点仅从 PC 上位机已解析的遥测中本地应答读取与握手命令，
+# 丢弃所有会改变电机状态的命令；不经此路径向串口写入任何内容，
+# 硬件仍只由原 PC 上位机控制。
 _VESC_START_SHORT = 0x02
 _VESC_START_LONG = 0x03
 _VESC_END = 0x03
@@ -50,9 +46,9 @@ _VESC_HW_NAME = "C8T6_VVVF"
 _VESC_FW_NAME = "C8T6_VVVF 6.05"
 _VESC_FUNDAMENTAL_MAX_HZ = 20000.0
 
-# Deliberately different from the MCU's real 96-bit UID. VESC Tool 6.06's
-# reconnectLastCan logic maps a known UUID to a saved CAN device and hijacks
-# the connection; using a fixed synthetic UUID keeps it on this TCP link.
+# 与 MCU 真实 96 位 UID 不同。VESC Tool 6.06 的 reconnectLastCan
+# 会把已知 UUID 映射到已保存的 CAN 设备并劫持连接；
+# 固定合成 UUID 使其保持在此 TCP 链路。
 _VESC_TCP_UUID = bytes((0x56, 0x45, 0x53, 0x43, 0x54, 0x43,
                         0x50, 0x00, 0x00, 0x00, 0x00, 0x01))
 
@@ -85,7 +81,7 @@ class _VescRx:
         self.reset()
 
     def reset(self):
-        self.state = 0  # 0=start 1=short-len 2=long-len-hi 3=long-len-lo
+        self.state = 0  # 0=起始 1=短长度 2=长长度高字节 3=长长度低字节 # 4=载荷 5=CRC高字节 6=CRC低字节 7=结束
                         # 4=payload 5=crc-hi 6=crc-lo 7=stop
         self.length = 0
         self.length_hi = 0
@@ -138,6 +134,10 @@ class HostBridge:
         self.port = int(port)
         self._server: socket.socket | None = None
         self._clients: set[socket.socket] = set()
+        # 每个客户端一条有界发送队列 + 独立写线程：broadcast() 在串口读线程里
+        # 调用，绝不能因为某个手机端 TCP 接收慢而在 sendall() 上阻塞读线程，
+        # 否则命令应答会整段延迟直至上位机误判断连。
+        self._send_queues: dict[socket.socket, queue.Queue] = {}
         self._lock = threading.Lock()
         self._stop = threading.Event()
         self._thread: threading.Thread | None = None
@@ -152,7 +152,6 @@ class HostBridge:
         # 安卓反复开关 VOFA 时不要在 PC 日志里刷屏。
         self._vofa_hint_after = 0.0
 
-    # ------------------------------------------------------------------
     def start(self) -> bool:
         if self._thread is not None and self._thread.is_alive():
             return True
@@ -202,6 +201,7 @@ class HostBridge:
         with self._lock:
             clients = list(self._clients)
             self._clients.clear()
+            self._send_queues.clear()
         for conn in clients:
             try:
                 conn.shutdown(socket.SHUT_RDWR)
@@ -222,7 +222,6 @@ class HostBridge:
         with self._lock:
             return len(self._clients)
 
-    # ------------------------------------------------------------------
     def broadcast(self, line: str, exclude: socket.socket | None = None) -> None:
         """Mirror one firmware line to every connected client.
 
@@ -232,8 +231,8 @@ class HostBridge:
         now = time.monotonic()
         is_telemetry = self.app._is_numeric_telemetry_line(line)
         if is_telemetry:
-            # Keep the last COMPLETE 10-field row, never the partial frames the
-            # scope also emits on this link.
+            # 保留最近一条完整的 10 字段行，
+            # 不保留示波器在同一链路上发出的分片帧。
             self._telemetry_snapshot = line.rstrip("\r\n")
             if now < self._reply_window_until and now - self._last_telemetry_log >= 0.5:
                 self._last_telemetry_log = now
@@ -247,22 +246,48 @@ class HostBridge:
             # 窗口，读到 PARAM,END 后停顿即自动收口，不会永久记录遥测轮询。
             self._reply_window_until = now + 1.5
         with self._lock:
-            clients = list(self._clients)
-        if not clients:
+            targets = [(conn, self._send_queues.get(conn)) for conn in self._clients]
+        if not targets:
             return
         payload = (line.rstrip("\r\n") + "\n").encode("ascii", errors="ignore")
-        for conn in clients:
-            if conn is exclude:
+        for target_conn, target_q in targets:
+            if target_conn is exclude or target_q is None:
                 continue
             try:
-                conn.sendall(payload)
-            except OSError:
-                with self._lock:
-                    self._clients.discard(conn)
+                target_q.put_nowait(payload)
+            except queue.Full:
+                # 客户端积压不反压串口：丢最旧一条，给最新应答/遥测腾位置。
                 try:
-                    conn.close()
-                except OSError:
+                    target_q.get_nowait()
+                    target_q.put_nowait(payload)
+                except (queue.Empty, queue.Full):
                     pass
+
+    def _client_writer_loop(self, conn: socket.socket, out_q: queue.Queue) -> None:
+        """逐客户端异步写线程：唯一的 sendall 调用点，慢客户端只拖慢自己。"""
+        try:
+            while not self._stop.is_set():
+                try:
+                    payload = out_q.get(timeout=0.2)
+                except queue.Empty:
+                    continue
+                if payload is None:
+                    return
+                try:
+                    conn.sendall(payload)
+                except OSError:
+                    return
+        finally:
+            self._drop_client(conn)
+
+    def _drop_client(self, conn: socket.socket) -> None:
+        with self._lock:
+            self._clients.discard(conn)
+            self._send_queues.pop(conn, None)
+        try:
+            conn.close()
+        except OSError:
+            pass
 
     def broadcast_binary(self, packet: bytes) -> None:
         """Forward one binary waveform frame to every bridge client.
@@ -275,7 +300,7 @@ class HostBridge:
         """
         if not packet:
             return
-        # caller must pass RAW frame bytes (magic..CRC), never the decoded tuple
+        # 调用方须传入原始帧字节（magic..CRC），不得传入解码后的元组
         if not isinstance(packet, (bytes, bytearray)):
             self.app.log(f"[WARN] 波形帧桥接转发类型错误：{type(packet).__name__}")
             return
@@ -291,7 +316,6 @@ class HostBridge:
     def broadcast_pc_command(self, wire: str) -> None:
         self.broadcast("@PC," + wire.strip())
 
-    # ------------------------------------------------------------------
     def _accept_loop(self) -> None:
         server = self._server
         if server is None:
@@ -304,15 +328,20 @@ class HostBridge:
             except OSError:
                 break
             conn.settimeout(0.5)
+            out_q: queue.Queue = queue.Queue(maxsize=256)
             with self._lock:
                 self._clients.add(conn)
+                self._send_queues[conn] = out_q
             self.app.log(f"[INFO] 第二上位机已接入：{addr[0]}:{addr[1]}")
             snapshot = self._telemetry_snapshot
             if snapshot:
                 try:
-                    conn.sendall((snapshot + "\n").encode("ascii", errors="ignore"))
-                except OSError:
+                    out_q.put_nowait((snapshot + "\n").encode("ascii", errors="ignore"))
+                except queue.Full:
                     pass
+            threading.Thread(
+                target=self._client_writer_loop, args=(conn, out_q),
+                daemon=True, name="host-bridge-writer").start()
             threading.Thread(
                 target=self._client_loop, args=(conn, addr),
                 daemon=True, name="host-bridge-client").start()
@@ -336,12 +365,7 @@ class HostBridge:
                     if command:
                         self._submit(command, conn)
         finally:
-            with self._lock:
-                self._clients.discard(conn)
-            try:
-                conn.close()
-            except OSError:
-                pass
+            self._drop_client(conn)
             self.app.log(f"[INFO] 第二上位机已断开：{addr[0]}:{addr[1]}")
 
     def _submit(self, command: str, origin: socket.socket | None = None) -> None:
@@ -361,15 +385,23 @@ class HostBridge:
         if serial_port is None or not getattr(serial_port, "is_open", False):
             self.broadcast("ERR,NO_SERIAL")
             return
-        with self.app._serial_transaction_lock:
-            try:
-                serial_port.write((wire + "\r\n").encode("ascii"))
-                serial_port.flush()
-                self.app._last_tx_command_time = time.monotonic()
-            except Exception as exc:
-                self.app.log(f"[WARN] 第二上位机命令写入失败：{exc}")
-                self.broadcast("ERR,SERIAL_WRITE")
-                return
+        # 第二上位机属最低优先级：本机指令事务忙时直接拒绝，不排队、不等待。
+        if not self.app._serial_transaction_lock.acquire(blocking=False):
+            self.broadcast("ERR,BUSY")
+            return
+        try:
+            # 与主上位机共用同一 VESC 终端帧写路径。不在运行期改写 write_timeout
+            # （pyserial 的 setter 会 _reconfigure_port()->SetCommState，打断 SPP
+            # 正在进行的接收），也不调用 flush()（while out_waiting 忙等，链路
+            # 异常时连同事务锁一起卡死）。写超时沿用打开端口时固定的 0.35 s。
+            self.app._write_terminal(wire)
+            self.app._last_tx_command_time = time.monotonic()
+        except Exception as exc:
+            self.app.log(f"[WARN] 第二上位机命令写入失败：{exc}")
+            self.broadcast("ERR,SERIAL_WRITE")
+            return
+        finally:
+            self.app._serial_transaction_lock.release()
         self.app.log(f">> [第二上位机] {wire}")
         self._reply_window_until = time.monotonic() + 1.5
         self._note_client_vofa(wire)
@@ -405,7 +437,7 @@ class VescTcpBridge:
     dropped with a rate-limited log. Nothing here ever calls serial.write().
     """
 
-    ALL_VALUES_MASK = 0x3FFFFF  # bits 0..21 (VESC 6.x MC_VALUES)
+    ALL_VALUES_MASK = 0x3FFFFF  # bits 0..21（VESC 6.x MC_VALUES）
 
     def __init__(self, app, port: int = 1349):
         self.app = app
@@ -419,7 +451,6 @@ class VescTcpBridge:
         self._last_drop_log = 0.0
         self._drop_count = 0
 
-    # ------------------------------------------------------------------
     def start(self) -> bool:
         if self._thread is not None and self._thread.is_alive():
             return True
@@ -466,7 +497,6 @@ class VescTcpBridge:
         with self._lock:
             return len(self._clients)
 
-    # ------------------------------------------------------------------
     def _accept_loop(self) -> None:
         server = self._server
         if server is None:
@@ -547,7 +577,6 @@ class VescTcpBridge:
             self.app.log(f"[INFO] VESC 只读桥已忽略命令 0x{command:02X}"
                          f"（累计 {self._drop_count} 条，未下发串口）")
 
-    # ------------------------------------------------------------------
     @staticmethod
     def _firmware_version_payload() -> bytes:
         hw = _VESC_HW_NAME.encode("ascii") + b"\x00"
@@ -557,8 +586,8 @@ class VescTcpBridge:
         payload.extend((_VESC_FW_MAJOR, _VESC_FW_MINOR))
         payload.extend(hw)
         payload.extend(_VESC_TCP_UUID)
-        # pairing, test, hw type, custom config, phase filters,
-        # QML hw, QML app, NRF flags
+        # 配对、测试、硬件类型、自定义配置、相电流滤波、
+        # QML 硬件、QML 应用、NRF 标志
         payload.extend(bytes(8))
         payload.extend(fw)
         return bytes(payload)
@@ -601,49 +630,49 @@ class VescTcpBridge:
         current_ma100 = int(round(current_a * 100.0))
 
         fields: list[bytes] = []
-        if mask & (1 << 0):  # temp FET - this board has no MOS sensor
+        if mask & (1 << 0):  # 功率管温度，本板无 MOS 传感器
             fields.append(scaled16(0.0, 10.0))
-        if mask & (1 << 1):  # temp motor - the NTC input
+        if mask & (1 << 1):  # 电机温度，NTC 输入
             fields.append(scaled16(temp, 10.0))
-        if mask & (1 << 2):  # motor current, A*100
+        if mask & (1 << 2):  # 电机电流，A×100
             fields.append(scaled32(current_ma100, 1.0))
-        if mask & (1 << 3):  # input current - no DC-link sensor
+        if mask & (1 << 3):  # 输入电流，无直流母线传感器
             fields.append(scaled32(0.0, 1.0))
         if mask & (1 << 4):  # id
             fields.append(scaled32(0.0, 1.0))
         if mask & (1 << 5):  # iq
             fields.append(scaled32(0.0, 1.0))
-        if mask & (1 << 6):  # duty, -1..1 in 1e-3
+        if mask & (1 << 6):  # 占空比，-1..1，1e-3
             fields.append(scaled16(duty, 1.0))
-        if mask & (1 << 7):  # ERPM (this controller has no pole-pair model)
+        if mask & (1 << 7):  # ERPM（本控制器无极对数模型）
             fields.append(scaled32(erpm, 1.0))
-        if mask & (1 << 8):  # Vbus, V*10
+        if mask & (1 << 8):  # 母线电压，V×10
             fields.append(scaled16(vbus, 10.0))
-        if mask & (1 << 9):  # amp hours
+        if mask & (1 << 9):  # 安时
             fields.append(scaled32(0.0, 1.0))
         if mask & (1 << 10):
             fields.append(scaled32(0.0, 1.0))
-        if mask & (1 << 11):  # watt hours
+        if mask & (1 << 11):  # 瓦时
             fields.append(scaled32(0.0, 1.0))
         if mask & (1 << 12):
             fields.append(scaled32(0.0, 1.0))
-        if mask & (1 << 13):  # tachometer
+        if mask & (1 << 13):  # 转速计
             fields.append(scaled32(0.0, 1.0))
-        if mask & (1 << 14):  # tachometer absolute
+        if mask & (1 << 14):  # 转速计绝对值
             fields.append(scaled32(0.0, 1.0))
-        if mask & (1 << 15):  # fault code: 0 = FAULT_NONE
+        if mask & (1 << 15):  # 故障码 0 对应 FAULT_NONE
             fields.append(b"\x00")
-        if mask & (1 << 16):  # position
+        if mask & (1 << 16):  # 位置
             fields.append(scaled32(0.0, 1.0))
-        if mask & (1 << 17):  # controller id
+        if mask & (1 << 17):  # 控制器 ID
             fields.append(b"\x00")
-        if mask & (1 << 18):  # temp MOS 1/2/3
+        if mask & (1 << 18):  # 功率管温度 1/2/3
             fields.append(scaled16(0.0, 10.0) * 3)
         if mask & (1 << 19):  # vd
             fields.append(scaled32(0.0, 1.0))
         if mask & (1 << 20):  # vq
             fields.append(scaled32(0.0, 1.0))
-        if mask & (1 << 21):  # status: no timeout, no kill switch
+        if mask & (1 << 21):  # 状态：无超时、无急停开关
             fields.append(b"\x00")
 
         payload = bytearray((packet_id,))

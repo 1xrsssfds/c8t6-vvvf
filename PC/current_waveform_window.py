@@ -36,7 +36,7 @@ import tkinter as tk
 from collections import deque
 from tkinter import ttk, filedialog, messagebox
 
-# Telemetry row layout produced by _handle_received_line in upper_computer.py.
+# 遥测行格式由 upper_computer.py 的 _handle_received_line 产生。
 TELEMETRY_FIELD_COUNT = 10
 FIELD_TIMELESS = None
 FIELD_FREQ = 0
@@ -47,7 +47,7 @@ FIELD_IV = 6
 FIELD_IW = 7
 FIELD_VBUS = 8
 
-# index into the telemetry row, canvas title, unit, trace colour, autoscale rule
+# 遥测行索引、画布标题、单位、曲线颜色、自动量程规则
 LANE_SPECS = (
     (FIELD_IU, "U 相电流 Iu", "A", "#c2410c", "symmetric"),
     (FIELD_IV, "V 相电流 Iv", "A", "#15803d", "symmetric"),
@@ -61,11 +61,11 @@ DEFAULT_CURRENT_RANGE_A = 5.0
 DEFAULT_BUS_RANGE_V = 50.0
 WINDOW_MS_MIN, WINDOW_MS_MAX = 100, 20000
 TELEMETRY_MS_MIN, TELEMETRY_MS_MAX = 1, 1000
-# Extra samples kept beyond the visible span so changing the window does not
-# force a refill, and so the trace entering from the left stays continuous.
+# 可视范围之外保留额外样本，切换窗口时不必重新填充，
+# 且从左侧进入的曲线保持连续。
 KEEP_MARGIN_S = 1.0
-# Hysteresis for autoranging: grow at once, shrink only when the signal has
-# dropped well below the current range, and never toggle faster than this.
+# 自动量程迟滞：立即扩大量程，信号远低于当前量程时才缩小，
+# 两次切换间隔不小于此值。
 RANGE_HYSTERESIS = 0.5
 RANGE_MIN_DWELL_S = 0.4
 
@@ -98,13 +98,12 @@ class CurrentWaveformWindow(tk.Toplevel):
         self.telemetry_owned = False
         self.binary_current_owned = False
         self.applied_telemetry_ms = DEFAULT_TELEMETRY_MS
-        # 默认走高速二进制电流流（type 4），由 ADC JEOC ISR 全速产生；关闭时
-        # 回退到旧的 ASCII 遥测（VOFA）通道以兼容老固件。
+        # 默认走高速二进制电流流（type 4），由 ADC JEOC ISR 全速产生；
+        # 关闭时使用 ASCII 遥测（VOFA）通道。
         self.use_binary_current = bool(self.app._ui_settings.get(
             "current_use_binary_stream", True))
-        # 串口代次：掉线重连后主程序会递增 _wire_rx_generation。此窗口必须在
-        # 代次变化时重新申请 VOFA 遥测流，否则 telemetry_owned 仍为 True，
-        # 新链路不会收到数值遥测，界面就一直停在断线前的最后一段数据。
+        # 串口代次：掉线重连后主程序会递增 _wire_rx_generation；
+        # 代次变化时重新申请 VOFA 遥测流并清除所有权标记。
         self._link_generation = None
         self._waiting_for_link = False
         self._wait_after_id = None
@@ -221,8 +220,7 @@ class CurrentWaveformWindow(tk.Toplevel):
         self.after(120, self._auto_start_acquisition)
 
     # ------------------------------------------------------------------
-    # Acquisition control
-    # ------------------------------------------------------------------
+    # 采集控制
     def _auto_start_acquisition(self):
         """Start once a port is open, without a modal error dialog."""
         self._wait_after_id = None
@@ -331,10 +329,9 @@ class CurrentWaveformWindow(tk.Toplevel):
                 self.app.log(f"[WARN] 停止线电压二进制流失败：{exc}")
         self.use_binary_current = bool(self.binary_var.get())
         try:
-            # VOFA numeric telemetry is ALWAYS requested and left intact: the
-            # main numeric panels, the external VOFA+ monitor and UDP forwarding
-            # all depend on it. The binary current stream is an additive high-rate
-            # source for THIS scope only, never a replacement for VOFA.
+            # 始终请求并保留 VOFA 数值遥测：主数值面板、外部 VOFA+ 监视器
+            # 与 UDP 转发都依赖它。二进制电流流仅为本示波器叠加的高速数据源，
+            # 不替代 VOFA。
             self._ensure_telemetry_stream()
             if self.use_binary_current:
                 self._ensure_binary_current_stream()
@@ -376,10 +373,8 @@ class CurrentWaveformWindow(tk.Toplevel):
         if send_stop and was_acquiring:
             serial_port = getattr(self.app, "ser", None)
             if serial_port is not None and getattr(serial_port, "is_open", False):
-                # Release only the additive high-rate current stream. Numeric
-                # VOFA telemetry is shared with the line-voltage scope, the main
-                # window and any external monitor, so stopping this window must
-                # not mute it (that left every numeric panel dead until restart).
+                # 仅释放叠加的高速电流流。数值 VOFA 遥测与线电压示波器、主窗口
+                # 及外部监视器共享，关闭本窗口不得将其静音。
                 if self.use_binary_current:
                     try:
                         self.app.send_one("CURRENT,STREAM,0", timeout=0.6, log_io=False)
@@ -489,8 +484,7 @@ class CurrentWaveformWindow(tk.Toplevel):
             pass
 
     # ------------------------------------------------------------------
-    # Sampling
-    # ------------------------------------------------------------------
+    # 采样
     def _discard_telemetry_rows(self):
         """Keep the shared ASCII telemetry deque from growing while this scope
         plots the binary stream. The rows are consumed, not disabled: VOFA, the
@@ -546,10 +540,9 @@ class CurrentWaveformWindow(tk.Toplevel):
         snapshot would alias badly: at a 1 ms telemetry rate only every 16th row
         would survive. The queue keeps all of them.
         """
-        # When the additive binary current stream is active it is the single
-        # source for this scope; the ASCII telemetry mirror is still drained
-        # (so it never backs up for the main panels / VOFA / UDP) but its samples
-        # are deliberately not plotted here, to avoid interleaving two rates.
+        # 叠加的二进制电流流激活时为本示波器唯一数据源；ASCII 遥测镜像
+        # 仍被排空以免阻塞主面板、VOFA 与 UDP，但其样本不在此绘制，
+        # 避免两种速率交错。
         binary_active = bool(getattr(self.app, "_current_stream_active", False))
         if binary_active:
             self._drain_binary_current()
@@ -594,7 +587,7 @@ class CurrentWaveformWindow(tk.Toplevel):
             self.samples.popleft()
 
     def _schedule_poll(self):
-        delay_ms = 20 if self.applied_telemetry_ms <= 2 else 40
+        delay_ms = 8 if self.applied_telemetry_ms <= 2 else 20
         self._redraw_after_id = self.after(delay_ms, self._poll)
 
     def _poll(self):
@@ -607,7 +600,7 @@ class CurrentWaveformWindow(tk.Toplevel):
                 generation = getattr(self.app, "_wire_rx_generation", None)
                 link_open = serial_port is not None and getattr(serial_port, "is_open", False)
                 if not link_open or generation != self._link_generation:
-                    # 新链路没有继承旧的 VOFA 订阅：释放所有权，等待自动重连后重新申请。
+                    # 链路已变化：释放流所有权标记，等待自动重连后重新申请。
                     self.acquiring = False
                     self.telemetry_owned = False
                     self.binary_current_owned = False
@@ -634,8 +627,7 @@ class CurrentWaveformWindow(tk.Toplevel):
             self._schedule_poll()
 
     # ------------------------------------------------------------------
-    # Ranging
-    # ------------------------------------------------------------------
+    # 量程
     def _lane_window_values(self, index, view_start, view_end):
         values = []
         for sample in self.samples:
@@ -667,12 +659,11 @@ class CurrentWaveformWindow(tk.Toplevel):
                 self.lane_ranges[lane_index] = target
                 self.lane_range_wall[lane_index] = now
             return
-        # Manual ranges: symmetric span for currents, top of scale for the bus.
+        # 手动量程：电流为对称跨度，母线取满量程上限。
         self.lane_ranges[lane_index] = self.bus_range_v if mode == "zero_based" else self.current_range_a
 
     # ------------------------------------------------------------------
-    # Drawing
-    # ------------------------------------------------------------------
+    # 绘制
     def redraw(self):
         canvas = self.canvas
         canvas.delete("all")
@@ -835,8 +826,7 @@ class CurrentWaveformWindow(tk.Toplevel):
         return points
 
     # ------------------------------------------------------------------
-    # Export / teardown
-    # ------------------------------------------------------------------
+    # 导出与释放
     def export_csv(self):
         if not self.samples:
             messagebox.showinfo("没有数据", "尚无三相电流/母线电压数据可导出。", parent=self)

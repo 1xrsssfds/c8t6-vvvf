@@ -7,8 +7,7 @@
 void UART_WaveStream_Pump(bool parameter_transaction_active);
 void UART_WaveStream_UpdateMode(void);
 
-/* Start/stop the high-rate binary current stream. Returns false if a different
-   stream is already active (callers should stop it first). */
+/* 启停高速二进制电流流，其他流已激活时返回 false。 */
 bool UART_WaveStream_StartCurrent(void);
 void UART_WaveStream_StopCurrent(void);
 bool UART_WaveStream_IsCurrentActive(void);

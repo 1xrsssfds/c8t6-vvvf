@@ -32,8 +32,9 @@ UI_SETTINGS = {'android_bridge_host': '192.168.1.100',
  'current_auto_range': True,
  'current_range_a': 5.0,
  'current_telemetry_ms': 1,
- 'current_window_ms': 2000,
+ 'current_window_ms': 500,
  'deadtime_us': 0.667,
+ 'encoder_ppr': '1000',
  'gain': 1.0,
  'notch_frequency_rates': {'0': -100.0,
                            '1': -8.0,
@@ -51,12 +52,13 @@ UI_SETTINGS = {'android_bridge_host': '192.168.1.100',
                            '7': -2.0,
                            '8': -1.0,
                            '9': 0.0},
- 'port_autoscan': True,
+ 'port': 'COM4',
+ 'port_autoscan': False,
  'ratio_down_rate': '0.500',
  'ratio_up_rate': '0.250',
  'retry_count': 3,
  'retry_interval_ms': 10,
- 'vofa_interval_ms': 7,
+ 'vofa_interval_ms': 10,
  'wave_window_ms': 100}
 # END PERSISTED SETTINGS
 
@@ -70,8 +72,8 @@ def _literal_copy(value, name: str) -> dict:
     if not isinstance(value, dict):
         raise TypeError(f"{name} 必须是字典")
     cloned = copy.deepcopy(value)
-    # Validate exactly what will be written: this prevents settings from
-    # accidentally serializing Tk objects, callbacks, or other runtime values.
+    # 仅校验即将写入的内容，避免把 Tk 对象、回调函数等
+    # 运行时值意外序列化。
     rendered = pprint.pformat(cloned, sort_dicts=True, width=100)
     try:
         parsed = ast.literal_eval(rendered)
@@ -147,9 +149,8 @@ def save_settings(*, ui_settings: dict | None = None,
             os.chmod(temp_path, original_mode)
             os.replace(temp_path, target)
             temp_path = None
-            # Python's timestamp-based .pyc cache can otherwise retain the
-            # previous values when the file is rewritten within the same
-            # timestamp second and happens to keep the same byte length.
+            # 同一秒内重写且字节长度相同时，基于时间戳的 .pyc 缓存
+            # 可能保留旧值，故需清除缓存。
             cache_dir = target.parent / "__pycache__"
             if cache_dir.is_dir():
                 for cache_file in cache_dir.glob(f"{target.stem}.*.pyc"):
@@ -166,8 +167,7 @@ def save_settings(*, ui_settings: dict | None = None,
                 except OSError:
                     pass
 
-        # Keep this already-imported module's values in sync with the file;
-        # do not reload the module while the UI still holds references to it.
+        # 同步已导入模块的值，UI 仍持有其引用期间不要重载模块。
         SPEED_MODEL_SETTINGS = copy.deepcopy(next_speed)
         UI_SETTINGS = copy.deepcopy(next_ui)
         return True

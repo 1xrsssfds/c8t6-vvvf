@@ -199,7 +199,7 @@ class CurrentWaveformView(context: Context) : View(context) {
                 else -> visible.map { it.busV }
             }
             if (visible.size >= 2) {
-                // min/max 像素抽取：保持快速遥测响应，同时保留窄峰。
+                // min/max 像素抽取，保留窄峰。
                 val pixelCount = max(2, (right - left).toInt())
                 val mins = DoubleArray(pixelCount) { Double.POSITIVE_INFINITY }
                 val maxs = DoubleArray(pixelCount) { Double.NEGATIVE_INFINITY }
@@ -274,9 +274,8 @@ data class ScopeExportRow(
 data class FluxSample(val t: Double, val alpha: Double, val beta: Double)
 
 /**
- * 采集快照：原始波形 + 由门极状态流重建的归一化磁链轨迹。
- * 磁链轨迹无量纲（单位开关矢量按 2500 us 积分），与母线电压无关，
- * 并与 PC 上位机的轨迹窗口一致。
+ * 采集快照：原始波形与归一化磁链轨迹。
+ * 磁链轨迹无量纲，单位开关矢量按 2500 us 时基积分。
  */
 data class ScopeSnapshot(
     val points: List<ScopePoint>, val markers: List<ScopeMarker>, val now: Double,
@@ -290,13 +289,10 @@ data class ScopeSnapshot(
 )
 
 /**
- * 可作为锁相扫描锚点的最新 U-V 过零点。优先选择整个显示窗口已被采集的
- * 标记，使稳定流呈现稳定画面。真实边永不“过期”（过去的人为 max-age
- * 会把不规则 DTC 滞环流钉死在一帧），也永不返回更旧的标记，画面不会回跳。
- * 首个完整窗口出现前仍使用最新标记。null 表示“无可用过零点”，调用方
- * 保持上一次锁定窗口（或冻结的首帧）而不滑过已采集数据。
+ * 选取最新 U-V 过零点作为锁相扫描锚点：优先选择整个显示窗口已被采集的
+ * 标记，首个完整窗口出现前使用最新标记。null 表示无可用过零点。
  *
- * 顶层函数（非 View 成员），便于 JVM 单测覆盖回归。
+ * 顶层函数，由 JVM 单测覆盖。
  */
 internal fun chooseScopeTrigger(
     markers: List<ScopeMarker>, now: Double, windowS: Double,
@@ -323,12 +319,10 @@ internal fun chooseScopeTrigger(
 /**
  * 解析可见窗口起点及实际可绘制的最后时刻。
  *
- * 保持的触发锚点永不过期：失速流保留上次锁定窗口，而非按墙上时钟自由
- * 运行（过去会把最后电平拉伸成伪造长脉冲）。首个标记前把首次采集冻结
- * 在 t=0；完全没有标记的旧版固件在 2 s 后走基于时间的兜底，避免永久冻结。
- * [dataEnd] 始终钳制到最新真实采样，绝不使用墙上时间。
+ * 触发锚点保持锁定窗口；首个标记出现前把首次采集冻结在 t=0；
+ * 长时间无标记时按时间兜底窗口。[dataEnd] 钳制到最新真实采样时刻。
  *
- * 顶层纯函数，便于 JVM 单测覆盖回归。
+ * 顶层纯函数，由 JVM 单测覆盖。
  */
 internal fun scopeViewWindow(
     anchor: Double?, active: Boolean, now: Double,
@@ -371,7 +365,7 @@ class ScopeAcquisition {
     var gapCount = 0L
         private set
 
-    // --- 磁链轨迹重建（镜像 PC 上位机） ---
+    // --- 磁链轨迹重建 ---
     private val fluxTraj = ArrayDeque<FluxSample>()
     private var fluxAlpha = 0.0
     private var fluxBeta = 0.0
@@ -381,15 +375,13 @@ class ScopeAcquisition {
     var fluxWindowMs = 3000
     private val fluxCap = 100000
 
-    // 两个时钟：MCU 用自身周期计数器给每条边打时间戳，上位机只知道包到达时刻。
-    // 按墙上时间推进扫描，才能在无开关边时保持电平滚动、触发窗口移动。上限
-    // 防止窗口漂到已采集数据之后（否则恢复开关时示波器为空，镜像 PC 上位机）。
+    // 两个时钟：MCU 以自身周期计数器标记边沿时刻，上位机记录包到达的墙上时间。
+    // 无开关边时显示时钟按墙上时间推进，空闲推进有上限。
     private var lastPacketWallMs = 0L
     private var displayNow = 0.0
     private val idleAdvanceMaxS = 0.25
 
-    // 用 System.nanoTime（而非 SystemClock）使采集器能在纯 JVM 单测中运行，
-    // 在设备上同样单调。
+    // 单调墙上时钟源，JVM 单测与设备均可用。
     private fun wallMs(): Long = System.nanoTime() / 1_000_000L
 
     @Synchronized
@@ -417,8 +409,7 @@ class ScopeAcquisition {
     }
 
     /**
-     * 非破坏性的不连续处理（镜像 PC 上位机修复）。保留重建的磁链轨迹与
-     * 线电压波形，只作废待处理的门极边，避免跨越缺口的 dt 被积分进磁链。
+     * 作废待处理的门极边；轨迹与线电压波形保持不变，缺口不参与磁链积分。
      */
     private fun softGap() {
         prevEdgeState = null
@@ -426,8 +417,7 @@ class ScopeAcquisition {
     }
 
     /**
-     * 在轨迹中显式标记确认的采集中断。否则缺口前的电平会与缺口后的电平
-     * 直线相连，画出一条跨越丢帧的伪造长脉冲。
+     * 在轨迹中显式标记确认的采集中断。
      */
     private fun markGap() {
         val t = max(0.0, absTime - origin)
@@ -439,8 +429,7 @@ class ScopeAcquisition {
 
     @Synchronized
     fun process(packet: C8Protocol.WavePacket) {
-        // 实时扫描的墙上时钟基线。包之间、或输出保持恒定电平不产生边时，
-        // 显示仍须推进，否则波形看起来是冻结的。
+        // 实时扫描的墙上时钟基线；无边沿产生时显示时钟仍推进。
         lastPacketWallMs = wallMs()
 
         if (packet.type == 0x7F) {
@@ -448,8 +437,7 @@ class ScopeAcquisition {
             streamModeCode = reportedMode
             softGap()
             if (reportedMode == 0) {
-                // 固件报告“无激活采集引擎/无输出”：从零电平基线开始，
-                // 而非保持上一次开关图形（否则像冻结后被拉伸的波形）。
+                // 固件报告“无激活采集引擎/无输出”：清空轨迹与标记，从零电平基线开始。
                 trace.clear()
                 trace.add(ScopePoint(max(0.0, absTime - origin), 0))
                 markers.clear()
@@ -457,7 +445,7 @@ class ScopeAcquisition {
                 triggerLevel = 0
                 level = 0
             } else {
-                // 模式（重新）启动对波形仍是不连续点，但磁链轨迹与导出行有意保留。
+                // 模式（重新）启动标记为波形不连续点；磁链轨迹与导出行保留。
                 markGap()
             }
             return
@@ -474,9 +462,7 @@ class ScopeAcquisition {
             (prevDropped != null && packet.dropped != prevDropped)
         lastSequence = packet.sequence
         lastDropped = packet.dropped
-        // 丢失/重同步帧过去会在此调用 clearCapture()，在每个有损包上抹掉
-        // 磁链轨迹与线电压波形——这正是“波形闪断、磁链跳变”的症状。
-        // 现在保留已建立的轨迹，只把下一条边标记为缺口边界。
+        // 丢帧或重同步时保留已建立的轨迹，把下一条边标记为缺口边界。
         if (discontinuity) { droppedCount++; softGap(); markGap() }
 
         when (packet.type) {
@@ -488,8 +474,7 @@ class ScopeAcquisition {
         val windowS = max(0.001, windowMs / 1000.0)
         val expectedPeriod = if (expectedFundamentalHz.isFinite() && expectedFundamentalHz > 0.0)
             1.0 / expectedFundamentalHz else 1.0
-        // 保留足够历史以跨越至少一个完整基波周期；固定 5 s 缓冲在极低频
-        // 会丢掉首个相位标记。
+        // 保留至少一个完整基波周期的历史，上限 120 s。
         val keepSeconds = max(5.0, max(windowS * 4.0, expectedPeriod * 1.6)).coerceAtMost(120.0)
         val cutoff = absTime - keepSeconds
         while (trace.size > 2 && trace.peekFirst().time < cutoff) trace.removeFirst()
@@ -499,8 +484,7 @@ class ScopeAcquisition {
         val fluxCutoff = absTime - fluxKeepS
         while (fluxTraj.size > 2 && fluxTraj.peekFirst().t < fluxCutoff) fluxTraj.removeFirst()
         while (fluxTraj.size > fluxCap) fluxTraj.removeFirst()
-        // 只有真实采样推进此时钟；displayNow 可按墙上时间推进，
-        // 但绝不能用来伪造电平。
+        // lastSampleTime 仅随真实采样推进；displayNow 可按墙上时间推进。
         lastSampleTime = max(0.0, absTime - origin)
     }
 
@@ -619,7 +603,7 @@ class ScopeAcquisition {
         }
     }
 
-    /** 兼容旧版 type-3 固件；当前 DTC 使用 type-2 EVENT。 */
+    /** 解析 type-3 DTC 压缩门极事件帧。 */
     private fun processDtcCompact(packet: C8Protocol.WavePacket) {
         var offset = 0
         repeat(packet.count) {
@@ -666,7 +650,7 @@ class ScopeAcquisition {
             when (streamModeCode) {
                 1 -> "实际 U/V 引脚事件"
                 2 -> "逐载波 PWM 状态重建"
-                3 -> "旧版 DTC 压缩门极事件"
+                3 -> "DTC 压缩门极事件（type-3 记录）"
                 else -> "无输出 / 0 电平"
             },
             active, windowMs, expectedFundamentalHz,
@@ -676,7 +660,7 @@ class ScopeAcquisition {
         )
     }
 
-    /** U-V PWM/事件轨迹 CSV，列布局与 PC 上位机 9 列导出一致。 */
+    /** U-V PWM/事件轨迹 CSV（9 列）。 */
     @Synchronized
     fun exportCsv(): String {
         val out = StringBuilder(
@@ -691,9 +675,7 @@ class ScopeAcquisition {
     }
 
     /**
-     * 归一化磁链轨迹 CSV，匹配 PC/interaction_widgets.py::export_csv。
-     * 轨迹是以 2500 us 归一化时基的开关矢量积分；recon_path 指明来源
-     * 是 PWM 占空比还是门极边。
+     * 归一化磁链轨迹 CSV；recon_path 指明来源是 PWM 占空比还是门极边。
      */
     @Synchronized
     fun exportFluxCsv(): String {
@@ -711,15 +693,14 @@ class ScopeAcquisition {
     }
 }
 
-/** U-V 开关波形示波器：按 U-V 过零点锁相，缺口以虚线标注而非伪造长脉冲。 */
+/** U-V 开关波形示波器：按 U-V 过零点锁相，缺口以虚线标注。 */
 class UvScopeView(context: Context) : View(context) {
     var snapshot: ScopeSnapshot = ScopeSnapshot(
         listOf(ScopePoint(0.0, 0)), emptyList(), 0.0, "无输出 / 0 电平", false, 100
     )
         set(value) {
-            // 新流或丢序列复位会把采集时间归零，不要让旧触发时间戳把新波形
-            // 钉到无效窗口。仅「重新采集」（时间回退到零）才作废保持的窗口；
-            // 单纯停止采集保留最后一帧真实画面，而不是滑入外推空窗。
+            // 新流或丢序列复位会把采集时间归零；作废保持的窗口，避免新波形
+            // 被钉到无效窗口；停止采集保留最后一帧真实画面。
             if (value.now + 1e-9 < field.now) {
                 triggerViewStart = null
                 triggerViewLevel = 0
@@ -746,8 +727,7 @@ class UvScopeView(context: Context) : View(context) {
         val windowS = max(.001, snap.windowMs / 1000.0)
         val markers = snap.markers
         val now = snap.now
-        // 真实 U-V 过零点永不“过期”。取最新的完整标记且永不回跳到更旧的
-        // 标记；新标记持续刷新锁定窗口，使不规则 DTC 流不会钉死画面。
+        // 取最新的完整过零点标记作为锁定窗口；新标记持续刷新锚点。
         if (snap.active && markers.isNotEmpty()) {
             val chosen = chooseScopeTrigger(markers, now, windowS, triggerViewStart)
             if (chosen != null) {
@@ -756,7 +736,7 @@ class UvScopeView(context: Context) : View(context) {
             }
         }
         val anchor = triggerViewStart
-        // 失速流保持锁定窗口，且绝不画到最新真实采样之后（见 scopeViewWindow）。
+        // 失速流保持锁定窗口；绘制终点钳制到最新真实采样。
         val (viewStart, dataEnd) = scopeViewWindow(
             anchor, snap.active, now, windowS, snap.lastSampleTime, markers.isNotEmpty()
         )
@@ -807,7 +787,7 @@ class UvScopeView(context: Context) : View(context) {
                     val x = xFor(point.time)
                     when {
                         point.level == SCOPE_GAP_LEVEL -> {
-                            // 在最后真实电平处结束当前段并断开路径，绝不跨丢帧连线。
+                            // 在最后真实电平处结束当前段并断开路径。
                             path.lineTo(x, yFor(level))
                             gapXs.add(x)
                             gapPending = true
@@ -834,7 +814,7 @@ class UvScopeView(context: Context) : View(context) {
             p.style = Paint.Style.FILL
         }
 
-        // 缺口 / 无数据以虚线显式标注，而非合成一条长脉冲。
+        // 缺口 / 无数据以虚线显式标注。
         if (gapXs.isNotEmpty()) {
             p.color = Color.rgb(214, 118, 32)
             p.strokeWidth = 1.4f
@@ -875,14 +855,13 @@ class FluxTrajectoryView(context: Context) : View(context) {
     private val p = Paint(Paint.ANTI_ALIAS_FLAG)
     private val traceColor = Color.rgb(198, 64, 12)
 
-    // 重建原点 (0,0) 固定在视图中心，如实呈现重建磁链的直流偏置；
-    // 只平滑缩放，避免采集窗口滑动时轨迹“呼吸”。
+    // 重建原点固定在视图中心；缩放平滑。
     private var viewScale = 1.0
     private var viewCx = 0.0
     private var viewCy = 0.0
     private var viewInit = false
 
-    // 轨道中心稳定后锁定，丢包 / 窗口滑动不再拖动轨迹（消除“原点跳变”）。
+    // 轨道中心稳定后锁定；丢包与窗口滑动不拖动轨迹。
     private var fluxLocked = false
     private var fluxStableFrames = 0
     private var prevLastT = 0.0
@@ -908,10 +887,7 @@ class FluxTrajectoryView(context: Context) : View(context) {
             return
         }
 
-        // 稳定、以原点为中心的轨迹。重建磁链从采集复位的 0 开始积分，
-        // 因此轨道带有恒定直流偏置（= -真实初始磁链）。先按自身质心居中，
-        // 稳定后锁定中心，避免丢包 / 3 s 窗口滑动裁剪旧点时跳变。
-        // 真实重建原点 (psi=0) 仍被标出，直流偏置保持可见；锁定后仅缩放自适应。
+        // 轨道先按自身质心居中，稳定后锁定中心；真实重建原点 (psi=0) 仍被标出。
         val lastT = samples.last().t
         if (lastT < prevLastT - 0.25) {
             viewInit = false; fluxLocked = false; fluxStableFrames = 0
@@ -935,8 +911,7 @@ class FluxTrajectoryView(context: Context) : View(context) {
             viewCx += (mx - viewCx) * 0.08
             viewCy += (my - viewCy) * 0.08
             viewScale += (targetScale - viewScale) * 0.08
-            // 闭合轨道质心恒定；逐帧不再移动时冻结。部分圆弧（极低速）
-            // 会持续移动，因此等待累计满一整圈。
+            // 质心稳定或累计满一整圈后冻结中心。
             val dc = hypot(mx - viewCx, my - viewCy)
             if (dc < 1e-3) fluxStableFrames++ else fluxStableFrames = 0
             if (fluxStableFrames >= 15 || samples.size >= 8000) fluxLocked = true
@@ -984,7 +959,7 @@ class FluxTrajectoryView(context: Context) : View(context) {
         canvas.drawLine(left, cy, right, cy, p)
         canvas.drawLine(cx, top, cx, bottom, p)
 
-        // 标出真实重建原点 (psi=0)：轨道居中后它偏离中心，直流偏置保持可见。
+        // 标出真实重建原点 (psi=0)。
         val ox = (cx - viewCx * viewScale).toFloat()
         val oy = (cy + viewCy * viewScale).toFloat()
         p.color = Color.rgb(120, 120, 120)

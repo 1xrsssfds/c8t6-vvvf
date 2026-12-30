@@ -42,6 +42,10 @@ typedef enum
 
 /* Exported constants --------------------------------------------------------*/
 /* USER CODE BEGIN EC */
+/* App 区起始地址。 */
+extern const uint32_t g_app_flash_base;
+/* Flash 末端地址：由 HAL 容量寄存器推得，换芯片自动适配。 */
+uint32_t Flash_EndAddress(void);
 /* USER CODE END EC */
 
 /* Exported macro ------------------------------------------------------------*/

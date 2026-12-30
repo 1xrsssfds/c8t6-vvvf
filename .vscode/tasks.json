@@ -1,46 +1,71 @@
 {
-  "version": "2.0.0",
-  "options": {
-    "cwd": "${workspaceFolder}"
-  },
-  "tasks": [
-    {
-      "label": "C8T6: Flash (J-Link · SEGGER)",
-      "type": "process",
-      "command": "${config:flash.jlink.exe}",
-      "args": [
-        "-CommanderScript",
-        "${workspaceFolder}/.vscode/jlink_program.jlink"
-      ],
-      "problemMatcher": []
-    },
-    {
-      "label": "C8T6: Flash (J-Link · OpenOCD)",
-      "type": "shell",
-      "command": "${config:flash.openocd.exe}",
-      "args": [
-        "-f",
-        "${config:flash.openocd.scripts}/interface/jlink.cfg",
-        "-c",
-        "transport select swd",
-        "-f",
-        "${config:flash.openocd.scripts}/target/stm32f1x.cfg",
-        "-c",
-        "adapter speed 4000",
-        "-c",
-        "program build/Debug/c8t6_vvvf.elf verify reset exit"
-      ],
-      "problemMatcher": []
-    },
-    {
-      "label": "C8T6: Erase Chip (J-Link)",
-      "type": "process",
-      "command": "${config:flash.jlink.exe}",
-      "args": [
-        "-CommanderScript",
-        "${workspaceFolder}/.vscode/jlink_erase.jlink"
-      ],
-      "problemMatcher": []
-    }
-  ]
+    "version": "2.0.0",
+    "tasks": [
+        {
+            "label": "C8T6: 构建固件（Debug）",
+            "type": "shell",
+            "command": "cmake --build build/Debug",
+            "options": {
+                "cwd": "${workspaceFolder}"
+            },
+            "group": "build",
+            "problemMatcher": []
+        },
+        {
+            "label": "C8T6: 构建固件（Release）",
+            "type": "shell",
+            "command": "cmake --build build/Release",
+            "options": {
+                "cwd": "${workspaceFolder}"
+            },
+            "group": "build",
+            "problemMatcher": []
+        },
+        {
+            "label": "C8T6: 构建 bootloader",
+            "type": "shell",
+            "command": "bash Bootloader/build_bootloader.sh",
+            "options": {
+                "cwd": "${workspaceFolder}"
+            },
+            "group": "build",
+            "problemMatcher": []
+        },
+        {
+            "label": "C8T6: 烧录 bootloader 与固件",
+            "type": "shell",
+            "command": "python Bootloader/flash_all.py",
+            "options": {
+                "cwd": "${workspaceFolder}"
+            },
+            "dependsOn": [
+                "C8T6: 构建 bootloader",
+                "C8T6: 构建固件（Debug）"
+            ],
+            "dependsOrder": "sequence",
+            "problemMatcher": []
+        },
+        {
+            "label": "C8T6: 烧录开关角表（默认四表）",
+            "type": "shell",
+            "command": "python PC/flash_manager.py --sync-tables L2Chm9Alt1,L2Chm7Alt1,L2Chm5Alt1,L2Chm3Alt1",
+            "options": {
+                "cwd": "${workspaceFolder}"
+            },
+            "problemMatcher": []
+        },
+        {
+            "label": "C8T6: 一体化烧录（固件 + 开关角表）",
+            "type": "shell",
+            "command": "python PC/flash_manager.py --tables L2Chm9Alt1,L2Chm7Alt1,L2Chm5Alt1,L2Chm3Alt1",
+            "options": {
+                "cwd": "${workspaceFolder}"
+            },
+            "dependsOn": [
+                "C8T6: 构建固件（Debug）"
+            ],
+            "dependsOrder": "sequence",
+            "problemMatcher": []
+        }
+    ]
 }

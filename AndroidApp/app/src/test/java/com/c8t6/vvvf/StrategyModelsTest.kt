@@ -33,51 +33,76 @@ class StrategyModelsTest {
     }
 
     @Test
+    fun waveformWireNamesRoundTrip() {
+        assertEquals("THI_SIN", C8Protocol.waveformWireName(6))
+        assertEquals("THI_TRI", C8Protocol.waveformWireName(7))
+        assertEquals(6, C8Protocol.waveformIdFromWire("THI_SIN"))
+        assertEquals(null, C8Protocol.waveformIdFromWire("未知"))
+    }
+
+    @Test
+    fun bankWireNamesRoundTrip() {
+        val banks = listOf(ChmBank(id = 40, name = "L2Chm9Alt1", anglesPerQuadrant = 9, segmentsPerHalf = 4))
+        assertEquals("AUTO", bankWireName(65535, banks))
+        assertEquals("L2Chm9Alt1", bankWireName(40, banks))
+        assertEquals(40, bankIdFromWireName("L2Chm9Alt1", banks))
+        assertEquals(65535, bankIdFromWireName("AUTO", banks))
+        assertEquals(null, bankIdFromWireName("不存在", banks))
+        assertEquals("CP15", bankWireName(COMPUTED_BANK_BASE, banks))
+    }
+
+    @Test
     fun protocolLineCarriesRealLimitInsteadOfSerializationCeiling() {
         val seg = StrategySegment(
             mode = "ASYNC", frequencyStartHz = 0.0, frequencyEndHz = 50.0,
             ratioStart = 0.0, ratioEnd = 1.0, waveformId = 0,
             ratioLimit = ratioLimitDefault("ASYNC", 0))
-        val fields = seg.toProtocolLine("ASEG", 0, emptySet()).split(',')
+        val fields = seg.toProtocolLine("ASEG", 0, emptyList()).split(',')
         // ASYNC/AUTO: tag,index,mode,fs,fe,carrier,cs,ce,exp,wave,AUTO,start,end,rexp,limit,comp,random
+        assertEquals("SPWM", fields[9])
         close(fields[14].toDouble() / 1_000_000.0, 1.0)
 
         val thi = seg.copy(waveformId = 6, ratioLimit = THI_SINE_GAIN)
-        val thiFields = thi.toProtocolLine("ASEG", 0, emptySet()).split(',')
+        val thiFields = thi.toProtocolLine("ASEG", 0, emptyList()).split(',')
+        assertEquals("THI_SIN", thiFields[9])
         close(thiFields[14].toDouble() / 1_000_000.0, 1.0)
-        close(StrategySegment.parseProtocolLine(thiFields.joinToString(",")).ratioLimit, THI_SINE_GAIN)
+        close(StrategySegment.parseProtocolLine(thiFields.joinToString(","), emptyList()).ratioLimit, THI_SINE_GAIN)
     }
 
     @Test
     fun squareChopBlockSurvivesParseAndSerialize() {
-        // 新固件回显：频率字段后是斩波块 + 调制比块（同步斩波 N 为每步脉冲数，
-        // 纯六步 = SYNC,1；调制比就是占空比 D = m）。
-        val line = "ASEG,3,SQUARE,750,6000,SYNC,1,FIXED,1000000,1000000,0,HFI,0,3500,200000,0,0"
-        val seg = StrategySegment.parseProtocolLine(line)
+        // 固件回显：频率字段后是续流方式名 + 斩波块 + 调制比块
+        // （同步斩波 N 为每步脉冲数，纯六步 = SYNC,1；调制比就是占空比 D = m）。
+        val line = "ASEG,3,SQUARE,750,6000,DIODE,SYNC,1,FIXED,1000000,1000000,0,HFI,0,3500,200000,0,0"
+        val seg = StrategySegment.parseProtocolLine(line, emptyList())
+        assertEquals("DIODE", seg.squarePwmWire)
         assertEquals(listOf("SYNC", "1"), seg.squareChopFields)
         close(seg.ratioFixed, 1.0)
-        assertEquals(line, seg.toProtocolLine("ASEG", 3, emptySet()))
+        assertEquals(line, seg.toProtocolLine("ASEG", 3, emptyList()))
 
         // 异步斩波两种形式：恒定频率只有一段，随基波变化带三个参数。
-        val fixedLine = "ASEG,3,SQUARE,750,6000,ASYNC,240000,FIXED,1000000,1000000,0,0,HFI,0,3500,200000,0,0"
-        val fixedSeg = StrategySegment.parseProtocolLine(fixedLine)
+        val fixedLine = "ASEG,3,SQUARE,750,6000,SYNC_RECT,ASYNC,240000,FIXED,1000000,1000000,0,0,HFI,0,3500,200000,0,0"
+        val fixedSeg = StrategySegment.parseProtocolLine(fixedLine, emptyList())
+        assertEquals("SYNC_RECT", fixedSeg.squarePwmWire)
         assertEquals(listOf("ASYNC", "240000"), fixedSeg.squareChopFields)
-        assertEquals(fixedLine, fixedSeg.toProtocolLine("ASEG", 3, emptySet()))
+        assertEquals(fixedLine, fixedSeg.toProtocolLine("ASEG", 3, emptyList()))
 
-        val slopeLine = "ASEG,3,SQUARE,750,6000,ASYNC,120000,240000,1000,FIXED,1000000,1000000,0,1,5000,100000,HFI,0,3500,200000,0,0"
-        val slopeSeg = StrategySegment.parseProtocolLine(slopeLine)
+        val slopeLine = "ASEG,3,SQUARE,750,6000,THREE_PHASE,ASYNC,120000,240000,1000,FIXED,1000000,1000000,0,1,5000,100000,HFI,0,3500,200000,0,0"
+        val slopeSeg = StrategySegment.parseProtocolLine(slopeLine, emptyList())
+        assertEquals("THREE_PHASE", slopeSeg.squarePwmWire)
         assertEquals(listOf("ASYNC", "120000", "240000", "1000"), slopeSeg.squareChopFields)
-        assertEquals(slopeLine, slopeSeg.toProtocolLine("ASEG", 3, emptySet()))
+        assertEquals(slopeLine, slopeSeg.toProtocolLine("ASEG", 3, emptyList()))
 
-        // 旧布局（无斩波块、无调制比块）保持纯六步，出线逐字节不变。
+        // 无斩波块布局：出线带默认续流名。
         val legacyLine = "ASEG,3,SQUARE,750,6000,HFI,0,3500,200000,0,0"
-        val legacy = StrategySegment.parseProtocolLine(legacyLine)
+        val legacy = StrategySegment.parseProtocolLine(legacyLine, emptyList())
         assertTrue(legacy.squareChopFields.isEmpty())
-        assertEquals(legacyLine, legacy.toProtocolLine("ASEG", 3, emptySet()))
+        assertEquals("ASEG,3,SQUARE,750,6000,DIODE,HFI,0,3500,200000,0,0",
+            legacy.toProtocolLine("ASEG", 3, emptyList()))
 
-        // 旧布局 + 调制比块：不能把 FIXED 误当成斩波频率。
+        // 无斩波块 + 调制比块：不能把 FIXED 误当成斩波频率。
         val legacyRatio = StrategySegment.parseProtocolLine(
-            "ASEG,3,SQUARE,750,6000,FIXED,800000,1000000,0,HFI,0,3500,200000,0,0")
+            "ASEG,3,SQUARE,750,6000,DIODE,FIXED,800000,1000000,0,HFI,0,3500,200000,0,0", emptyList())
         assertTrue(legacyRatio.squareChopFields.isEmpty())
         close(legacyRatio.ratioFixed, 0.8)
     }
@@ -99,12 +124,12 @@ class StrategyModelsTest {
         val seg = StrategySegment(mode = "DTC", frequencyStartHz = 0.0,
             frequencyEndHz = DTC_MAX_FUNDAMENTAL_HZ)
         assertTrue(seg.runCatching {
-            toProtocolLine("ASEG", 0, emptySet())
+            toProtocolLine("ASEG", 0, emptyList())
         }.isSuccess)
         val tooHigh = StrategySegment(mode = "DTC", frequencyStartHz = 0.0,
             frequencyEndHz = DTC_MAX_FUNDAMENTAL_HZ + 1.0)
         assertTrue(tooHigh.runCatching {
-            toProtocolLine("ASEG", 0, emptySet())
+            toProtocolLine("ASEG", 0, emptyList())
         }.isFailure)
     }
 }

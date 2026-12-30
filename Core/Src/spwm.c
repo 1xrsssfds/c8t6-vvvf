@@ -26,7 +26,7 @@ extern TIM_HandleTypeDef htim1;
    边界全部落在表点上（400 点做不到，会造成扇区首尾点数不等）。同时比
    400 点省下 3 个缓冲区共 240 B 的 RAM。参考波形由载波在每个载波周期
    采样一次，插值在表内进行，1° 的分辨率远高于实际需要。 */
-#define SPWM_TABLE_SIZE          360U /* Each active/pending/build table has 360 points; phases share each table. */
+#define SPWM_TABLE_SIZE        360U /* 每张活动、待提交、构建中的表均有 360 点，三相共用表并以相位偏移区分。 */
 /* 正弦源表：200 点 = 0..180°，第 k 点 = sin(k*π/200)，0.9°/点，400 B。
    负半周 sin(θ+π) = -sin(θ) 由读取方取负，表尾后一点 sin(π)=0 不存。
    SPWM_SINE_FULL=400 为查表基准，与参考波形表 360 点相互独立。 */
@@ -35,12 +35,10 @@ extern TIM_HandleTypeDef htim1;
 #define SPWM_ARR_MAX             65535U
 #define SPWM_PSC_MAX             65535U
 #define SPWM_ARR_MIN             10U
-/* Hard carrier ceiling shared with modifiy.h. Requests above it are clamped so
-   the timer always resolves to a usable ARR instead of an out-of-range value. */
-#define SPWM_CARRIER_MAX_HZ      MODIFIY_CARRIER_MAX_HZ
+/* 载波上限由 modifiy.h 共享，超出请求被钳位使 ARR 可用。 */
+#define SPWM_CARRIER_MAX_HZ_X1000 (MODIFIY_CARRIER_MAX_HZ_X10 * 100U)
 /* USER CODE BEGIN PV */
-/* Three copies are update buffers (active/pending/build), not per-phase tables.
-   All three phases already share the same lookup table with phase offsets. */
+/* 三份为更新缓冲（active/pending/build），三相共享同一张表。 */
 #define SPWM_TABLE_BUFFERS      3U
 
 typedef struct
@@ -65,33 +63,20 @@ static volatile uint8_t s_active_table_idx = 0U;
 static volatile uint8_t s_pending_table_idx = 1U;
 static uint8_t s_build_table_idx = 2U;
 
-/*
- * Shape descriptor PER TABLE SLOT, indexed exactly like s_wave_tables[].
- *
- * Every table entry is a linear function of ARR (center = ARR/2, scale =
- * ARR/2). A pure carrier change therefore only needs a Q16 rescale of a
- * previous table instead of rebuilding 360 fixed-point references. That makes
- * sub-millisecond random-carrier intervals (down to 0.05 ms) affordable:
- * without it every hop costs a full table rebuild of several milliseconds.
- *
- * The descriptor is attached to the slot that owns it, not to "the table the
- * generator last produced". s_active_table_idx and s_pending_table_idx are the
- * only switch, and they are committed on the same UEV as TIM1->ARR. A reader
- * that resolves its slot first and then reads arr/mr/waveform from that slot
- * therefore can never pair the newly requested shape with the still-active
- * table during the one carrier between SPWM_SetFrequency() and the UEV.
- */
+/* 每个表槽的形状描述符：表项为 ARR 的线性函数（center = ARR/2，scale = ARR/2）。
+   纯载波变化只需按 Q16 重标定旧表，不必重建 360 点定点参考波形，
+   从而支持低至 0.05 ms 的随机载波间隔。 */
 typedef struct
 {
     uint32_t mr_q16;
     uint16_t arr;
-    uint8_t  waveform;   /* ModulationWaveform_t, stored narrow: RAM is at 99% */
+    uint8_t waveform;
+/* ModulationWaveform_t 以窄类型存储以节省 RAM */
     bool     valid;
 } SpwmTableMeta_t;
 
 static SpwmTableMeta_t s_table_meta[SPWM_TABLE_BUFFERS];
-/* Slot of the most recently generated table. Only the ARR-only rescale path
- * reads it; it is a build-time hint, never used to interpret the active PWM. */
+/* 最近生成表的槽位，用于按 ARR 重标定提示。 */
 static uint8_t s_last_built_table_idx = 0xFFU;
 
 static volatile uint32_t s_phase_accumulator = 0U;
@@ -106,16 +91,10 @@ static volatile uint16_t s_active_psc = 0U;
 static volatile bool s_active_sync_enabled = false;
 static volatile bool s_active_square_floating = false;
 static volatile bool s_active_square_freewheel_chopped = false;
-static volatile bool s_force_phase_step = false; /* temporary base-frequency slope during engine handover */
+static volatile bool s_force_phase_step = false; /* 引擎交接期间的临时基波斜率 */
 static volatile uint16_t s_active_sync_n = 1U;
-/*
- * Reciprocals of the committed timer geometry. Recomputed only where ARR and
- * the sync factor are committed (the UEV handler and the start paths), never
- * inside a carrier update. They turn the two divisions of the phase
- * interpolation into multiplies:
- *   2^32 = s_active_sync_base * n + s_active_sync_rem
- *   s_active_inv_full_q32 = ceil(2^32 / (2*ARR))
- */
+/* 已提交定时器几何的倒数，仅在 ARR 与同步因子提交时重算，
+   把相位插值的两次除法转为乘法（2^32 = s_active_sync_base * n + s_active_sync_rem）。 */
 static volatile uint32_t s_active_sync_base = 0U;
 static volatile uint32_t s_active_sync_rem = 0U;
 static volatile uint32_t s_active_inv_full_q32 = 0U;
@@ -126,62 +105,23 @@ static volatile uint32_t s_active_hfi_phase_step = 0U;
 static volatile uint32_t s_active_hfi_amplitude_counts = 0U;
 static volatile bool s_first_carrier_partial = false;
 static volatile uint16_t s_handover_start_cnt = 0U;
-/*
- * Free-running asynchronous carrier.
- *
- * With a free-running carrier the PWM spectrum is f_c +/- k*f1. Because f_c is
- * not an integer multiple of f1, none of those lines is a harmonic of the
- * fundamental: the ear resolves the difference tone
- *
- *     delta = | f_c - round(f_c/f1) * f1 |
- *
- * which is a sawtooth in f1 (it sweeps up, then collapses and sweeps up again,
- * i.e. "rises then falls"). Its sensitivity to the frequency command is
- * multiplied by the harmonic order N = round(f_c/f1): with f_c = 20 kHz and
- * f1 = 50 Hz, N = 400, so the 0.1 Hz command resolution moves delta by 40 Hz
- * per step, which is clearly audible as stairs.
- *
- * That is the physical behaviour of asynchronous modulation and is kept on
- * purpose: the carrier follows the strategy table (including the random-carrier
- * and sliding-carrier segments) without being re-quantized to N*f1.
- */
+/* 自由异步载波频谱为 f_c ± k*f1，其差拍频率 delta = |f_c - round(f_c/f1)*f1|
+   随 f1 呈锯齿变化，形成可调音调。 */
 static SpwmTimerConfig_t s_pending_cfg;
 
-/*
- * Runtime modulation index. The lookup table is generated once at unit
- * amplitude (m = 1); the live index is a single Q16 multiplier applied in the
- * carrier ISR. A modulation ramp therefore only writes this variable instead
- * of rebuilding the 360-point table on every step. 1.0 = 65536.
- *
- * Two stages, both uint32_t so every access is a single atomic word:
- *   s_amplitude_pending_q16 - published by the control path (main loop or the
- *                             current-loop ISR). May be written at ANY instant,
- *                             including from an interrupt the carrier ISR can
- *                             preempt.
- *   s_amplitude_q16         - in force. Written ONLY by the carrier ISR at the
- *                             UEV (and by the start paths, which begin a new
- *                             carrier train). This is what the CCR computation
- *                             reads.
- * Consequently a mid-carrier publish can never change the duty of the carrier
- * already being synthesized; it is adopted at the next boundary. That makes the
- * "angle sampled -> amplitude published -> amplitude applied" order structural
- * instead of a property of interrupt timing.
- */
+/* 运行时调制比：表按单位幅度生成一次，ISR 中只乘一个 Q16 系数（1.0 = 65536）。
+   两级变量均为 uint32_t，访问为单字原子操作，调制斜坡无需重建表。 */
 static volatile uint32_t s_amplitude_q16 = 65536U;
 static volatile uint32_t s_amplitude_pending_q16 = 65536U;
 
-/*
- * Everything except the modulation index that changes the generated table or
- * the TIM1 timer configuration. Used by SPWM_SetFrequency() for an early exit:
- * a change of m alone never rebuilds the table again.
- */
+/* 除调制比外影响表或 TIM1 配置的参数，供 SPWM_SetFrequency() 提前退出判定。 */
 static struct
 {
     uint32_t freq_x10;
     uint32_t carrier_x1000;
     uint32_t hfi_x1000;
     uint32_t hfi_amplitude_base_q16;
-    uint32_t table_mr_q16;   /* modulation index baked into the generated table */
+    uint32_t table_mr_q16;   /* 已烘入生成表的调制比 */
     uint16_t waveform;
     uint16_t sync_n;
     uint16_t mode;
@@ -193,8 +133,7 @@ static bool s_has_last_request = false;
 /* USER CODE END PV */
 
 /* USER CODE BEGIN 0 */
-/* Convert Q32 electrical phase to [0, 399] without a power-of-two table.
-   The top 16 phase bits retain ample phase precision; multiplication is 32-bit. */
+/* 将 Q32 电相位换算到 [0, 399]，取高 16 位保证精度，32 位乘法。 */
 static inline uint16_t spwm_table_index(uint32_t phase_q32)
 {
     return (uint16_t)((((phase_q32 >> 16U) * SPWM_TABLE_SIZE) >> 16U));
@@ -209,7 +148,7 @@ static void spwm_floating_compares_set(uint32_t phase_q32, uint16_t arr,
                                        uint32_t duty_q16, bool freewheel_chopped,
                                        uint16_t ccr[3], uint32_t *ccer_out);
 
-/* Match waveform_reference(): V is U - 120 degrees, W is U + 120 degrees. */
+/* 与 waveform_reference() 一致：V 相滞后 U 相 120 度，W 相超前 120 度。 */
 static inline uint32_t spwm_phase_v(uint32_t phase_u)
 {
     return phase_u + (s_phase_reverse ? ELECTRICAL_PHASE_Q32_120 :
@@ -231,10 +170,10 @@ static uint32_t hfi_phase_step_for(bool enabled, bool harmonic_proportional,
     if (!enabled || hfi_x1000 == 0U) return 0U;
 
     if (harmonic_proportional) {
-        /* turns = (phase_step / 2^32) * hfi. */
+/* turns = (phase_step / 2^32) × hfi */
         turns_q32 = ((uint64_t)fundamental_phase_step * hfi_x1000) / 1000ULL;
     } else {
-        /* turns = hfi / carrier; keep only the fractional turn. */
+/* turns = hfi / carrier，仅保留小数转数 */
         if (carrier_x1000 == 0U) return 0U;
         turns_q32 = (((uint64_t)(hfi_x1000 % carrier_x1000)) << 32) /
                     carrier_x1000;
@@ -242,7 +181,7 @@ static uint32_t hfi_phase_step_for(bool enabled, bool harmonic_proportional,
     return (uint32_t)turns_q32;
 }
 
-/* Nearest-entry HFI sine sample, taken from the shared flash table. */
+/* 从共享 Flash 表取最近的 HFI 正弦采样 */
 static int16_t hfi_sine_q15(uint32_t phase_q32);
 
 static uint16_t hfi_adjust_compare(uint16_t base_compare, uint16_t arr,
@@ -250,12 +189,8 @@ static uint16_t hfi_adjust_compare(uint16_t base_compare, uint16_t arr,
                                   uint32_t amplitude_counts)
 {
     if (!enabled || amplitude_counts == 0U || arr == 0U) return base_compare;
-    /* amplitude_counts is bounded to ARR+1 (max 65536); multiplying by the
-       signed Q15 LUT value stays within int32_t, avoiding software float math
-       in the high-rate TIM1 update ISR on Cortex-M3 (no FPU). The Q15 scale is
-       applied as a shift: the LUT peak is 32767, so the injected amplitude is
-       short by 1/32768 (0.003 %, i.e. below one TIM1 count) and the carrier
-       path contains no division at all. */
+/* amplitude_counts 上限为 ARR+1，乘以有符号 Q15 表值落在 int32 内；
+   Q15 比例以移位实现，峰值 32767 带来的幅度误差小于一个 TIM1 计数。 */
     const int32_t delta = ((int32_t)amplitude_counts *
                            (int32_t)hfi_sine_q15(hfi_phase)) >> 15;
     int32_t value = (int32_t)base_compare + delta;
@@ -298,21 +233,17 @@ static const int16_t s_sine_half_q15[200] = {
     4107, 3596, 3084, 2571, 2057, 1544, 1029, 515
 };
 
-/* Interpolate the half-cycle Q15 sine table directly from a Q32 turn.
- *
- * The table only stores [0, pi]; the second half of the cycle is that curve
- * negated. Folding it this way keeps the interpolation index below 200, so
- * index + 1 never runs off the end of the table.
- */
+/* 从 Q32 转数直接插值半周期 Q15 正弦表；负半周取负，
+   使索引始终低于 200，index+1 不会越界。 */
 static int32_t sine_q15_from_phase(uint32_t phase_q32)
 {
     const uint64_t scaled = (uint64_t)phase_q32 * SPWM_SINE_FULL;
     const uint32_t fraction = (uint32_t)(scaled >> 16) & 0xFFFFU;
     uint32_t index = (uint32_t)(scaled >> 32);          /* 0 .. 399 */
     const bool negative = (index >= SPWM_SINE_HALF);
-    if (negative) index -= SPWM_SINE_HALF;              /* 1 .. 199, or 0 */
+    if (negative) index -= SPWM_SINE_HALF;             /* 1 .. 199 或 0 */
     const int32_t v0 = s_sine_half_q15[index];
-    /* One step past the table is sin(pi) = 0, supplied instead of stored. */
+/* 表尾后一点为 sin(pi) = 0，由读取方给出。 */
     const int32_t v1 = (index + 1U < SPWM_SINE_HALF)
                        ? s_sine_half_q15[index + 1U] : 0;
     const int32_t value =
@@ -320,13 +251,7 @@ static int32_t sine_q15_from_phase(uint32_t phase_q32)
     return negative ? -value : value;
 }
 
-/* HFI sine sample without interpolation.
- *
- * The TIM1 update ISR runs at carrier rate and only needs a coarse sine for the
- * injected high-frequency ripple, so it reads the shared flash table directly.
- * The previous dedicated 256-entry RAM copy of this same curve was a pure
- * resample and cost 512 B of SRAM for no accuracy gain.
- */
+/* TIM1 更新中断按载波率运行，HFI 只需粗正弦，直接读共享 Flash 表。 */
 static int16_t hfi_sine_q15(uint32_t phase_q32)
 {
     uint32_t index = (uint32_t)(((uint64_t)phase_q32 * SPWM_SINE_FULL) >> 32);
@@ -336,18 +261,24 @@ static int16_t hfi_sine_q15(uint32_t phase_q32)
     return negative ? (int16_t)-value : value;
 }
 
-static uint32_t frequency_to_x1000(float value, uint32_t maximum_x1000)
+/* 输入 0.1 Hz，输出 1 Hz / 1000 */
+static uint32_t frequency_to_x1000(uint32_t value_x10, uint32_t maximum_x1000)
 {
-    if (!(value > 0.0f)) return 0U;       /* also catches NaN */
-    if (value >= (float)maximum_x1000 / 1000.0f) return maximum_x1000;
-    return (uint32_t)(value * 1000.0f + 0.5f);
+    uint32_t scaled;
+    if (value_x10 == 0U) return 0U;
+    scaled = value_x10 * 100U;
+    if (scaled >= maximum_x1000) return maximum_x1000;
+    return scaled;
 }
 
-static uint32_t ratio_to_q16(float value, uint32_t maximum_q16)
+/* 输入 1e-6 调制比，输出 Q16 */
+static uint32_t ratio_to_q16(int32_t value_scaled, uint32_t maximum_q16)
 {
-    if (!(value > 0.0f)) return 0U;       /* also catches NaN */
-    if (value >= (float)maximum_q16 / 65536.0f) return maximum_q16;
-    return (uint32_t)(value * 65536.0f + 0.5f);
+    uint64_t q;
+    if (value_scaled <= 0L) return 0U;
+    q = ((uint64_t)value_scaled * 65536ULL + 500000ULL) / 1000000ULL;
+    if (q >= (uint64_t)maximum_q16) return maximum_q16;
+    return (uint32_t)q;
 }
 
 static int32_t scale_q15_q16(int32_t value_q15, uint32_t scale_q16)
@@ -357,12 +288,11 @@ static int32_t scale_q15_q16(int32_t value_q15, uint32_t scale_q16)
     return (int32_t)(product / 65536LL);
 }
 
-/* HFI amplitude in TIM1 counts. Extracted so that a modulation-only change can
- * refresh the proportional injection amplitude without rebuilding the table. */
+/* HFI 在 TIM1 计数中的幅度，供仅调制比变化时刷新比例注入幅度。 */
 static uint32_t hfi_amplitude_counts_for(const ModulationConfig_t *cfg,
                                          uint16_t arr, uint32_t amp_q16)
 {
-    uint32_t amplitude_q16 = ratio_to_q16(cfg->hfi_amplitude, 2U * 65536U);
+    uint32_t amplitude_q16 = ratio_to_q16((int32_t)cfg->hfi_amplitude_x1e6, 2U * 65536U);
     if (cfg->hfi_amplitude_proportional) {
         amplitude_q16 = (uint32_t)(((uint64_t)amplitude_q16 * amp_q16 + 32768ULL) /
                                    65536ULL);
@@ -374,38 +304,15 @@ static uint32_t hfi_amplitude_counts_for(const ModulationConfig_t *cfg,
     return counts;
 }
 
-/*
- * Adopt the published modulation index. Called at every carrier boundary and
- * at every point that starts/restarts a carrier train, so the value used to
- * scale the table is always one that was published before that boundary.
- * Main-thread callers must hold the interrupt mask (they all do).
- */
+/* 在载波边界及启动路径采用已发布的调制比，保证缩放值与该边界属于同一表。
+   主线程调用方均持有中断掩码。 */
 static inline void spwm_adopt_amplitude(void)
 {
     s_amplitude_q16 = s_amplitude_pending_q16;
 }
 
-/*
- * Apply the live modulation index to compares read from the unit-amplitude
- * table. Called at every place that turns a table entry into a CCR, so the
- * ISR, handover and state-prediction paths all see the same live amplitude.
- *
- * table_idx selects BOTH the table and its descriptor: arr/mr/waveform are
- * taken from s_table_meta[table_idx], never from a global "latest table"
- * record, so the shape used here always describes the table the compares were
- * actually read from.
- *
- * SPWM/THI: the reference is linear in m, so a rescale about ARR/2 is exact.
- *
- * DPWM: the m = 1 table also contains a zero-sequence offset built from the
- * m = 1 extrema. A plain rescale would leave the clamped phase at m*100%
- * instead of the rail, changing the switching pattern. The difference is a
- * common-mode term of +/-32768*(1-m) in Q15 reference units, identical for all
- * three phases; adding it back makes the result equivalent to rebuilding the
- * table at the current m (line voltages are unchanged either way).
- *
- * Square mode keeps its full-scale table and is never scaled.
- */
+/* 将单位幅度表的比较值按实时调制比缩放，ISR、交接与状态预测共用此路径。
+   table_idx 同时决定表与其描述符，不从全局“最新表”读取。 */
 static void spwm_scale_three_compares(uint16_t *compare_u, uint16_t *compare_v,
                                       uint16_t *compare_w, uint8_t table_idx,
                                       uint32_t amp_q16, uint32_t phase_q32)
@@ -413,8 +320,7 @@ static void spwm_scale_three_compares(uint16_t *compare_u, uint16_t *compare_v,
     if (compare_u == NULL || compare_v == NULL || compare_w == NULL) return;
     if (table_idx >= SPWM_TABLE_BUFFERS) return;
     const SpwmTableMeta_t *meta = &s_table_meta[table_idx];
-    /* A non-unit table already carries its modulation index (overmodulated
-     * DPWM fallback), so it must not be scaled a second time. */
+/* 非单位幅度表已自带调制比（过调制 DPWM 回退），不参与二次缩放。 */
     if (amp_q16 == 65536U || !meta->valid || meta->mr_q16 != 65536U) return;
 
     const uint16_t arr = meta->arr;
@@ -435,7 +341,7 @@ static void spwm_scale_three_compares(uint16_t *compare_u, uint16_t *compare_v,
                          (waveform == MOD_WAVEFORM_DPWM3);
     if (!is_dpwm) return;
 
-    /* 32768*(1-m) in Q15 units; may be negative during overmodulation. */
+/* 32768*(1-m) 的 Q15 值，过调制时可为负。 */
     int64_t correction_q15 = ((int64_t)65536 - amp) / 2LL;
     if (waveform == MOD_WAVEFORM_DPWM_MIN) {
         correction_q15 = -correction_q15;
@@ -458,15 +364,8 @@ static void spwm_scale_three_compares(uint16_t *compare_u, uint16_t *compare_v,
     }
 }
 
-/* Third-harmonic triangle in phase with the Q15 sine table: zero at p = 0
- * and 0.5, +1 at p = 0.25, -1 at p = 0.75.
- *
- * The +1/4-turn offset below is essential. A -cos-shaped triangle puts its
- * corners at 0/60/120 deg and crosses zero at the fundamental crest (90 deg),
- * which shaves nothing and breaks odd symmetry (v(0) != 0). Aligned with
- * sine_q15_from_phase(), the extrema land at 30/90/150 deg, so the injected
- * zero sequence is negative at 90 deg and flattens the fundamental crest into
- * the usual 60/120 deg saddle. */
+/* 与 Q15 正弦表同相的三次谐波三角波：p=0、0.5 处为 0，p=0.25 处 +1，p=0.75 处 -1。
+   四分之一转偏移使极值落在 30/90/150 度并满足奇对称。 */
 static int32_t triangle_q15_from_phase(uint32_t phase_q32)
 {
     const int32_t x = (int32_t)((phase_q32 + 0x40000000U) >> 16);
@@ -500,15 +399,11 @@ static int32_t waveform_reference_q15(uint32_t phase_a, uint32_t mr_q16,
 
     if (waveform == MOD_WAVEFORM_THI_SINE ||
         waveform == MOD_WAVEFORM_THI_TRIANGLE) {
-        /* Normalise each injected reference to unit peak, so m = 1 is the
-         * largest undistorted modulation ratio:
-         *   sin(x) + sin(3x)/6 : peak = sqrt(3)/2 -> 2/sqrt(3) = 1.154701
-         *   sin(x) + tri(3x)/6 : peak = 0.884435 at acos(1/pi)
-         *                                       -> 1.130665
-         * The former 6/7 gain was derived for the mis-phased triangle and left
-         * THI_TRIANGLE with a 0.857*m fundamental, below plain SPWM. */
+/* 注入参考归一化到单位峰值：
+   sin(x) + sin(3x)/6 峰值为 sqrt(3)/2，系数 2/sqrt(3) = 1.154701；
+   sin(x) + tri(3x)/6 峰值为 0.884435，系数 1.130665。 */
         const uint32_t gain_q16 = (waveform == MOD_WAVEFORM_THI_SINE) ?
-                                  75674U : 74099U; /* 2/sqrt(3) / 1.130665 */
+                                  75674U : 74099U; /* 2/√3 / 1.130665 */
         a = scale_q15_q16(scale_q15_q16(a + thi_component_q15(phase_a, waveform),
                                         mr_q16), gain_q16);
         b = scale_q15_q16(scale_q15_q16(b + thi_component_q15(phase_b, waveform),
@@ -539,9 +434,8 @@ static int32_t waveform_reference_q15(uint32_t phase_a, uint32_t mr_q16,
         case MOD_WAVEFORM_DPWM1:
         case MOD_WAVEFORM_DPWM2:
         case MOD_WAVEFORM_DPWM3: {
-            /* The four phase-shifted DPWM variants clamp the phase whose
-             * 3rd-harmonic gating signal is selected by a 0/90/180/270 deg
-             * rotation: DPWM0..3 map to +0/+90/+180/+270 deg offsets. */
+/* 四种相移 DPWM 按 0/90/180/270 度旋转选择三次谐波门控相，
+   DPWM0..3 对应 +0/+90/+180/+270 度偏移。 */
             uint32_t clamp_phase = phase_a * 3U;
             if (waveform == MOD_WAVEFORM_DPWM1) clamp_phase += ELECTRICAL_PHASE_Q32_90;
             if (waveform == MOD_WAVEFORM_DPWM2) clamp_phase += 0x80000000UL;
@@ -584,30 +478,31 @@ static void generate_square(uint16_t *tb, uint16_t arr, uint32_t mr_q16)
         return;
     }
 
-    /* Use twice-the-compare units so the (ARR+1)/2 midpoint keeps its half
-       count for odd ARR values. All arithmetic after the config boundary is
-       integer.
-       value2_q16 is non-negative (center2*65536 + delta2*mr with |delta2| ==
-       center2 and mr in [0,65536]), so the division by 2^17 is an exact shift:
-       the cheap form matters because a chopping duty rebuild walks all 360
-       points on every frequency or ratio update. */
+/* 以两倍比较值单位运算，使奇数 ARR 的 (ARR+1)/2 中点保留半计数；
+   配置边界之后全部为整数，除以 2^17 为精确移位。
+   delta2 只依赖 (i < 半表)，整表仅取两个电平，各计算一次后填充。 */
     const int64_t center2 = (int64_t)arr + 1LL;
     const int64_t high_delta2 = 2LL * high_full - center2;
     const int64_t low_delta2 = -center2;
+    int64_t value_high = (center2 * 65536LL +
+                          high_delta2 * (int64_t)mr_q16 + 65536LL) >> 17;
+    int64_t value_low  = (center2 * 65536LL +
+                          low_delta2  * (int64_t)mr_q16 + 65536LL) >> 17;
+    if (value_high < 0) value_high = 0;
+    if (value_high > arr) value_high = arr;
+    if (value_low < 0) value_low = 0;
+    if (value_low > arr) value_low = arr;
+    const uint16_t level_high = (uint16_t)value_high;
+    const uint16_t level_low  = (uint16_t)value_low;
     for (uint16_t i = 0U; i < SPWM_TABLE_SIZE; i++) {
-        const int64_t delta2 = (i < (SPWM_TABLE_SIZE / 2U)) ? high_delta2 : low_delta2;
-        const int64_t value2_q16 = center2 * 65536LL + delta2 * mr_q16;
-        int64_t value = (value2_q16 + 65536LL) >> 17;
-        if (value < 0) value = 0;
-        if (value > arr) value = arr;
-        tb[i] = (uint16_t)value;
+        tb[i] = (i < (SPWM_TABLE_SIZE / 2U)) ? level_high : level_low;
     }
 }
 
 static bool calculate_timer_x1000(uint32_t carrier_x1000, uint16_t *psc_out,
                                   uint16_t *arr_out, uint32_t *real_x1000)
 {
-    const uint32_t maximum_x1000 = (uint32_t)(SPWM_CARRIER_MAX_HZ * 1000.0f);
+    const uint32_t maximum_x1000 = SPWM_CARRIER_MAX_HZ_X1000;
     const uint32_t timer_clock_hz = TimingClock_TIM1Hz();
     uint32_t psc = 0U;
     uint32_t arr = 0U;
@@ -641,23 +536,16 @@ static bool calculate_timer_x1000(uint32_t carrier_x1000, uint16_t *psc_out,
 
 static inline bool sync_mode_enabled(ModMode_t mode, uint16_t sync_n)
 {
-    /* Square mode also advances by a fixed number of carrier updates per
-       electrical cycle; keep its phase sequence locked to that update count. */
+/* 方波模式同样按每电周期固定载波更新数推进，相位序列与该计数锁定。 */
     return ((mode == MOD_SYNC) || (mode == MOD_SQUARE)) && (sync_n >= 2U);
 }
 
-/*
- * Derived reciprocals for one committed (ARR, sync_n) pair. All three are
- * produced with 32-bit arithmetic only, so even the commit path never calls
- * the 64-bit divide helper.
- */
+/* 一组已提交的 (ARR, sync_n) 的派生倒数，全部用 32 位运算得到。 */
 static void spwm_commit_geometry(uint16_t arr, uint16_t sync_n)
 {
     const uint32_t full = 2U * (uint32_t)arr;
-    /* floor(2^32/full), from 2^32-1 = q*full + r. A floor reciprocal can only
-     * underestimate, so the scaled product never wraps past 2^32 when the exact
-     * quotient is 0xFFFFFFFF (a ceil reciprocal does, and that is the one value
-     * a full-scale phase step can legitimately produce). */
+/* floor(2^32/full)，由 2^32-1 = q*full + r 得到；
+   向下取整保证满量程相位步进的缩放乘积不回绕。 */
     if (full != 0U) {
         const uint32_t q = 0xFFFFFFFFU / full;
         const uint32_t r = 0xFFFFFFFFU - q * full;
@@ -671,8 +559,7 @@ static void spwm_commit_geometry(uint16_t arr, uint16_t sync_n)
         s_active_sync_rem = 0U;
         return;
     }
-    /* (2^32-1) = q*n + r  =>  2^32 = q*n + (r+1); the carry into the quotient
-     * appears exactly when r+1 == n (i.e. n divides 2^32). */
+/* (2^32-1) = q*n + r 推出 2^32 = q*n + (r+1)，r+1 == n 时商进位。 */
     const uint32_t q = 0xFFFFFFFFU / sync_n;
     const uint32_t r = 0xFFFFFFFFU - q * sync_n;
     if ((r + 1U) == sync_n) {
@@ -684,19 +571,9 @@ static void spwm_commit_geometry(uint16_t arr, uint16_t sync_n)
     }
 }
 
-/*
- * delta = step * elapsed / (2*ARR), with two 32x32 multiplies instead of the
- * 64/32 library division. elapsed is clamped to 2*ARR by every caller, so the
- * quotient is <= step; with inv = floor(2^32/(2*ARR)) the product form is
- *   (prod>>32)*inv + ((prod&0xFFFFFFFF)*inv)>>32
- * where prod = step*elapsed fits in 49 bits, (prod>>32) <= 2^17 and inv <= 2^31,
- * so no intermediate exceeds 64 bits.
- *
- * The reciprocal is short by less than one LSB, so the result is never above
- * the exact quotient and is short by at most prod/2^32 - i.e. below 2^12 Q32
- * LSB for any step that a real carrier can produce. A table segment is 2^24
- * Q32 LSB, so the phase that reaches the 360-point table is identical.
- */
+/* delta = step * elapsed / (2*ARR)，用两次 32×32 乘法替代 64/32 库除法。
+   elapsed 由调用方钳位到 2*ARR，inv = floor(2^32/(2*ARR))，
+   所有中间量均不溢出 32 位（prod = step*elapsed 小于 2^49）。 */
 static inline uint32_t spwm_phase_delta(uint32_t step, uint64_t elapsed)
 {
     const uint32_t inv = s_active_inv_full_q32;
@@ -732,8 +609,7 @@ static uint32_t sync_step_for(uint16_t sync_n, uint16_t index)
 
 static inline uint32_t spwm_current_phase_step(void)
 {
-    /* A zero fundamental is a real PWM hold state: carrier updates continue,
-       but the electrical phase accumulator must not advance. */
+/* 零基波是真实的 PWM 保持态：载波继续更新，电相位累加器不推进。 */
     if (s_active_phase_step == 0U) return 0U;
     if (s_force_phase_step || !s_active_sync_enabled || (s_active_sync_n < 2U)) {
         return s_active_phase_step;
@@ -767,7 +643,7 @@ static uint8_t find_free_table(uint8_t active, uint8_t pending, uint8_t avoid)
         }
     }
 
-    /* 三缓冲下正常路径不会到这里。 */
+/* 三缓冲下正常路径不会到这里。 */
     for (uint8_t i = 0U; i < SPWM_TABLE_BUFFERS; i++) {
         if (i != active) {
             return i;
@@ -793,7 +669,7 @@ static void commit_pending_config_after_update(void)
     s_active_arr = s_pending_cfg.arr;
     s_active_phase_step = s_pending_cfg.phase_step;
 
-    /* 只有同步关系本身变化时才开启新的同步组；普通连续变频不重置组位置。 */
+/* 仅同步关系本身变化时开启新同步组，普通连续变频不重置组位置。 */
     if (!old_sync_enabled || !s_pending_cfg.sync_enabled ||
         (old_sync_n != s_pending_cfg.sync_n)) {
         s_sync_index = 0U;
@@ -804,14 +680,12 @@ static void commit_pending_config_after_update(void)
     s_active_square_floating = s_pending_cfg.square_floating;
     s_active_square_freewheel_chopped = s_pending_cfg.square_freewheel_chopped;
     if (old_square_floating && !s_active_square_floating) {
-        /* Leaving the 120° floating-phase topology: restore all six outputs so
-           the normal 180° table can drive every leg again. */
+/* 离开 120 度浮空拓扑时恢复全部六路输出，供 180 度表驱动。 */
         TIM1->CCER |= (TIM_CCER_CC1E | TIM_CCER_CC1NE |
                        TIM_CCER_CC2E | TIM_CCER_CC2NE |
                        TIM_CCER_CC3E | TIM_CCER_CC3NE);
     }
-    /* 新的 ARR / 同步因子与表槽在同一次 UEV 提交，倒数也在同一处更新，
-       所以 ISR 读到的插值几何永远与它正在使用的那张表一致。 */
+/* 新 ARR / 同步因子与表槽在同一 UEV 提交，倒数同步更新。 */
     spwm_commit_geometry(s_active_arr, s_active_sync_n);
     if (!s_active_hfi_enabled && s_pending_cfg.hfi_enabled) s_hfi_phase_accumulator = 0U;
     s_active_hfi_enabled = s_pending_cfg.hfi_enabled;
@@ -834,8 +708,7 @@ static void commit_stopped_config(void)
     s_active_psc = s_pending_cfg.psc;
     s_active_arr = s_pending_cfg.arr;
     s_active_phase_step = s_pending_cfg.phase_step;
-    /* No carrier is running here, so the published index can be adopted
-       immediately: it belongs to the same boundary as this table. */
+/* 无载波运行时无中间边界，可直接采用已发布调制比。 */
     spwm_adopt_amplitude();
     s_active_sync_enabled = s_pending_cfg.sync_enabled;
     s_active_sync_n = s_pending_cfg.sync_enabled ? s_pending_cfg.sync_n : 1U;
@@ -857,12 +730,8 @@ static void commit_stopped_config(void)
     s_pending = false;
     TIM1->PSC = s_active_psc;
     TIM1->ARR = s_active_arr;
-    /* Park the ADC trigger at the peak while no carrier is running. With the
-       engine stopped there is no current to measure, and keeping CCR4 == ARR
-       guarantees the compare always matches whatever the next ARR turns out to
-       be. Every running period overwrites this through ADC_SamplerPickTrigger()
-       so the sequence lands inside the common low-side window of that period's
-       duty. Preloaded (OC4PE) like ARR, so it commits on the same update. */
+/* 无载波时将 ADC 触发停在峰值，CCR4 = ARR 保证与下一个 ARR 总能匹配；
+   每个运行周期由 ADC_SamplerPickTrigger() 改写为公共低边导通窗口起点。 */
     TIM1->CCR4 = s_active_arr;
     s_build_table_idx = find_free_table(s_active_table_idx, 0xFFU, 0xFFU);
 }
@@ -924,9 +793,7 @@ void SPWM_Init(void)
 
 void SPWM_SetAmplitudeQ16(uint32_t amplitude_q16)
 {
-    /* Publish only. The carrier ISR adopts this at the next UEV together with
-       the table it belongs to, so a write from any context (including a lower
-       priority ISR the carrier can preempt) never splits a carrier. */
+/* 只发布索引，载波 ISR 在下一 UEV 与所属表一同采用，不撕裂载波。 */
     s_amplitude_pending_q16 = amplitude_q16;
 }
 
@@ -962,13 +829,8 @@ void SPWM_ConfigureBase(void)
                   (6U << 4U) | TIM_CCMR2_OC3PE |
                   (6U << 12U) | TIM_CCMR2_OC4PE;
     TIM1->CCER &= ~(TIM_CCER_CC1P | TIM_CCER_CC2P | TIM_CCER_CC3P);
-    /* CH4 output stays internal: PA3 is USART2_RX (a plain input, never in
-       alternate-function mode), so enabling CC4E here only routes the internal
-       OC4REF compare event to the ADC trigger - it drives no external pin.
-       CC4E MUST be set: on STM32F1 the TIM1_CC4 ADC trigger is the CH4 output
-       event, which is suppressed while CC4E is cleared, so leaving it off is
-       why the injected sampler never ran and the currents fell back to noisy
-       asynchronous reads. */
+/* CH4 为内部触发：PA3 为 USART2_RX，CC4E 仅把 OC4REF  routed 到 ADC 触发，
+   不驱动外部引脚；STM32F1 的 TIM1_CC4 ADC 触发即 CH4 输出事件，CC4E 必须置位。 */
     TIM1->CCER |= TIM_CCER_CC4E;
     TIM1->CCR4 = TIM1->ARR;
     TIM1->DIER &= ~(TIM_DIER_CC1IE | TIM_DIER_CC2IE |
@@ -981,19 +843,18 @@ void SPWM_SetFrequency(uint32_t freq_x10, const ModulationConfig_t *cfg)
         return;
     }
 
-    const uint32_t carrier_max_x1000 = (uint32_t)(SPWM_CARRIER_MAX_HZ * 1000.0f);
-    uint32_t carrier_x1000 = frequency_to_x1000(cfg->carrier_frequency,
+    const uint32_t carrier_max_x1000 = SPWM_CARRIER_MAX_HZ_X1000;
+    uint32_t carrier_x1000 = frequency_to_x1000(cfg->carrier_frequency_x10,
                                                 carrier_max_x1000);
-    /* No SPWM/SVPWM/DPWM modulation ceiling: allow overmodulation. The
-       fixed-point wire format remains the numerical ceiling; CCR is saturated
-       only to the physical TIM1 range when the table is generated. */
-    uint32_t mr_q16 = ratio_to_q16(cfg->modulation_ratio, UINT32_MAX);
+/* SPWM/SVPWM/DPWM 无调制比上限，允许过调制；线协议定点格式为数值上限，
+   生成表时才把 CCR 饱和到 TIM1 物理范围。 */
+    uint32_t mr_q16 = ratio_to_q16(cfg->modulation_ratio_scaled, UINT32_MAX);
 
     /*
      * 方波以三相六步为基础：调制比 m 是等效电压比，斩波占空比
      * D = m/1.273（约等于 m*pi/4，即所有脉冲宽度和 / 一步方波长度）。
      * m = 1.273（≈4/pi）时 D = 1，
-     * 即满占空比（N = 1 的同步斩波就是原来的六步方波）；m = 0 时 D = 0。
+     * 即满占空比（N = 1 的同步斩波即六步方波）；m = 0 时 D = 0。
      *
      * 换算全程用定点数：先把 m 截成 Q16 并钳在 [0, round(1.273*65536)]，
      * 再与 pi/4 的 Q16 系数做一次 64 位整数乘加并右移 16 位，得到 D 的
@@ -1004,7 +865,7 @@ void SPWM_SetFrequency(uint32_t freq_x10, const ModulationConfig_t *cfg)
     uint32_t square_duty_q16 = 65536U;
     if (square_mode) {
         const uint32_t square_ratio_q16 = ratio_to_q16(
-            cfg->modulation_ratio, MODIFIY_SQUARE_FULL_RATIO_Q16);
+            cfg->modulation_ratio_scaled, MODIFIY_SQUARE_FULL_RATIO_Q16);
         square_duty_q16 = (uint32_t)((((uint64_t)square_ratio_q16 *
             (uint64_t)MODIFIY_SQUARE_DUTY_SCALE_Q16) + 32768ULL) >> 16U);
         /* 满量程点强制落到 65536，避免 Q16 取整让 1.273 差 1 LSB。 */
@@ -1012,11 +873,8 @@ void SPWM_SetFrequency(uint32_t freq_x10, const ModulationConfig_t *cfg)
             (square_duty_q16 > 65536U)) square_duty_q16 = 65536U;
     }
 
-    /* Publish the live amplitude before any early-exit check: a modulation
-     * ramp changes only this variable, never the generated table. Adoption is
-     * deferred to the next carrier boundary so the index and the table always
-     * change at the same UEV. Square mode publishes the derived duty Q16:
-     * the 120-degree floating topology consumes it directly in the ISR. */
+/* 先发布实时调制比再做提前退出判定：调制斜坡只改该变量，
+   在下一载波边界采用，保证索引与表同边界生效。方波发布派生占空比 Q16。 */
     s_amplitude_pending_q16 = square_mode ? square_duty_q16 : mr_q16;
 
     const bool dpwm_waveform =
@@ -1029,9 +887,8 @@ void SPWM_SetFrequency(uint32_t freq_x10, const ModulationConfig_t *cfg)
                               (unit_table ? 65536U : mr_q16);
 
     if (carrier_x1000 < 100U) {
-        /* Synchronous/square strategies derive carrier from fundamental, so
-           their carrier request is zero in the 0-Hz hold state. Keep a valid
-           independent PWM carrier while freezing the fundamental phase. */
+/* 同步与方波策略的载波由基波导出，0 Hz 保持态下其载波请求为零；
+   冻结基波相位时仍维持独立的 PWM 载波。 */
         carrier_x1000 = (freq_x10 == 0U) ? 450000U : freq_x10 * 100U;
     }
 
@@ -1048,11 +905,7 @@ void SPWM_SetFrequency(uint32_t freq_x10, const ModulationConfig_t *cfg)
     if (freq_x10 == 0U) {
         async_step = 0U;
     } else if ((cfg->mode == MOD_SQUARE) && (cfg->sync_n >= 2U)) {
-        /*
-         * Square mode uses a fixed number of timer updates per electrical
-         * cycle. sync_mode_enabled() applies the exact remainder-aware step
-         * sequence below; keep this fallback consistent with that ratio.
-         */
+/* 方波每电周期使用固定定时器更新数，与 sync_mode_enabled() 的精确余数步进序列一致。 */
         async_step = (uint32_t)(0x100000000ULL / (uint64_t)cfg->sync_n);
     } else {
         async_step = phase_step_for_timer(freq_x10, arr, psc);
@@ -1061,9 +914,10 @@ void SPWM_SetFrequency(uint32_t freq_x10, const ModulationConfig_t *cfg)
 
     bool sync_enabled = (freq_x10 != 0U) && sync_mode_enabled(cfg->mode, cfg->sync_n);
 
-    const uint32_t hfi_x1000 = frequency_to_x1000(cfg->hfi_frequency_hz,
+    const uint32_t hfi_x1000 = frequency_to_x1000(cfg->hfi_frequency_x10,
                                                   carrier_max_x1000);
-    const uint32_t hfi_base_q16 = ratio_to_q16(cfg->hfi_amplitude, 2U * 65536U);
+    const uint32_t hfi_base_q16 = ratio_to_q16((int32_t)cfg->hfi_amplitude_x1e6,
+                                               2U * 65536U);
 
     const bool same_request = s_has_last_request &&
         (s_last_request.freq_x10 == freq_x10) &&
@@ -1082,9 +936,7 @@ void SPWM_SetFrequency(uint32_t freq_x10, const ModulationConfig_t *cfg)
         (s_last_request.table_mr_q16 == table_mr);
 
     if (same_request && !s_pending) {
-        /* Only the modulation index moved. The table, PSC/ARR and pending
-         * state stay as they are; refresh the proportional HFI amplitude and
-         * return. This is the modulation-ramp hot path. */
+/* 仅调制比变化：表、PSC/ARR 与待提交状态不变，刷新比例 HFI 幅度后返回。 */
         s_active_hfi_amplitude_counts = hfi_amplitude_counts_for(cfg, arr, mr_q16);
         return;
     }
@@ -1152,8 +1004,7 @@ void SPWM_SetFrequency(uint32_t freq_x10, const ModulationConfig_t *cfg)
             case MOD_ASYN:
             case MOD_SYNC:
             default:
-                /* Unit amplitude: the modulation index is applied in the ISR.
-                 * Overmodulated DPWM is the one case that keeps m in the table. */
+/* 单位幅度表由 ISR 施加调制比；过调制 DPWM 是表内保留 m 的唯一情形。 */
                 generate_reference(s_wave_tables[build_idx], arr, table_mr,
                                    cfg->waveform);
                 break;
@@ -1167,8 +1018,7 @@ void SPWM_SetFrequency(uint32_t freq_x10, const ModulationConfig_t *cfg)
     cfg_new.sync_enabled = sync_enabled;
     cfg_new.sync_n = sync_enabled ? cfg->sync_n : 1U;
     /* 方波有两种拓扑：120° 浮空（square_pwm_mode 为 ASYNC/SYNC）与 180°
-       三桥臂同时斩波（square_pwm_mode 为 THREE_PHASE）。拓扑由配置字段决定，
-       不再按 mode 一刀切。 */
+       三桥臂同时斩波（square_pwm_mode 为 THREE_PHASE）。拓扑由配置字段决定。 */
     cfg_new.square_floating = (cfg->mode == MOD_SQUARE) && cfg->square_floating;
     cfg_new.square_freewheel_chopped = (cfg->mode == MOD_SQUARE) &&
                                         cfg->square_freewheel_chopped;
@@ -1183,18 +1033,15 @@ void SPWM_SetFrequency(uint32_t freq_x10, const ModulationConfig_t *cfg)
     pm = __get_PRIMASK();
     __disable_irq();
 
-    /* Descriptor first, slot index second. The carrier ISR resolves a slot and
-       then reads its descriptor, so publishing valid inside the same masked
-       section as s_pending is what guarantees the pair is never observed half
-       written - the one-carrier window that a single global "last table" record
-       could not express. */
+/* 先发布描述符再发布槽位索引，二者在同一临界区内写入，
+   保证载波 ISR 不会观察到半写状态。 */
     s_table_meta[build_idx].arr = arr;
     s_table_meta[build_idx].mr_q16 = table_mr;
     s_table_meta[build_idx].waveform = (uint8_t)cfg->waveform;
     s_table_meta[build_idx].valid = (cfg->mode != MOD_SQUARE);
     s_last_built_table_idx = build_idx;
 
-    /* 若 UPDATE 在表生成期间已经提交过上一份 pending，build_idx 仍然是空闲表。 */
+/* 若 UPDATE 在表生成期间已提交上一份 pending，build_idx 仍为空闲表。 */
     s_pending_table_idx = build_idx;
     s_pending_cfg = cfg_new;
     s_force_phase_step = false;
@@ -1206,14 +1053,11 @@ void SPWM_SetFrequency(uint32_t freq_x10, const ModulationConfig_t *cfg)
             commit_stopped_config();
         }
     } else {
-        /* PSC/ARR 是 TIM1 的预装载配置，在下一次 UEV 生效；phase_step 与其同一 UEV 提交。 */
+/* PSC/ARR 为 TIM1 预装载配置，在下一 UEV 生效；phase_step 同一 UEV 提交。 */
         TIM1->PSC = psc;
         TIM1->ARR = arr;
-        /* CCR4 is preloaded too, so it commits on that same UEV. It is set to
-           the new ARR here only as a safe placeholder: if the new ARR were ever
-           below a stale CCR4 the compare would stop matching and the ADC would
-           lose its trigger. The first running period replaces it with the
-           window-derived value from ADC_SamplerPickTrigger(). */
+/* CCR4 同样预装载，先置为新 ARR 作为安全占位，防止新 ARR 低于旧 CCR4 导致比较停止；
+   首个运行周期使用 ADC_SamplerPickTrigger() 返回的窗口起点。 */
         TIM1->CCR4 = arr;
         s_pending = true;
         s_phase_offset = ELECTRICAL_PHASE_Q32_90;
@@ -1245,12 +1089,8 @@ void SPWM_SetFundamentalFrequency(uint32_t freq_x10)
         pending_psc = s_pending_cfg.psc;
     }
 
-    /*
-     * This is used only while waiting for a phase-matched engine change.
-     * In SYNC mode the normal ISR uses exact 1/N carrier steps, which would
-     * ignore a new target fundamental frequency while the old carrier runs.
-     * Force the phase accumulator to follow freq_x10 / real_carrier instead.
-     */
+/* 仅在等待相位匹配的引擎切换时使用：SYNC 模式正常 ISR 采用精确 1/N 步进，
+   此处强制相位累加器跟随 freq_x10 / real_carrier。 */
     uint32_t active_step = phase_step_for_timer(freq_x10, active_arr, active_psc);
     if (active_step != 0U) s_active_phase_step = active_step;
     if (pending) {
@@ -1270,10 +1110,8 @@ void SPWM_PrepareFrequency(uint32_t freq_x10, const ModulationConfig_t *cfg)
 
 void SPWM_ApplyPending(void)
 {
-    /*
-     * 运行中的 SPWM 不能在主循环立即提交：PSC/ARR 要等硬件 UEV。
-     * 停止状态则可以安全地立即采用 pending 配置。
-     */
+/* 运行中的 SPWM 不能在主循环立即提交（PSC/ARR 须等 UEV）；
+   停止状态可立即采用 pending 配置。 */
     uint32_t pm = __get_PRIMASK();
     __disable_irq();
     if (!s_running) {
@@ -1291,15 +1129,11 @@ void SPWM_Start(void)
     if (s_pending) {
         commit_stopped_config();
     }
-    /* A new carrier train begins here, so the published index belongs to its
-       very first period. */
+/* 新载波序列由此开始，已发布调制比属于其第一个周期。 */
     spwm_adopt_amplitude();
 
-    /*
-     * Start each standalone carrier train from a known center-aligned origin.
-     * Synchronous modes also start at reference phase zero and carrier zero,
-     * so sync_index always describes the first complete carrier in its group.
-     */
+/* 每个独立载波序列从中心对齐原点与参考相位零启动，
+   sync_index 始终描述同步组中的首个完整载波。 */
     TIM1->CR1 = (TIM1->CR1 & ~(TIM_CR1_CEN | TIM_CR1_CMS | TIM_CR1_DIR)) |
                 TIM_CR1_CMS_0 | TIM_CR1_CMS_1 | TIM_CR1_ARPE;
     TIM1->RCR = 1U;
@@ -1309,7 +1143,7 @@ void SPWM_Start(void)
                                   TIM_FLAG_CC2 | TIM_FLAG_CC3 | TIM_FLAG_CC4);
     TIM1->CNT = 0U;
     if (s_active_sync_enabled && (s_active_sync_n >= 2U)) {
-        /* Keep the configured reference offset (pi/2) at the first carrier. */
+/* 首个载波保持配置的参考偏移（pi/2）。 */
         s_phase_accumulator = 0U;
         s_sync_index = 0U;
     }
@@ -1339,12 +1173,8 @@ void SPWM_Start(void)
     TIM1->CCR1 = ccr_u;
     TIM1->CCR2 = ccr_v;
     TIM1->CCR3 = ccr_w;
-    /* Place the injected sequence inside this period's common low-side
-       conduction window, which is [max(CCR) + dead time, ARR]. CCR4 is
-       preloaded like CCR1..3, so the sampling instant commits on the same
-       update event as the duty values it was computed from. In the 120°
-       floating topology max(CCR) is the sourcing leg's compare, so the window
-       below it is exactly the stretch where both conducting low sides are on. */
+/* 将注入序列置于本周期公共低边导通窗口 [max(CCR)+死区, ARR] 内；
+   CCR4 与 CCR1..3 一同预装载，在同一更新事件生效。 */
     TIM1->CCR4 = ADC_SamplerPickTrigger(s_active_arr, ccr_u, ccr_v, ccr_w);
 
     TIM1->DIER &= ~(TIM_DIER_CC1IE | TIM_DIER_CC2IE |
@@ -1357,19 +1187,15 @@ void SPWM_Start(void)
     HAL_NVIC_EnableIRQ(TIM1_CC_IRQn);
 
     output_enable();
-    /* output_enable() asserts all six enables, which is right for the 180°
-       table. The 120° floating topology has to start with the floating phase
-       already released, otherwise the first carrier would drive all three
-       legs. */
+/* output_enable() 使能全部六路以适配 180 度表；
+   120 度浮空拓扑须先释放浮空相，避免首个载波驱动三桥臂。 */
     if (s_active_square_floating) TIM1->CCER = floating_ccer;
     TIM1->CR1 |= TIM_CR1_CEN;
     htim1.State = HAL_TIM_STATE_BUSY;
     s_running = true;
 
-    /* The sampler listens to this timer's own CH4 compare event, and the first
-       period's CCR4 was already written above from the starting duty, so the
-       injected sequence is phase-locked to the waveform with no reconfiguration
-       and no engine handshake. */
+/* 采样器监听本定时器 CH4 比较事件，首周期 CCR4 由起始占空比写入，
+   注入序列与波形相位锁定，无需重配或握手。 */
     __set_PRIMASK(pm);
 }
 
@@ -1388,9 +1214,8 @@ void SPWM_Stop(void)
     TIM1->CCR1 = 0U;
     TIM1->CCR2 = 0U;
     TIM1->CCR3 = 0U;
-    /* The table and its descriptor stay paired in their slot: stopping the
-       carrier does not invalidate the waveform, it only parks the outputs.
-       A later SPWM_Start() re-derives the CCRs from the same slot. */
+/* 表与描述符成对留在槽位中：停机只停输出，不使波形失效，
+   后续 SPWM_Start() 从同一槽位重新推导 CCR。 */
 
     __HAL_TIM_CLEAR_FLAG(&htim1, TIM_FLAG_UPDATE | TIM_FLAG_CC1 |
                                   TIM_FLAG_CC2 | TIM_FLAG_CC3 | TIM_FLAG_CC4);
@@ -1423,7 +1248,7 @@ static bool spwm_capture_phase(bool disable_outputs,
     cnt = (uint16_t)TIM1->CNT;
     cr1 = TIM1->CR1;
     sr = TIM1->SR;
-    /* The timer is stopped; anchor the phase snapshot after its final sample. */
+/* 定时器已停，在最后一次采样后锚定相位快照。 */
     if (cycle_anchor != 0) *cycle_anchor = DWT->CYCCNT;
 
     if (state_mask != 0) {
@@ -1520,9 +1345,7 @@ uint8_t SPWM_GetPreparedStateMismatch(uint32_t phase_q32,
     __disable_irq();
 
     uint8_t table_idx = s_pending ? s_pending_table_idx : s_active_table_idx;
-    /* arr/m/waveform come from the descriptor of the slot the compares are
-       read from, so the predicted state cannot mix shapes across the pending
-       boundary. */
+/* arr/m/waveform 取自比较值所在槽位的描述符，预测状态不跨挂起边界混用形状。 */
     uint16_t arr = s_table_meta[table_idx].arr;
     const uint16_t *tb = s_wave_tables[table_idx];
     uint32_t pa = phase_q32;
@@ -1608,9 +1431,7 @@ bool SPWM_StartHandover(uint32_t phase_q32, uint8_t held_state_mask,
     phase_q32 += TimingClock_PhaseAdvanceQ32(
         (uint32_t)(DWT->CYCCNT - cycle_anchor), freq_x10);
 
-    /* This call starts a carrier train: adopt the published index before the
-       first duty set is derived, so the handover period uses exactly the index
-       the control path last published. */
+/* 本调用启动载波序列，在推导第一组占空比前先采用已发布调制比。 */
     spwm_adopt_amplitude();
 
     uint32_t pa = phase_q32;
@@ -1687,7 +1508,7 @@ bool SPWM_StartHandover(uint32_t phase_q32, uint8_t held_state_mask,
     TIM1->CCMR2 = (TIM1->CCMR2 & ~(TIM_CCMR2_OC3M | TIM_CCMR2_OC3PE)) |
                   (6U << 4U);
     TIM1->CCER &= ~(TIM_CCER_CC1P | TIM_CCER_CC2P | TIM_CCER_CC3P);
-    TIM1->CCER |= TIM_CCER_CC4E;   /* keep the ADC trigger path alive (see ConfigureBase) */
+/* 保持 ADC 触发通路有效 */
     TIM1->DIER &= ~(TIM_DIER_CC1IE | TIM_DIER_CC2IE | TIM_DIER_CC3IE | TIM_DIER_CC4IE);
     TIM1->DIER |= TIM_DIER_UIE;
     TIM1->CCMR1 |= TIM_CCMR1_OC1PE | TIM_CCMR1_OC2PE;
@@ -1709,10 +1530,8 @@ bool SPWM_StartHandover(uint32_t phase_q32, uint8_t held_state_mask,
     return true;
 }
 
-/* Solve a TIM1 count that produces the requested static output state and whose
- * next compare edge occurs after tau_counts. This is analytic, not a candidate
- * search: each phase can be the limiting edge, and the count follows directly
- * from the up/down centre-aligned compare geometry. */
+/* 解析求得产生目标静态输出且下一比较沿晚于 tau_counts 的 TIM1 计数，
+   由中心对齐比较几何直接推出，不做候选搜索。 */
 static bool spwm_solve_start_count(uint16_t arr, const uint16_t ccr[3],
                                    uint8_t state_mask, uint32_t tau_counts,
                                    uint16_t *start_cnt)
@@ -1724,11 +1543,11 @@ static bool spwm_solve_start_count(uint16_t arr, const uint16_t ccr[3],
         uint32_t candidate;
         uint8_t produced;
         if ((state_mask & (uint8_t)(1U << p)) != 0U) {
-            /* Active: CNT < CCR, next edge while counting up. */
+/* 有效态：CNT < CCR，下一边沿在上行计数。 */
             if ((ccr[p] == 0U) || (tau_counts >= (uint32_t)ccr[p])) continue;
             candidate = (uint32_t)ccr[p] - tau_counts;
         } else {
-            /* Inactive: CNT >= CCR, next edge after wrap and down count. */
+/* 无效态：CNT >= CCR，下一边沿在回绕后的下行计数。 */
             if (tau_counts < (uint32_t)((uint64_t)arr - ccr[p])) continue;
             if (tau_counts > full - 2ULL * (uint64_t)ccr[p]) continue;
             candidate = (uint32_t)(full - (uint64_t)tau_counts - (uint64_t)ccr[p]);
@@ -1806,17 +1625,15 @@ bool SPWM_StartFromHandover(uint32_t phase_q32, uint8_t state_mask,
     uint64_t tim1_hz = (uint64_t)TimingClock_TIM1Hz();
     uint64_t tau_counts = (core_hz != 0U) ?
                           (((uint64_t)remain * tim1_hz) + core_hz / 2U) / core_hz : 0U;
-    /* Target carrier cannot reproduce a longer dwell than one full carrier
-     * period. Do not clamp and force a shorter edge: leave the source engine
-     * running until its remaining time falls inside the target's own range. */
+/* 目标载波无法产生长于一个完整载波周期的驻留；
+   不钳位成更短边沿，保持源引擎运行至剩余时间落入目标范围。 */
     if (tau_counts == 0U || tau_counts > (2ULL * (uint64_t)arr)) {
         __set_PRIMASK(pm);
         return false;
     }
 
     phase_q32 += TimingClock_PhaseAdvanceQ32(elapsed, freq_x10);
-    /* New carrier train: adopt the published index before deriving its first
-       duty set, exactly like SPWM_Start(). */
+/* 新载波序列在推导第一组占空比前采用已发布调制比，与 SPWM_Start() 一致。 */
     spwm_adopt_amplitude();
     uint32_t pa = phase_q32;
     uint32_t pb = spwm_phase_v(pa);
@@ -1842,8 +1659,7 @@ bool SPWM_StartFromHandover(uint32_t phase_q32, uint8_t state_mask,
 
     uint16_t start_cnt;
     if (!spwm_solve_start_count(arr, ccr, state_mask, (uint32_t)tau_counts, &start_cnt)) {
-        /* No analytic solution at this instant; leave the old engine running.
-         * The caller retries on the next control pass; nothing is forced. */
+/* 此刻无解析解，保持旧引擎运行，控制环下次重试。 */
         __set_PRIMASK(pm);
         return false;
     }
@@ -1971,10 +1787,8 @@ bool SPWM_CaptureControlState(SpwmControlState_t *state)
 {
     if (state == NULL) return false;
 
-    /* One masked section for the whole triple. The ADC interrupt runs below
-       the carrier, so it can be preempted at any instruction; taking the angle
-       and the index separately would let a UEV land between them and pair the
-       angle of carrier k with the index adopted for k+1. */
+/* 三元组在同一临界区内读取：ADC 中断低于载波可被抢占，
+   分开读取角度与调制比会让 UEV 落入其间，错配相邻载波。 */
     uint32_t pm = __get_PRIMASK();
     __disable_irq();
     state->phase_q32 = spwm_read_phase_and_state(0, &state->cycle_anchor);
@@ -1986,11 +1800,9 @@ bool SPWM_CaptureControlState(SpwmControlState_t *state)
 
 uint32_t SPWM_GetActiveDutyPhaseQ32(void)
 {
-    /* At TIM1 UPDATE entry, before SPWM_TIM1_UpdateISR advances the accumulator,
-       the accumulator plus table offset is the phase encoded by the CCR preload
-       values that have just become active. Do not use the interpolated live-phase
-       getter here: it intentionally predicts across a pending UPDATE and is one
-       phase step ahead of the duty sample we are recording. */
+/* TIM1 UPDATE 入口在 SPWM_TIM1_UpdateISR 推进累加器之前，
+   累加器加表偏移即刚生效的 CCR 预装载值所编码的相位；
+   不用插值实时相位接口，它预测跨 UPDATE 而超前一步。 */
     return s_phase_accumulator + s_phase_offset;
 }
 
@@ -2014,58 +1826,34 @@ bool SPWM_IsRunning(void)
     return s_running;
 }
 
-/*
- * 120° conduction for the square strategy, with the third phase floating.
- *
- * Sector table (one row per 60°), each entry is the phase state:
- *   +1 leg sources current (high-side compare), -1 leg sinks current
- *   (low-side compare), 0 both outputs disabled (phase floats).
- *
- * Only two legs are driven at any instant and the third one floats instead of
- * being complementarily driven for the full 360°, which is what separates this
- * from the 180° three-phase table still used by the SPWM strategies.
- *
- * freewheel_chopped selects the freewheel path of the sinking leg — the "/" in
- * "one leg chopped, one leg continuous-or-chopped":
- *
- *   false (MOD_SQUARE_PWM_ASYNC, diode freewheel)
- *       CCR(+1) = high          CCR(-1) = 0     (low side of the sink leg held
- *                                                on for the whole carrier)
- *       average = D * Vbus, off-time current returns through the low-side body
- *       diode of the sourcing leg.
- *
- *   true  (MOD_SQUARE_PWM_SYNC, synchronous rectification)
- *       CCR(+1) = (ARR + high)/2    CCR(-1) = (ARR - high)/2
- *       average = ((1+D)/2 - (1-D)/2) * Vbus = D * Vbus, off-time current
- *       returns through both low-side MOSFETs.
- *
- * Both layouts switch the two conducting legs in phase, so the winding only
- * ever sees +Vbus during the active window and 0 V during the freewheel window.
- * A naive "chop the sink leg with the opposite phase" edit would give
- * (2m - 1) * Vbus and reverse the torque below m = 0.5.
- *
- * At m = 1.273 (D = 1) both variants degenerate to CCR = (ARR, 0): the classic
- * single-PWM pattern where the sinking leg's low side stays on all carrier.
- */
+/* 方波 120 度导通，第三相浮空。
+ * 每 60 度扇区一行，相位状态 +1 为输出桥臂（高边比较），-1 为回流桥臂（低边比较），
+ * 0 为两路输出关断（相浮空）。
+ * freewheel_chopped 选择回流桥臂的续流路径：
+ *   false 非同步续流：CCR(+1) = high，CCR(-1) = 0（回流桥臂低边全程导通），
+ *         平均值 D*Vbus，关断期间电流经输出桥臂低边体二极管续流；
+ *   true 同步整流：CCR(+1) = (ARR + high)/2，CCR(-1) = (ARR - high)/2，
+ *         平均值 D*Vbus，关断期间电流经两只低边 MOSFET 续流。
+ * 两种布局的两导通桥臂同相斩波，绕组只在有效窗口承受 +Vbus、续流窗口承受 0 V。
+ * m = 1.273（D = 1）时两种均退化为 CCR = (ARR, 0)，即经典单管 PWM 六步形态。 */
 static void spwm_floating_compares(uint32_t phase_q32, uint16_t arr,
                                    uint32_t duty_q16, bool freewheel_chopped,
                                    uint16_t *ccr_u, uint16_t *ccr_v,
                                    uint16_t *ccr_w, uint32_t *ccer_out)
 {
     static const int8_t states[6][3] = {
-        { 1, -1,  0},   /* U+ V- Wf */
-        { 1,  0, -1},   /* U+ W- Vf */
-        { 0,  1, -1},   /* V+ W- Uf */
-        {-1,  1,  0},   /* V+ U- Wf */
-        {-1,  0,  1},   /* W+ U- Vf */
-        { 0, -1,  1}    /* W+ V- Uf */
+        { 1, -1,  0},   /* U+ V- W 浮空 */
+        { 1,  0, -1},   /* U+ W- V 浮空 */
+        { 0,  1, -1},   /* V+ W- U 浮空 */
+        {-1,  1,  0},   /* V+ U- W 浮空 */
+        {-1,  0,  1},   /* W+ U- V 浮空 */
+        { 0, -1,  1}    /* W+ V- U 浮空 */
     };
     uint16_t *out[3] = {ccr_u, ccr_v, ccr_w};
     const uint32_t sector = (uint32_t)(((uint64_t)phase_q32 * 6ULL) >> 32U);
     const uint32_t high = (uint32_t)(((uint64_t)arr * (uint64_t)duty_q16) >> 16U);
-    /* (ARR + high) and (ARR - high) share their parity, so the difference of
-       the two shifted halves is exactly `high`: no amplitude is lost to
-       rounding. */
+    /* (ARR + high) 与 (ARR - high) 奇偶性相同，两半移位后相减恰为 high，
+       舍入不损失幅值。 */
     const uint16_t ccr_displaced_up = (uint16_t)(((uint32_t)arr + high) >> 1U);
     const uint16_t ccr_displaced_down = (uint16_t)(((uint32_t)arr - high) >> 1U);
     /* 非同步续流：输出桥臂仍是 (ARR±high)/2 才保证平均值 = D*Vbus；回流桥臂
@@ -2080,20 +1868,19 @@ static void spwm_floating_compares(uint32_t phase_q32, uint16_t arr,
                               << (4U * p);
         if (state > 0) {
             *out[p] = ccr_source;
-            ccer |= mask;   /* complementary drive, dead time from BDTR */
+            ccer |= mask;   /* 互补驱动，死区由 BDTR 产生 */
         } else if (state < 0) {
             *out[p] = ccr_sink;
             ccer |= mask;
         } else {
-            *out[p] = 0U;   /* both outputs off: phase floats */
+            *out[p] = 0U;   /* 两路输出关断，相浮空 */
             ccer &= ~mask;
         }
     }
     *ccer_out = ccer;
 }
 
-/* CCR-only form for the bring-up / handover paths, which write the compares
-   before the carrier is enabled and therefore only need the set values. */
+/* 仅写 CCR 的形式，用于启动与交接路径：载波使能前写比较值，只需置位值。 */
 static void spwm_floating_compares_set(uint32_t phase_q32, uint16_t arr,
                                        uint32_t duty_q16, bool freewheel_chopped,
                                        uint16_t ccr[3], uint32_t *ccer_out)
@@ -2118,11 +1905,8 @@ void SPWM_TIM1_UpdateISR(void)
 
     uint32_t step = spwm_current_phase_step();
     if (s_first_carrier_partial) {
-        /*
-         * Handover starts center-aligned counting up from start_cnt. The
-         * first full-carrier update follows the remaining up-count and a full
-         * down-count, so its elapsed interval is 2*ARR-start_cnt.
-         */
+        /* 交接从 start_cnt 开始中心对齐向上计数，首次完整载波更新在剩余上行计数
+         * 加一次完整下行计数之后，间隔为 2*ARR-start_cnt。 */
         uint64_t full_counts = 2ULL * (uint64_t)s_active_arr;
         uint64_t elapsed = (full_counts > s_handover_start_cnt) ?
                            (full_counts - (uint64_t)s_handover_start_cnt) : 0U;
@@ -2170,10 +1954,9 @@ void SPWM_TIM1_UpdateISR(void)
     TIM1->CCR1 = ccr_u;
     TIM1->CCR2 = ccr_v;
     TIM1->CCR3 = ccr_w;
-    /* The sampling instant follows the duty. The injected sequence has to start
-       where all three low sides already conduct and finish before the first of
-       them opens, so CCR4 is derived from the same three compares that were just
-       written. Both are preloaded: they commit on the same update event. */
+    /* 采样时刻随占空比变化。注入序列须在三相下管均已导通时启动，
+       并在任一相下管关断前结束，因此 CCR4 由刚写入的三相比较值推导；
+       两者均预装载，在同一更新事件生效。 */
     TIM1->CCR4 = ADC_SamplerPickTrigger(s_active_arr, ccr_u, ccr_v, ccr_w);
     if (s_active_hfi_enabled) s_hfi_phase_accumulator += s_active_hfi_phase_step;
 }

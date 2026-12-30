@@ -25,7 +25,7 @@ class BridgeSerial:
         self.port = port
         self.timeout = timeout
         self.write_timeout = write_timeout
-        self.baudrate = 0  # remote host owns the physical baud rate
+        self.baudrate = 0  # 物理波特率由远端主机决定
         self.is_open = False
         self._sock: socket.socket | None = None
         self._rx = bytearray()
@@ -40,7 +40,7 @@ class BridgeSerial:
         threading.Thread(target=self._reader, daemon=True,
                          name=f"bridge-serial-rx-{host}:{port}").start()
 
-    # ---- pyserial surface used by upper_computer -----------------------
+    # upper_computer 使用的 pyserial 接口
     @property
     def in_waiting(self) -> int:
         with self._lock:
@@ -91,7 +91,7 @@ class BridgeSerial:
                 pass
             sock.close()
 
-    # ---- internals -----------------------------------------------------
+    # 内部状态
     def _reader(self) -> None:
         sock = self._sock
         if sock is None:
@@ -109,6 +109,6 @@ class BridgeSerial:
                 with self._lock:
                     self._rx.extend(data)
         finally:
-            # A remote close must surface as a dead link to the watchdog.
+            # 远端关闭须向看门狗表现为链路断开。
             self.is_open = False
             self._closed.set()

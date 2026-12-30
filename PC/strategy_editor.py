@@ -10,18 +10,25 @@ try:
     from .protocol_utils import (
         RATIO_SCALE, EXP_SCALE, FREQ_SCALE, MAX_DEVICE_SEGMENTS,
         MAX_DEVICE_CASCADE_TIERS, DEFAULT_SEGMENT_COUNT, MODE_LABELS,
-        MODE_FROM_CODE, BASE_MODE_LABELS, CASCADE_CHILD_MODE_LABELS, CARRIER_LABELS, CARRIER_FROM_CODE,
+        MODE_FROM_CODE, normalize_mode_token, BASE_MODE_LABELS, CASCADE_CHILD_MODE_LABELS, CARRIER_LABELS, CARRIER_FROM_CODE,
         RATIO_LABELS, RATIO_FROM_CODE, WAVEFORMS, WAVEFORM_TO_ID,
         SQUARE_CHOP_LABELS, SQUARE_CHOP_FROM_CODE, SQUARE_SIXSTEP_PULSES_PER_STEP,
         SQUARE_PWM_LABELS, SQUARE_PWM_FROM_CODE, SQUARE_PWM_DEFAULT,
         SQUARE_MAX_PULSES_PER_STEP,
-        WAVEFORM_FROM_ID, BANKS, BANK_TO_ID, BANK_FROM_ID, ALT_BANK_AUTO,
+        WAVEFORM_FROM_ID, WAVEFORM_TO_WIRE, WAVEFORM_FROM_WIRE, bank_wire_name_for_display,
+        bank_id_for_wire_name,
+        BANKS, BANK_TO_ID, BANK_FROM_ID, ALT_BANK_AUTO,
         ALT_BANKS, ALT_BANK_TO_ID, ALT_BANK_FROM_ID, encode_parameter_segment_command,
         scaled, unscale, carrier_frequency_for_strategy,
-        carrier_frequency_from_parameter, MODE_NAMES, MODE_COLORS, CHM_PULSES,
-        chm_equivalent_switching_hz,
-        BANK_FAMILIES, BANK_FAMILY_LOOKUP, BANK_FAMILY_CP, BANK_FAMILY_EP,
+        carrier_frequency_from_parameter, MODE_NAMES, MODE_COLORS, SWA_PULSES,
+        swa_equivalent_switching_hz,
+        BANK_FAMILIES, BANK_FAMILY_LOOKUP, BANK_FAMILY_CP, BANK_FAMILY_EP, BANK_FAMILY_CSV,
         bank_family, bank_names_for_family, computed_bank_name, COMPUTED_BANK_BASE,
+        COMPUTED_BANK_NAMES,
+        DYNAMIC_BANK_BASE, CSV_DISPLAY_TO_NAME,
+        dynamic_table_names, cp_family_names, ep_family_names,
+        is_cp_bank_id, is_ep_bank_id, is_ep_bank_name,
+        is_pending_display, strip_pending_tag,
         dtc_shape_encode, dtc_shape_decode, dtc_edges_text,
         DTC_EDGES_CIRCLE, DTC_EDGE_TEXT_CIRCLE,
         FREQ_MAX_X10, CARRIER_MAX_X10, RANDOM_AMPLITUDE_MAX_X10,
@@ -31,23 +38,51 @@ except ImportError:
     from protocol_utils import (
         RATIO_SCALE, EXP_SCALE, FREQ_SCALE, MAX_DEVICE_SEGMENTS,
         MAX_DEVICE_CASCADE_TIERS, DEFAULT_SEGMENT_COUNT, MODE_LABELS,
-        MODE_FROM_CODE, BASE_MODE_LABELS, CASCADE_CHILD_MODE_LABELS, CARRIER_LABELS, CARRIER_FROM_CODE,
+        MODE_FROM_CODE, normalize_mode_token, BASE_MODE_LABELS, CASCADE_CHILD_MODE_LABELS, CARRIER_LABELS, CARRIER_FROM_CODE,
         RATIO_LABELS, RATIO_FROM_CODE, WAVEFORMS, WAVEFORM_TO_ID,
         SQUARE_CHOP_LABELS, SQUARE_CHOP_FROM_CODE, SQUARE_SIXSTEP_PULSES_PER_STEP,
         SQUARE_PWM_LABELS, SQUARE_PWM_FROM_CODE, SQUARE_PWM_DEFAULT,
         SQUARE_MAX_PULSES_PER_STEP,
-        WAVEFORM_FROM_ID, BANKS, BANK_TO_ID, BANK_FROM_ID, ALT_BANK_AUTO,
+        WAVEFORM_FROM_ID, WAVEFORM_TO_WIRE, WAVEFORM_FROM_WIRE, bank_wire_name_for_display,
+        bank_id_for_wire_name,
+        BANKS, BANK_TO_ID, BANK_FROM_ID, ALT_BANK_AUTO,
         ALT_BANKS, ALT_BANK_TO_ID, ALT_BANK_FROM_ID, encode_parameter_segment_command,
         scaled, unscale, carrier_frequency_for_strategy,
-        carrier_frequency_from_parameter, MODE_NAMES, MODE_COLORS, CHM_PULSES,
-        chm_equivalent_switching_hz,
-        BANK_FAMILIES, BANK_FAMILY_LOOKUP, BANK_FAMILY_CP, BANK_FAMILY_EP,
+        carrier_frequency_from_parameter, MODE_NAMES, MODE_COLORS, SWA_PULSES,
+        swa_equivalent_switching_hz,
+        BANK_FAMILIES, BANK_FAMILY_LOOKUP, BANK_FAMILY_CP, BANK_FAMILY_EP, BANK_FAMILY_CSV,
         bank_family, bank_names_for_family, computed_bank_name, COMPUTED_BANK_BASE,
+        COMPUTED_BANK_NAMES,
+        DYNAMIC_BANK_BASE, CSV_DISPLAY_TO_NAME,
+        dynamic_table_names, cp_family_names, ep_family_names,
+        is_cp_bank_id, is_ep_bank_id, is_ep_bank_name,
+        is_pending_display, strip_pending_tag,
         dtc_shape_encode, dtc_shape_decode, dtc_edges_text,
         DTC_EDGES_CIRCLE, DTC_EDGE_TEXT_CIRCLE,
         FREQ_MAX_X10, CARRIER_MAX_X10, RANDOM_AMPLITUDE_MAX_X10,
         INTERVAL_SCALE, RANDOM_INTERVAL_MIN_US, RANDOM_INTERVAL_MAX_US,
     )
+
+
+def _csv_bank_id_for_command(name):
+    """把「具体策略」下拉选中的开关角表解析为下发 bank ID。
+
+    候选来自设备动态表（开关角调制）或 CP/EP 计算型族（中间60°/折角
+    调制）；设备表与计算型名都解析为对应 bank ID，未知名称返回 65535。
+    """
+    if is_pending_display(name):
+        raise ValueError(
+            f"开关角表 {strip_pending_tag(name)} 尚未烧录到设备，"
+            f"请先在「固件与开关角表」面板完成烧录后再使用")
+    text = str(name or "").strip()
+    bank_id = ALT_BANK_TO_ID.get(text)
+    if bank_id is not None:
+        return bank_id
+    # 目录未回读或计算型名不在 ALT_BANK_TO_ID 时，按固件固定枚举解析。
+    for idx, comp_name in enumerate(COMPUTED_BANK_NAMES):
+        if comp_name.upper() == text.upper():
+            return COMPUTED_BANK_BASE + idx
+    return 65535
 
 
 # HFI 的频率/幅度是设备参数，只能来自固件回读或用户输入；本机不设默认值。
@@ -60,24 +95,19 @@ HFI_MAX_AMPLITUDE = 2.0
 
 import dtc_geometry  # 上位机侧磁链轨迹几何生成（通用 12c+6 内折六边形族 / 圆）
 
-# DTC band parameters and default values (APK loop-width source: fixed width;
-# transition stays 0.3 s low-pass / 0.1 s MODULATION delay).
+# DTC 环宽参数与默认值（APK 环宽来源为固定宽度，过渡保持 0.3 s 低通与 0.1 s MODULATION 延迟）。
 #   FIXED_LOOP_WIDTH_MICROSECONDS = 1.1 us（与 APK 对齐；44.1 kHz 节拍）
-#     The APK evaluates its own width on a 44.1 kHz simulation step, so the raw
-#     number cannot be copied to this 20 kHz loop. Measured on the board at
-#     60 Hz: 0.5 us -> 3912 Hz, 8 us -> 1838 Hz, 20 us -> 2058 Hz (flat minimum
-#     at 8 us; anything below it is per-tick chatter and sounds far higher than
+# APK 在 44.1 kHz 仿真步长上计算环宽，原始数值不能直接用于本 20 kHz 环。
+# 板卡 60 Hz 实测：0.5 us → 3912 Hz，8 us → 1838 Hz，20 us → 2058 Hz
+# （8 us 附近为平坦最低点，低于此值则为逐拍抖动，听感频率远高于 APK）。
 #     the APK).
-#   loopWidthLowPassSeconds       = 0.3 s   (enabled)
-#   loopWidthDelaySeconds         = 0.1 s   (MODULATION)
-#   loopWidthSampleHoldEnabled    = true
-#   loopWidthUpdatesPerSecond     = 4
-#   dtcLoopWidthCurveY1/Y2       = 1.1
-#   dtcLoopWidthMPowX2           = 1.2     (MAXIMUM_TRACKABLE_HEXAGON_FLUX_MI)
+# loopWidthLowPassSeconds = 0.3 s（使能）；loopWidthDelaySeconds = 0.1 s（MODULATION）；
+# loopWidthSampleHoldEnabled = true；loopWidthUpdatesPerSecond = 4；
+# dtcLoopWidthCurveY1/Y2 = 1.1；dtcLoopWidthMPowX2 = 1.2（MAXIMUM_TRACKABLE_HEXAGON_FLUX_MI）
 #   FOLD                         = 10 deg  -> 十八边
-# DTC 字段表只描述"有哪些字段"以及选择器/开关的合法枚举，不再携带任何参数值。
+# DTC 字段表只描述"有哪些字段"以及选择器/开关的合法枚举，不携带参数值。
 # 每个数值都来自固件回读的 DTCFG/DTCGEONORM 块；固件行里没有该可选块时保持
-# 空值，下发时不附加该块（固件按旧布局解析），因此本机不会编造参数写回设备。
+# 空值，下发时不附加该块，因此本机不会编造参数写回设备。
 DTC_DEFAULTS = {
     "dtc_source": "FIXED_LOOP_WIDTH_MICROSECONDS", "dtc_width_us": "",
     "dtc_smoothing": False, "dtc_lowpass": True, "dtc_sample_hold": True,
@@ -94,12 +124,12 @@ DTC_DEFAULTS = {
 }
 # DTCGEONORM field [7]，保留线协议布局，几何模式固定为 0。
 DTC_GEOMETRY_MODE_LABELS = ["固定边数"]
-# CHM 计算型策略的两级选择与 EP 可选线协议字段 EDGE=<deg>（0..30°，仅 EP 生效）。
-# 它属于 CHM 频段而非 DTC，单独维护，不会被写进 DTC 参数行。
-CHM_DEFAULTS = {
-    "chm_bank_family": BANK_FAMILY_LOOKUP,
+# SWAngle 计算型策略的两级选择与 EP 可选线协议字段 EDGE=<deg>（0..30°，仅 EP 生效）。
+# 它属于 SWAngle 频段，单独维护，不会被写进 DTC 参数行。
+SWA_DEFAULTS = {
+    "swa_bank_family": BANK_FAMILY_CSV,
     # EDGE 是 EP 专属可选字段：固件行没带就保持未读取，下发时不附加。
-    "chm_ep_edge_deg": "",
+    "swa_ep_edge_deg": "",
 }
 DTC_WIRE_SCALE = 1000
 # 磁链轨迹对下开放六边形/十八边形/圆形；圆形编码为线协议边数 1。
@@ -109,7 +139,7 @@ DTC_EDGE_CHOICES = ("6", "18", DTC_EDGE_TEXT_CIRCLE)
 def _dtc_protocol_fields(values):
     """Serialize DTC-only controls. Integers keep the CSV protocol locale independent."""
     # DTCFG 是定长 19 列，不能只发一部分：任何一列没从固件读到，就整块省略，
-    # 固件按旧布局解析并保留自身参数，本机不用默认值补齐。有值的 19 列全部
+    # 由固件按现有配置保留自身参数，本机不用默认值补齐。有值的 19 列全部
     # 原样送回，避免回读-下发往返时丢掉设备上的设置。
     _numeric = ("dtc_width_us", "dtc_delay_s", "dtc_curve_y1", "dtc_curve_y2",
                 "dtc_curve_exp", "dtc_mpow_a", "dtc_mpow_x1", "dtc_mpow_x2",
@@ -155,10 +185,8 @@ def _dtc_protocol_fields(values):
     my2 = number("dtc_mpow_y2", "DTC 调制比曲线 Y2", 1000, 0, 10_000_000)
     if mx2 <= mx1:
         raise ValueError("DTC 调制比曲线必须满足 X2 > X1")
-    # DTCFG column 5 is the "variable delay" option bit. The default
-    # (MODULATION delay mode, 0.1 s) has it enabled, so derive it from the mode
-    # instead of hard-coding 0. The firmware requires both this bit and a
-    # non-OFF delay mode before it defers a width change.
+    # DTCFG 第 5 列为可变延迟选项位。默认 MODULATION 延迟（0.1 s）使能该位，
+    # 故由模式推导；固件要求该位与非 OFF 延迟模式同时满足才延迟环宽变化。
     variable_delay = "1" if delay_mode != 0 else "0"
     parts = ["DTCFG", str(source), str(width), flag("dtc_smoothing"), flag("dtc_lowpass"),
              flag("dtc_sample_hold"), variable_delay, str(delay_mode), str(delay),
@@ -234,7 +262,7 @@ def _load_dtc_protocol_fields(fields, start, values):
     values["dtc_width_us"].set(f"{ints[1] / 1000:g}")
     for key, idx in (("dtc_smoothing",2),("dtc_lowpass",3),("dtc_sample_hold",4)):
         values[key].set(bool(ints[idx]))
-    # Translate legacy FIXED_DELAY + enable-bit rows into the enum.
+    # 兼容 FIXED_DELAY 加使能位格式，将其转换为延迟模式枚举。
     delay_mode = ints[6]
     if ints[5] and delay_mode == 0:
         delay_mode = 3
@@ -269,7 +297,7 @@ def _load_dtc_protocol_fields(fields, start, values):
         except ValueError as exc:
             raise ValueError("DTC 几何参数必须为整数编码") from exc
         if geometry_tag == "DTCGEO":
-            # Legacy wire unit: 800 ticks represented the old 80 mWb base radius.
+            # 线协议标定：800 拍对应 80 mWb 基准半径。
             radius_norm_x1000 = (encoded_radius * 1000 + 400) // 800
             radius_valid = 1 <= encoded_radius <= 3000
         else:
@@ -281,7 +309,7 @@ def _load_dtc_protocol_fields(fields, start, values):
         values["dtc_fold_angle_deg"].set(f"{fold_mdeg / 1000:g}")
         values["dtc_flux_radius_norm"].set(f"{radius_norm_x1000 / 1000:g}")
         next_pos += 3
-        # 可选第 4 字段 shape = edges*2 + options。旧上位机只发 3 个字段，
+        # 可选第 4 字段 shape = edges*2 + options。仅含 3 个字段的行在形状字段后结束，
         # 后面紧跟 HFI 组；只有纯数字才属于 DTCGEONORM，其余留给外层解析。
         edges_value = None
         ratio_limit_value = None
@@ -290,7 +318,7 @@ def _load_dtc_protocol_fields(fields, start, values):
             edges_value = dtc_edges_text(edges) if edges in (6, 18, DTC_EDGES_CIRCLE) else "18"
             ratio_limit_value = ratio_limit
             next_pos += 1
-        # 可选第 5 字段：1/f 频率降低标定 K。旧上位机只发 4 个字段，
+        # 可选第 5 字段：1/f 频率降低标定 K。仅含 4 个字段的行在上一字段后结束，
         # 后面紧跟 HFI 组；只有纯数字才属于 DTCGEONORM，其余留给外层解析。
         if next_pos < len(fields) and fields[next_pos].isdigit():
             flux_track = int(fields[next_pos])
@@ -299,7 +327,7 @@ def _load_dtc_protocol_fields(fields, start, values):
             values["dtc_flux_track_limit"].set(str(flux_track))
             next_pos += 1
         # 可选第 6～8 字段：环宽低通时间(ms)、调度刷新频率(Hz)、几何模式。
-        # 顺序固定，遇到非数字（HFI 组）即停止，保证旧行兼容。
+        # 顺序固定，遇到非数字（HFI 组）即停止，兼容省略后续字段的行。
         for key, low, high, conv in (
             ("dtc_lowpass_s", 0, 600, lambda v: f"{v / 1000:g}"),
             ("dtc_updates_per_second", 1, 100, str),
@@ -318,26 +346,22 @@ def _load_dtc_protocol_fields(fields, start, values):
         if ratio_limit_value is not None and "dtc_ratio_limit_1f" in values:
             values["dtc_ratio_limit_1f"].set(bool(ratio_limit_value))
     return next_pos
-# Signed 32-bit protocol field at 1e6 counts per modulation unit.
+# 有符号 32 位协议字段，每调制单位 1e6 计数。
 RATIO_WIRE_MAX_SCALED = 2_147_483_000
 RATIO_WIRE_MAX = RATIO_WIRE_MAX_SCALED / RATIO_SCALE
 
-# Physical modulation ceilings expressed as the sine-SPWM equivalent voltage
-# ratio (SPWM sine at m=1 is the 100% reference). These are the values shown in
-# the editor and in the APK; the firmware stores the RAW m of its own reference
-# generator, so THI needs a conversion on the wire.
-#   SPWM / DPWM* : sine reference peaks at m -> ceiling 1.0
-#                  (DPWM only offsets one phase reference by 1-max/1-min in
-#                   spwm.c, so its fundamental stays at m: measured 1.000 at m=1)
-#   THI_SINE     : sin(x)+sin(3x)/6, firmware gain 2/sqrt(3), m=1 is full scale
-#   THI_TRIANGLE : sin(x)+tri(3x)/6, firmware gain 74099/65536 = 1.130665
-#   switch angle : polygon model is defined over 0..4/pi = 1.27324
-#   DTC          : APK MAXIMUM_DTC_MODULATION_INDEX = 1.233
-#   square       : full-scale m=1.273 (≈4/pi), no clamp field (firmware exempts this mode)
+# 编辑器与 APK 显示的物理调制上限，以正弦 SPWM 等效电压比为基准（m=1 为 100%）；
+# 固件保存自身参考发生器的原始 m，THI 在线路上需换算。
+# SPWM/DPWM*：上限 1.0；DPWM 仅偏移一相参考，基波仍为 m。
+# THI_SINE：sin(x)+sin(3x)/6，固件增益 2/√3，m=1 为满量程。
+# THI_TRIANGLE：sin(x)+tri(3x)/6，固件增益 74099/65536 = 1.130665。
+# 开关角：多边形模型定义域 0..4/pi = 1.27324。
+# DTC：APK MAXIMUM_DTC_MODULATION_INDEX = 1.233。
+# 方波：满量程 m ≈ 4/pi = 1.273，固件豁免钳位。
 SQRT3 = 3.0 ** 0.5
 THI_SINE_GAIN = 2.0 / SQRT3          # 1.1547005
 THI_TRIANGLE_GAIN = 74099.0 / 65536.0  # 1.130661
-# 调制比上限是设备侧钳位参数，随 ASEG/DSEG 行回读，本机不再按模式预置
+# 调制比上限是设备侧钳位参数，随 ASEG/DSEG 行回读，本机不按模式预置
 # "物理极限"。THI 增益只用于等效电压比与固件原始 m 之间的显示口径换算。
 def ratio_limit_to_wire(limit: float, mode: str, waveform: str = "") -> float:
     """Equivalent voltage ratio -> raw m expected by the firmware clamp."""
@@ -435,22 +459,21 @@ class CascadeTierEditor(ttk.Frame):
         self.ratio_min = tk.StringVar(value="")
         self.ratio_max = tk.StringVar(value="")
         self.mode_var = tk.StringVar(value="异步调制")
-        self.carrier_mode = tk.StringVar(value="固定载波（FIXED）")
+        self.carrier_mode = tk.StringVar(value="固定载波")
         self.carrier_fixed = tk.StringVar(value="")
         self.carrier_start = tk.StringVar(value="")
         self.carrier_end = tk.StringVar(value="")
         self.carrier_exp = tk.StringVar(value="")
         self.waveform = tk.StringVar(value=WAVEFORMS[0])
         self.sync_ratio = tk.StringVar(value="")
-        # The catalog is generated from Core/Inc/poly_model.h and
-        # Core/Src/poly_model.c. Never assume a fixed strategy count or index.
+        # 目录由 Core/Inc/poly_model.h 与 Core/Src/poly_model.c 生成，不写死策略数量或索引。
         self.bank = tk.StringVar(value=(BANKS[-1] if BANKS else ""))
         for key, default in DTC_DEFAULTS.items():
             if isinstance(default, bool):
                 setattr(self, key, tk.BooleanVar(value=default))
             else:
                 setattr(self, key, tk.StringVar(value=default))
-        self.chm_bank_family = tk.StringVar(value=BANK_FAMILY_LOOKUP)
+        self.swa_bank_family = tk.StringVar(value=BANK_FAMILY_CSV)
         self.random_enabled = tk.BooleanVar(value=False)
         self.random_range = tk.StringVar(value="")
         self.random_interval = tk.StringVar(value="")
@@ -479,9 +502,9 @@ class CascadeTierEditor(ttk.Frame):
                     self.waveform, self.sync_ratio, self.bank, self.random_enabled,
                     self.random_range, self.random_interval, self.hfi_enabled, self.hfi_frequency,
                     self.hfi_amplitude, self.hfi_harmonic_proportional,
-                    self.hfi_amplitude_proportional, self.chm_bank_family):
+                    self.hfi_amplitude_proportional, self.swa_bank_family):
             var.trace_add("write", lambda *_: self._notify())
-        self._sync_bank_family()
+        self._sync_bank_to_mode()
         self.refresh_fields()
 
     def _changed(self, _event=None):
@@ -511,27 +534,20 @@ class CascadeTierEditor(ttk.Frame):
             except Exception:
                 pass
 
-    def _family_names(self):
-        return bank_names_for_family(self.chm_bank_family.get()) or ALT_BANKS or [""]
+    def _bank_candidates(self):
+        """级联子策略的「具体策略」候选：仅开关角调制列动态表。"""
+        mode = MODE_LABELS.get(self.mode_var.get(), "ASYNC")
+        if mode == "SWAngle":
+            return dynamic_table_names()
+        return []
 
-    def _sync_bank_family(self):
-        name = self.bank.get()
-        bank_id = ALT_BANK_TO_ID.get(name, BANK_TO_ID.get(name))
-        family = (bank_family(bank_id) if bank_id is not None else BANK_FAMILY_LOOKUP)
-        if self.chm_bank_family.get() != family:
-            self.chm_bank_family.set(family)
-        names = self._family_names()
-        if names and name not in names:
-            self.bank.set(names[0])
-
-    def _on_bank_family_changed(self):
-        names = self._family_names()
+    def _sync_bank_to_mode(self):
+        names = self._bank_candidates()
         if names and self.bank.get() not in names:
             self.bank.set(names[0])
-        self._schedule_refresh()
 
     def refresh_fields(self):
-        self._sync_bank_family()
+        self._sync_bank_to_mode()
         for w in self.detail.winfo_children():
             w.destroy()
         mode = MODE_LABELS.get(self.mode_var.get(), "ASYNC")
@@ -552,7 +568,7 @@ class CascadeTierEditor(ttk.Frame):
 
         if mode == "ASYNC":
             field("载波模式", self.carrier_mode, list(CARRIER_LABELS.keys()), 20)
-            if self.carrier_mode.get() == "固定载波（FIXED）":
+            if self.carrier_mode.get() == "固定载波":
                 field("固定载波频率 Hz", self.carrier_fixed)
             else:
                 field("载波起点 Hz", self.carrier_start)
@@ -585,11 +601,9 @@ class CascadeTierEditor(ttk.Frame):
         elif mode == "SYNC":
             field("同步载波比（整数 ≥ 2）", self.sync_ratio)
             field("参考波形", self.waveform, WAVEFORMS, 24)
-        elif mode == "CHM":
-            family_cb = field("策略族（先选族）", self.chm_bank_family,
-                              list(BANK_FAMILIES), 20)
-            family_cb.bind("<<ComboboxSelected>>", lambda _e: self._on_bank_family_changed())
-            field("具体策略", self.bank, self._family_names(), 24)
+        elif mode == "SWAngle":
+            # 开关角调制只列设备已烧录的动态表；CP/EP 由中间60°/折角调制承担。
+            field("具体策略", self.bank, dynamic_table_names(), 24)
         self._notify()
 
     def export_state(self):
@@ -599,7 +613,7 @@ class CascadeTierEditor(ttk.Frame):
             "carrier_fixed": self.carrier_fixed.get(), "carrier_start": self.carrier_start.get(),
             "carrier_end": self.carrier_end.get(), "carrier_exp": self.carrier_exp.get(),
             "waveform": self.waveform.get(), "sync_ratio": self.sync_ratio.get(),
-            "bank": self.bank.get(), "chm_bank_family": self.chm_bank_family.get(),
+            "bank": self.bank.get(), "swa_bank_family": self.swa_bank_family.get(),
             "random_enabled": self.random_enabled.get(),
             "random_range": self.random_range.get(), "random_interval": self.random_interval.get(),
             "hfi_enabled": self.hfi_enabled.get(), "hfi_frequency": self.hfi_frequency.get(),
@@ -624,7 +638,7 @@ class CascadeTierEditor(ttk.Frame):
                     continue
                 if hasattr(self, name):
                     getattr(self, name).set(value)
-            self._sync_bank_family()
+            self._sync_bank_to_mode()
             self.refresh_fields()
         finally:
             self._importing_state = previous
@@ -649,12 +663,26 @@ class CascadeTierEditor(ttk.Frame):
         else:
             start = end = scaled(self.carrier_fixed.get(), FREQ_SCALE, "载波频率")
             exp = EXP_SCALE
-        sync = int(self.sync_ratio.get())
-        if mode == "SYNC" and not 2 <= sync <= 65535:
-            raise ValueError("同步载波比必须在 2～65535")
-        bank = ALT_BANK_TO_ID.get(self.bank.get(), 65535)
-        if mode == "CHM" and bank != 65535 and bank not in BANK_FROM_ID:
-            raise ValueError("开关角表无效；请从已读取的 poly_model / 固件策略目录中选择一个开关角表")
+        raw_sync = str(self.sync_ratio.get()).strip()
+        if mode == "SYNC":
+            try:
+                sync = int(raw_sync)
+            except (TypeError, ValueError) as exc:
+                raise ValueError("同步载波比必须是整数") from exc
+            if not 2 <= sync <= 65535:
+                raise ValueError("同步载波比必须在 2～65535")
+        else:
+            try:
+                sync = int(raw_sync)
+            except (TypeError, ValueError):
+                sync = 15
+            if not 2 <= sync <= 65535:
+                sync = 15
+        bank_wire = bank_wire_name_for_display(self.bank.get())
+        if mode == "SWAngle" and bank_wire != "AUTO":
+            bank = bank_id_for_wire_name(bank_wire)
+            if bank != 65535 and bank not in BANK_FROM_ID and bank < DYNAMIC_BANK_BASE:
+                raise ValueError("开关角表无效；请从已读取的 poly_model / 固件策略目录中选择一个开关角表")
         random_enabled = int(bool(self.random_enabled.get())) if mode == "ASYNC" else 0
         random_amp = scaled(self.random_range.get(), FREQ_SCALE, "随机载波幅度") if random_enabled else 0
         interval = scaled(self.random_interval.get(), INTERVAL_SCALE, "随机载波间隔") if random_enabled else 100000
@@ -662,10 +690,10 @@ class CascadeTierEditor(ttk.Frame):
                 0 <= random_amp <= RANDOM_AMPLITUDE_MAX_X10
                 and RANDOM_INTERVAL_MIN_US <= interval <= RANDOM_INTERVAL_MAX_US):
             raise ValueError("随机载波参数超出范围（幅度 <20000 Hz，间隔 0.05～65535 ms）")
-        waveform = WAVEFORM_TO_ID.get(self.waveform.get(), 0) if mode in ("ASYNC", "SYNC") else 0
+        waveform_wire = WAVEFORM_TO_WIRE.get(self.waveform.get(), "SPWM") if mode in ("ASYNC", "SYNC") else "SPWM"
         base = ["PARAM", "CASCADE", group, str(global_index), str(parent_index), str(local_index),
-                str(rmin), str(rmax), mode, str(waveform), carrier_mode,
-                str(start), str(end), str(exp), str(sync), str(bank), str(random_enabled), str(random_amp),
+                str(rmin), str(rmax), mode, waveform_wire, carrier_mode,
+                str(start), str(end), str(exp), str(sync), bank_wire, str(random_enabled), str(random_amp),
                 str(interval)]
         base += _hfi_protocol_fields(self.hfi_enabled.get(), self.hfi_frequency.get(),
             self.hfi_amplitude.get(), self.hfi_harmonic_proportional.get(),
@@ -677,21 +705,23 @@ class CascadeTierEditor(ttk.Frame):
             raise ValueError("级联参数格式错误")
         self.ratio_min.set(unscale(fields[6], RATIO_SCALE))
         self.ratio_max.set(unscale(fields[7], RATIO_SCALE))
-        self.mode_var.set(MODE_FROM_CODE[fields[8]])
-        self.waveform.set(WAVEFORM_FROM_ID[int(fields[9])])
-        self.carrier_mode.set(CARRIER_FROM_CODE.get(fields[10], "固定载波（FIXED）"))
+        self.mode_var.set(MODE_FROM_CODE[normalize_mode_token(fields[8])])
+        self.waveform.set(WAVEFORM_FROM_WIRE.get(fields[9], WAVEFORMS[0]))
+        self.carrier_mode.set(CARRIER_FROM_CODE.get(fields[10], "固定载波"))
         self.carrier_start.set(unscale(fields[11], FREQ_SCALE))
         self.carrier_end.set(unscale(fields[12], FREQ_SCALE))
         self.carrier_exp.set(unscale(fields[13], EXP_SCALE))
         self.carrier_fixed.set(unscale(fields[11], FREQ_SCALE))
         self.sync_ratio.set(fields[14])
-        self.bank.set(ALT_BANK_FROM_ID.get(int(fields[15]), ALT_BANKS[0] if ALT_BANKS else ""))
+        bank_wire = fields[15]
+        self.bank.set(bank_wire if bank_wire and bank_wire != "AUTO"
+                      else (ALT_BANKS[0] if ALT_BANKS else ""))
         self.random_enabled.set(fields[16] == "1")
         self.random_range.set(unscale(fields[17], FREQ_SCALE))
         self.random_interval.set(unscale(fields[18], INTERVAL_SCALE))
         _load_hfi_protocol_fields(fields, 19, self.hfi_enabled, self.hfi_frequency,
             self.hfi_amplitude, self.hfi_harmonic_proportional, self.hfi_amplitude_proportional)
-        self._sync_bank_family()
+        self._sync_bank_to_mode()
         self.refresh_fields()
 
 
@@ -718,21 +748,20 @@ class SegmentEditor(ttk.Frame):
         # import_state 逐字段赋值期间挂起显示口径换算，避免导入过程被
         # trace 触发的 refresh_fields 反复改写。
         self._importing_state = False
-        # APK JSON extension payload (c8t6Ext): fields the APK schema cannot
-        # express but the firmware needs, carried through editor states.
+        # APK JSON 扩展载荷（c8t6Ext）：APK 结构无法表达但固件需要的字段，随编辑器状态传递。
         self.extras = {}
         # 所有数值参数留空，直到固件 PARAM,GET 回读或用户手工填写。下拉里的
         # 模式/波形/开关只是线协议的枚举选项，不是策略参数值。
         self.mode_var = tk.StringVar(value="异步调制")
         self.freq_start = tk.StringVar(value="")
         self.freq_end = tk.StringVar(value="")
-        self.carrier_mode = tk.StringVar(value="自动载波（AUTO）")
+        self.carrier_mode = tk.StringVar(value="自动载波")
         self.carrier_fixed = tk.StringVar(value="")
         self.carrier_start = tk.StringVar(value="")
         self.carrier_end = tk.StringVar(value="")
         self.carrier_exp = tk.StringVar(value="")
         self.waveform = tk.StringVar(value=WAVEFORMS[0])
-        self.ratio_mode = tk.StringVar(value="自动调制比（AUTO）")
+        self.ratio_mode = tk.StringVar(value=RATIO_FROM_CODE["AUTO"])
         self.ratio_fixed = tk.StringVar(value="")
         self.ratio_start = tk.StringVar(value="")
         self.ratio_end = tk.StringVar(value="")
@@ -755,24 +784,22 @@ class SegmentEditor(ttk.Frame):
         # 续流方式：导通拓扑固定是 120° 浮空（一桥臂斩波、一桥臂常通/斩波、
         # 第三相浮空），这个开关决定回流桥臂是"常通"还是"同步斩波"。
         self.square_pwm = tk.StringVar(value=SQUARE_PWM_FROM_CODE[SQUARE_PWM_DEFAULT])
-        # Same generated catalog as the cascade tier; no hard-coded bank index.
+        # 与级联层使用同一份生成目录，不写死 bank 索引。
         self.bank = tk.StringVar(value=(BANKS[-1] if BANKS else ""))
-        # DTC controls must exist for every mode, not only while a DTC
-        # segment is displayed: the change trace below and _add_dtc_fields()
-        # both read them unconditionally, while the widgets themselves are only
-        # packed for DTC segments. Mirrors CascadeTierEditor.__init__.
+        # 所有模式都须保留 DTC 控件，不只显示 DTC 段时存在：变更跟踪与 _add_dtc_fields()
+        # 均无条件读取，控件仅在 DTC 段 packing；与 CascadeTierEditor.__init__ 一致。
         for key, default in DTC_DEFAULTS.items():
             if isinstance(default, bool):
                 setattr(self, key, tk.BooleanVar(value=default))
             else:
                 setattr(self, key, tk.StringVar(value=default))
-        for key, default in CHM_DEFAULTS.items():
+        for key, default in SWA_DEFAULTS.items():
             setattr(self, key, tk.StringVar(value=default))
         self.dtc_geometry_hint = tk.StringVar(value="")
         # 磁链轨迹预览直接跟随 dtc_edges 实际下发值，不设独立形状选择。
         self._dtc_preview_canvas = None
         self._dtc_preview_after_id = None
-        self._sync_bank_family()
+        self._sync_bank_to_mode()
         self._update_dtc_geometry_hint()
         # DTC 预览只在 DTC 面板真正存在时绘制；批量回填会连续写十几个变量，
         # 合并到一次空闲回调，避免每个 trace 都同步重画整张轨迹。
@@ -802,7 +829,7 @@ class SegmentEditor(ttk.Frame):
             self.hfi_harmonic_proportional, self.hfi_amplitude_proportional,
             self.sync_ratio, self.bank, self.square_chop, self.square_pwm,
             *(getattr(self, key) for key in DTC_DEFAULTS),
-            *(getattr(self, key) for key in CHM_DEFAULTS),
+            *(getattr(self, key) for key in SWA_DEFAULTS),
         ):
             var.trace_add("write", lambda *_: self._notify_change())
         self.refresh_fields()
@@ -849,7 +876,7 @@ class SegmentEditor(ttk.Frame):
         """决定字段布局的变量集合；没变就不重建控件。"""
         mode = MODE_LABELS.get(self.mode_var.get(), "ASYNC")
         # DTC / 级联的字段依赖更多状态，保留原样全量重建。
-        if mode not in ("ASYNC", "SYNC", "CHM", "SQUARE"):
+        if mode not in ("ASYNC", "SYNC", "SWAngle", "SQUARE"):
             return None
         sig = [mode, str(self.ratio_mode.get()),
                "1" if self.random_enabled.get() else "0",
@@ -860,8 +887,8 @@ class SegmentEditor(ttk.Frame):
         if mode == "SQUARE":
             sig.append(str(SQUARE_PWM_LABELS.get(self.square_pwm.get(), SQUARE_PWM_DEFAULT)))
             sig.append(SQUARE_CHOP_LABELS.get(self.square_chop.get(), "SYNC"))
-        if mode == "CHM":
-            sig += [str(self.chm_bank_family.get()), str(self.bank.get()),
+        if mode == "SWAngle":
+            sig += [str(self.bank.get()),
                     "1" if self._is_ep_bank() else "0"]
         return tuple(sig)
 
@@ -883,10 +910,6 @@ class SegmentEditor(ttk.Frame):
         self._ratio_limit_ctx = (_mode, _wf)
         self._notify_change()
 
-    def _family_names(self):
-        """当前策略族下的具体型号列表；目录未加载时退回到全部可见型号。"""
-        return bank_names_for_family(self.chm_bank_family.get()) or ALT_BANKS or [""]
-
     def _is_ep_bank(self) -> bool:
         """当前开关角策略是否为 EP（解析式、带可调边缘角）家族。
 
@@ -896,27 +919,42 @@ class SegmentEditor(ttk.Frame):
         name = str(self.bank.get() or "").strip().upper()
         bank_id = ALT_BANK_TO_ID.get(self.bank.get(), 65535)
         if bank_id != 65535:
-            return bank_family(bank_id) == BANK_FAMILY_EP
+            return is_ep_bank_id(bank_id)
         # 策略目录尚未从固件回读时 ALT_BANK_TO_ID 为空，此时按固件固定的
-        # EP 型号表判断（EP9/EP7/EP5/EP3），而不是前缀匹配，避免误判查表策略。
-        return name in bank_names_for_family(BANK_FAMILY_EP)
+        # EP 型号表按全名判断（EP9/EP7/EP5/EP3）。
+        return is_ep_bank_name(name)
 
-    def _sync_bank_family(self):
-        """由当前 bank 反推两级选择器里的族，避免加载旧配置后显示错位。"""
-        name = self.bank.get()
-        bank_id = ALT_BANK_TO_ID.get(name, BANK_TO_ID.get(name))
-        family = bank_family(bank_id) if bank_id is not None else BANK_FAMILY_LOOKUP
-        if self.chm_bank_family.get() != family:
-            self.chm_bank_family.set(family)
-        names = self._family_names()
-        if names and name not in names:
-            self.bank.set(names[0])
+    def _bank_candidates(self):
+        """当前调制模式对应的「具体策略」候选名单。
 
-    def _on_bank_family_changed(self):
-        names = self._family_names()
-        if names and self.bank.get() not in names:
-            self.bank.set(names[0])
-        self._schedule_refresh()
+        开关角调制只列设备已烧录的动态表；中间60°/折角调制分别锁定
+        CP/EP 计算型族；其余模式没有 bank 概念。
+        """
+        mode = MODE_LABELS.get(self.mode_var.get(), "ASYNC")
+        if mode == "SWAngle":
+            return dynamic_table_names()
+        if mode == "MID60":
+            return cp_family_names()
+        if mode == "FOLD":
+            return ep_family_names()
+        return []
+
+    def _sync_bank_to_mode(self):
+        """bank 不在当前模式候选集时重置为该组第一项，避免跨模式残留旧选择。
+
+        计算型名（CP/EP）与动态表名都按名称匹配候选集，不依赖 ALT_BANK_TO_ID
+        （它只收录动态表）；匹配不上才重置。
+        """
+        names = self._bank_candidates()
+        if not names:
+            return
+        current = str(self.bank.get() or "").strip()
+        if current in names:
+            return
+        for name in names:
+            if str(name).strip().upper() == current.upper():
+                return
+        self.bank.set(names[0])
 
     def _dtc_edges_for_preview(self) -> tuple[int, str]:
         """返回 (线协议边数编码, 说明)。6/18 为多边形，圆形编码为 1。"""
@@ -1048,20 +1086,28 @@ class SegmentEditor(ttk.Frame):
 
     def set_editable(self, editable):
         self.editable = bool(editable)
-
-        def walk(widget):
-            try:
-                if isinstance(widget, ttk.Entry):
-                    widget.configure(state="normal" if editable else "disabled")
-                elif isinstance(widget, ttk.Combobox):
-                    widget.configure(state="readonly" if editable else "disabled")
-                elif isinstance(widget, (ttk.Button, ttk.Checkbutton)):
-                    widget.configure(state="normal" if editable else "disabled")
-            except tk.TclError:
-                pass
-            for child in widget.winfo_children():
-                walk(child)
-        walk(self)
+        # 程序性启停控件不是用户编辑：ttk.Combobox 在 configure(state=...)
+        # 时会回写 textvariable，触发写 trace -> _notify_change -> 30 ms 后
+        # _emit_change -> 镜像 -> set_editable，形成自激回路（每轮都要遍历
+        # 整棵控件树，含级联子编辑器时足以把主线程占满）。这里屏蔽通知。
+        previous = getattr(self, "_importing_state", False)
+        self._importing_state = True
+        try:
+            def walk(widget):
+                try:
+                    if isinstance(widget, ttk.Entry):
+                        widget.configure(state="normal" if editable else "disabled")
+                    elif isinstance(widget, ttk.Combobox):
+                        widget.configure(state="readonly" if editable else "disabled")
+                    elif isinstance(widget, (ttk.Button, ttk.Checkbutton)):
+                        widget.configure(state="normal" if editable else "disabled")
+                except tk.TclError:
+                    pass
+                for child in widget.winfo_children():
+                    walk(child)
+            walk(self)
+        finally:
+            self._importing_state = previous
 
     def add_field(self, row, col, label, variable, kind="entry", values=None, width=16):
         ttk.Label(self.detail, text=label).grid(row=row, column=col * 2, sticky="w", padx=3, pady=3)
@@ -1103,9 +1149,12 @@ class SegmentEditor(ttk.Frame):
         return row + 1
 
     def _add_dtc_fields(self, row):
-        self.add_field(row, 0, "环宽来源", self.dtc_source, "combo",
-                       ["MODULATION", "FIXED_LOOP_WIDTH_MICROSECONDS"], 30)
-        self.add_field(row, 1, "基础环宽 μs", self.dtc_width_us)
+        # 环宽数值与音调只由「DTC 高级参数」页的环宽—频率曲线决定，
+        # 本页不展示环宽来源/固定环宽/幂律曲线等入口；
+        # 对应字段仍参与 DTCFG 协议回读与回写，保持原有串口布局兼容。
+        ttk.Label(self.detail, foreground="#1f5fa9", text=(
+            "环宽与音调已统一到「DTC 高级参数」页的环宽—频率曲线中调整（可自由设定频率上限并光滑插值）。"),
+            wraplength=900).grid(row=row, column=0, columnspan=4, sticky="w", padx=3, pady=2)
         row += 1
         self.add_field(row, 0, "环宽平滑", self.dtc_smoothing, "check")
         self.add_field(row, 1, "环宽低通", self.dtc_lowpass, "check")
@@ -1118,27 +1167,6 @@ class SegmentEditor(ttk.Frame):
         self.add_field(row, 1, "环宽低通时间 s", self.dtc_lowpass_s)
         row += 1
         self.add_field(row, 0, "环宽调度刷新 Hz（默认 4）", self.dtc_updates_per_second)
-        row += 1
-        self.add_field(row, 0, "频率环宽曲线", self.dtc_curve_enabled, "check")
-        row += 1
-        if self.dtc_curve_enabled.get():
-            self.add_field(row, 0, "频率曲线 Y1", self.dtc_curve_y1)
-            self.add_field(row, 1, "频率曲线 Y2", self.dtc_curve_y2)
-            row += 1
-            self.add_field(row, 0, "频率曲线指数", self.dtc_curve_exp)
-            row += 1
-        self.add_field(row, 0, "调制比幂函数曲线", self.dtc_mpow_enabled, "check")
-        row += 1
-        if self.dtc_mpow_enabled.get():
-            self.add_field(row, 0, "幂指数 A", self.dtc_mpow_a)
-            self.add_field(row, 1, "调制比 X1", self.dtc_mpow_x1)
-            row += 1
-            self.add_field(row, 0, "调制比 X2", self.dtc_mpow_x2)
-            self.add_field(row, 1, "输出 Y1", self.dtc_mpow_y1)
-            row += 1
-            self.add_field(row, 0, "输出 Y2", self.dtc_mpow_y2)
-            row += 1
-        self.add_field(row, 0, "预热环宽", self.dtc_prewarm, "check")
         row += 1
         self.add_field(row, 0, "几何模式", self.dtc_geometry_mode, "combo",
                        DTC_GEOMETRY_MODE_LABELS, 30)
@@ -1175,7 +1203,7 @@ class SegmentEditor(ttk.Frame):
         return {key: getattr(self, key) for key in DTC_DEFAULTS}
 
     def refresh_fields(self):
-        self._sync_bank_family()
+        self._sync_bank_to_mode()
         # 面板上的参数值只有两个来源：固件回读的 ASEG/DSEG 行，或用户手工输入。
         # 上位机不为任何模式预置默认值，切换模式也不改写已有数值（否则回读值
         # 会在一次 refresh 后被本地常量悄悄覆盖）。这里只做等效电压比与固件
@@ -1257,29 +1285,34 @@ class SegmentEditor(ttk.Frame):
             self.add_field(row, 0, "调制比模式", self.ratio_mode, "combo", list(RATIO_LABELS.keys()), 20)
             row += 1
             row = self._add_ratio_fields(row)
-        elif mode == "CHM":
-            family_cb = self.add_field(row, 0, "策略族（先选族）", self.chm_bank_family,
-                                       "combo", list(BANK_FAMILIES), 22)
-            family_cb.bind("<<ComboboxSelected>>", lambda _e: self._on_bank_family_changed())
-            row += 1
-            bank_cb = self.add_field(row, 0, "具体策略", self.bank, "combo", self._family_names(), 24)
-            # 切换具体策略会改变 CP/EP 身份，EP 专属参数要随之出现或消失。
+        elif mode == "SWAngle":
+            # 开关角调制只列设备已烧录的动态表；CP/EP 计算型策略由
+            # 中间60°/折角调制两个分组模式承担。
+            bank_cb = self.add_field(row, 0, "具体策略", self.bank,
+                                     "combo", dynamic_table_names(), 24)
             bank_cb.bind("<<ComboboxSelected>>", lambda _e: self._schedule_refresh())
             row += 1
-            if self._is_ep_bank():
-                # EDGE 只对 EP 有意义：CP 与查表策略没有这个可调量，非 EP 的
-                # 开关角频段不再显示本行，报文里也不追加 EDGE=。
-                self.add_field(row, 0, "EP 边缘角 EDGE（°，0～30）", self.chm_ep_edge_deg)
-                row += 1
-                ttk.Label(self.detail, text=(
-                    "EP 为解析式开关角策略，边缘角由固件按 EDGE 实时计算；"
-                    "EDGE=<deg> 作为可选字段附加在本 CHM 频段参数行末尾。"
-                    "CP 与查表策略不使用该参数，级联子策略暂不支持 EDGE。"),
-                    wraplength=900).grid(row=row, column=0, columnspan=4, sticky="w", padx=3, pady=2)
-                row += 1
             self.add_field(row, 0, "调制比模式", self.ratio_mode, "combo", list(RATIO_LABELS.keys()), 20)
             row += 1
             row = self._add_ratio_fields(row)
+        elif mode == "MID60":
+            bank_cb = self.add_field(row, 0, "具体策略", self.bank,
+                                     "combo", cp_family_names(), 24)
+            bank_cb.bind("<<ComboboxSelected>>", lambda _e: self._schedule_refresh())
+            row += 1
+            self.add_field(row, 0, "调制比模式", self.ratio_mode, "combo", list(RATIO_LABELS.keys()), 20)
+            row += 1
+            row = self._add_ratio_fields(row)
+        elif mode == "FOLD":
+            bank_cb = self.add_field(row, 0, "具体策略", self.bank,
+                                     "combo", ep_family_names(), 24)
+            bank_cb.bind("<<ComboboxSelected>>", lambda _e: self._schedule_refresh())
+            row += 1
+            self.add_field(row, 0, "调制比模式", self.ratio_mode, "combo", list(RATIO_LABELS.keys()), 20)
+            row += 1
+            row = self._add_ratio_fields(row)
+            self.add_field(row, 0, "EP 边缘角 EDGE(0~30°)", self.swa_ep_edge_deg)
+            row += 1
         elif mode == "DTC":
             self.add_field(row, 0, "调制比模式", self.ratio_mode, "combo", list(RATIO_LABELS.keys()), 20)
             row += 1
@@ -1287,8 +1320,8 @@ class SegmentEditor(ttk.Frame):
             row = self._add_dtc_fields(row)
         elif mode == "SQUARE":
             # 两个开关：载波来源（同步倍频 / 独立频率）与"拓扑 + 续流方式"。
-            # 后者三档：0/1 是 120° 浮空下的二极管续流与同步整流，2 换成
-            # 180° 三桥臂同时斩波（拓扑本身改变，不只是续流路径）。
+            # 后者三档：0/1 是 120° 浮空下的二极管续流与同步整流，2 为
+            # 180° 三桥臂同时斩波（拓扑本身改变，不仅是续流路径）。
             self.add_field(row, 0, "载波来源", self.square_chop, "combo",
                            list(SQUARE_CHOP_LABELS.keys()), 16)
             self.add_field(row, 1, "续流方式", self.square_pwm, "combo",
@@ -1380,21 +1413,22 @@ class SegmentEditor(ttk.Frame):
                  "hfi_enabled", "hfi_frequency", "hfi_amplitude", "hfi_harmonic_proportional",
                  "hfi_amplitude_proportional", "sync_ratio", "bank", "square_chop",
                  "square_pwm",
-                 *DTC_DEFAULTS.keys(), *CHM_DEFAULTS.keys())
+                 *DTC_DEFAULTS.keys(), *SWA_DEFAULTS.keys())
         state = {name: getattr(self, name).get() for name in names}
-        state["cascade_tiers"] = [x.export_state() for x in self.cascade_tiers]
+        # 级联子表只在 CASCADE 模式下是有效状态：其他模式残留的 cascade_tiers
+        # 会被镜像到减速侧后按模式重建为空，两侧状态永远不相等，30 ms 编辑事件
+        # 链因此无限自激并把主线程占满。非 CASCADE 一律导出空表。
+        state["cascade_tiers"] = ([x.export_state() for x in self.cascade_tiers]
+                                  if MODE_LABELS.get(self.mode_var.get()) == "CASCADE" else [])
         state[APK_EXT_KEY] = dict(self.extras)
         return state
 
     def import_state(self, state):
-        # 早期配置把 DTC 段写成「十八边形磁链滞环」；统一规范成 DTC 标签，
-        # 避免旧配置回退显示成异步调制。
+        # 兼容映射：配置中的「十八边形磁链滞环」标签规范为 DTC 标签。
         if state.get("mode_var") in ("十八边形磁链滞环（DTC）", "FOLDED18", "十八边形磁链滞环"):
             state = dict(state)
             state["mode_var"] = MODE_FROM_CODE["DTC"]
-        # 方波斩波曾经分三档（固定/自动/同步）；现在只有独立频率/同步倍频
-        # 两档，旧的“固定斩波”“自动斩波”统一折成独立频率，频率来源由
-        # carrier_mode 决定。
+        # “固定斩波”“自动斩波”折入独立频率，频率来源由 carrier_mode 决定。
         _old_chop = state.get("square_chop")
         if _old_chop in ("固定斩波（恒定频率）", "自动斩波（频率随基波变化）"):
             state = dict(state)
@@ -1402,21 +1436,41 @@ class SegmentEditor(ttk.Frame):
                 "FIXED" if _old_chop.startswith("固定") else "AUTO"]
             state["square_chop"] = SQUARE_CHOP_FROM_CODE["ASYNC"]
         elif _old_chop in ("同步斩波（每 60° 脉冲固定次数）", "异步斩波（恒定或随基波变化）"):
-            # 带括号后缀的旧标签：只改标签，参数原样保留。
+            # 带括号后缀的标签：只改标签，参数原样保留。
             state = dict(state)
             state["square_chop"] = SQUARE_CHOP_FROM_CODE[
                 "SYNC" if _old_chop.startswith("同步") else "ASYNC"]
         elif _old_chop in ("同步斩波", "异步斩波"):
-            # 上一版的两个标签：语义是载波来源，直接映射到新标签。
+            # 无括号后缀的两个标签：语义是载波来源，直接映射到载波来源选项。
             state = dict(state)
             state["square_chop"] = SQUARE_CHOP_FROM_CODE[
                 "SYNC" if _old_chop.startswith("同步") else "ASYNC"]
+        _old_carrier = state.get("carrier_mode")
+        if _old_carrier in ("固定载波（FIXED）", "自动载波（AUTO）"):
+            # 带括号后缀的标签：只改标签，参数原样保留。
+            state = dict(state)
+            state["carrier_mode"] = CARRIER_FROM_CODE[
+                "FIXED" if _old_carrier.startswith("固定") else "AUTO"]
+        _old_ratio = state.get("ratio_mode")
+        if _old_ratio in ("固定调制比（FIXED）", "自动调制比（AUTO）"):
+            # 带括号后缀的标签：只改标签，参数原样保留。
+            state = dict(state)
+            state["ratio_mode"] = RATIO_FROM_CODE[
+                "FIXED" if _old_ratio.startswith("固定") else "AUTO"]
+        _old_pwm = state.get("square_pwm")
+        if _old_pwm in ("二极管续流（120°，回流常通）", "同步整流（120°，回流斩波）",
+                        "三相同时斩波（180°）"):
+            # 带括号后缀的标签：只改标签，参数原样保留。
+            state = dict(state)
+            state["square_pwm"] = SQUARE_PWM_FROM_CODE[
+                "DIODE" if _old_pwm.startswith("二极管") else
+                "SYNC_RECT" if _old_pwm.startswith("同步") else "THREE_PHASE"]
         if "square_pwm" not in state:
-            # 新增的续流开关：旧状态一律按 120° 浮空 + 二极管续流的经典形态。
+            # 缺省续流形态：120° 浮空 + 二极管续流。
             state = dict(state)
             state["square_pwm"] = SQUARE_PWM_FROM_CODE[SQUARE_PWM_DEFAULT]
         self.extras = dict(state.get(APK_EXT_KEY) or {})
-        tiers_state = state.get("cascade_tiers", [])
+        tiers_state = list(state.get("cascade_tiers", []) or [])
         self._importing_state = True
         try:
             for name, value in state.items():
@@ -1426,6 +1480,9 @@ class SegmentEditor(ttk.Frame):
                     getattr(self, name).set(value)
         finally:
             self._importing_state = False
+        if MODE_LABELS.get(self.mode_var.get(), "ASYNC") != "CASCADE":
+            # 只有 CASCADE 才保留级联子表，与 export_state 的规范化口径一致。
+            tiers_state = []
         for tier in self.cascade_tiers:
             try:
                 tier.destroy()
@@ -1437,16 +1494,15 @@ class SegmentEditor(ttk.Frame):
         # 把它当成上一个模式的数值再换算一次。
         _mode = MODE_LABELS.get(self.mode_var.get(), "ASYNC")
         self._ratio_limit_ctx = (_mode, self.waveform.get() if _mode in ("ASYNC", "SYNC") else "")
-        self._sync_bank_family()
+        self._sync_bank_to_mode()
         self._schedule_refresh()
         self._notify_change()
 
     def _append_square_chop(self, parts):
         """方波斩波块：SYNC,<N> 或 ASYNC[,<start>,<end>,<exp>]。
 
-        SYNC 的 N 是每电周期的斩波脉冲数，与同步调制的载波比同口径，纯六步
-        就是 SYNC,60。ASYNC 直接给斩波频率（Hz×10）：恒定形式只有一个值，
-        随基波变化时给起止频率与指数，与异步载波的字段口径完全一致。
+        SYNC 的 N 为每 60° 步的脉冲数，斩波频率为 6N 乘基波频率，纯六步为 SYNC,1。
+        ASYNC 以斩波频率为准（Hz×10）：恒定形式给单一频率，随基波变化时给起止频率与指数。
         返回实际使用的斩波方式代码，供调用方决定是否追加随机块。
         """
         chop = SQUARE_CHOP_LABELS.get(self.square_chop.get(), "SYNC")
@@ -1477,7 +1533,6 @@ class SegmentEditor(ttk.Frame):
     def _append_ratio(self, parts):
         # 行末的 ratio 字段是调制比上限：固件在 Modifiy_ApplyOutputScale /
         # ApplyRatioMultiplier 的末端对它钳位，方波以外的所有模式都生效。
-        # 旧版本这里写死通信上限，导致界面上的值改了也不下发。
         mode = MODE_LABELS.get(self.mode_var.get(), "ASYNC")
         wf = self.waveform.get() if mode in ("ASYNC", "SYNC") else ""
         # 界面上限用等效电压比，固件钳位收的是原始 m：THI 需按波形增益折算。
@@ -1507,6 +1562,9 @@ class SegmentEditor(ttk.Frame):
         if tag not in ("SEG", "ASEG", "DSEG"):
             raise ValueError("未知参数表类型")
         mode = MODE_LABELS[self.mode_var.get()]
+        # 中间60°/折角调制是 UI 分组令牌：固件侧没有独立模式，下发统一
+        # 映射为开关角调制，具体 CP/EP 型号由 bank 字段携带。
+        wire_mode = "SWAngle" if mode in ("MID60", "FOLD") else mode
         fs = scaled(self.freq_start.get(), FREQ_SCALE, "频段起点")
         fe = scaled(self.freq_end.get(), FREQ_SCALE, "频段终点")
         if fs < 0 or fe <= fs or fe > FREQ_MAX_X10:
@@ -1515,7 +1573,7 @@ class SegmentEditor(ttk.Frame):
             # 44.1 kHz 控制节拍下 18 条边按每边 6 拍算可撑到 408 Hz；再高会退化到
             # 六边形（每半周 3 脉冲）。固件 DTC_MAX_FREQUENCY_X10 与之同值。
             raise ValueError("DTC 基波频率上限为 400 Hz（44.1 kHz 控制节拍下 18 边几何的上限）")
-        parts = [tag, str(self.index), mode, str(fs), str(fe)]
+        parts = [tag, str(self.index), wire_mode, str(fs), str(fe)]
         if mode == "ASYNC":
             cm = CARRIER_LABELS[self.carrier_mode.get()]
             parts.append(cm)
@@ -1531,7 +1589,7 @@ class SegmentEditor(ttk.Frame):
                 if not (1 <= a <= CARRIER_MAX_X10 and 1 <= b <= CARRIER_MAX_X10 and 1 <= e <= 100000):
                     raise ValueError("自动载波参数超出范围（载波 0.1～100000 Hz）")
                 parts += [str(a), str(b), str(e)]
-            parts.append(str(WAVEFORM_TO_ID[self.waveform.get()]))
+            parts.append(WAVEFORM_TO_WIRE[self.waveform.get()])
             self._append_ratio(parts)
             parts.append("1" if self.random_enabled.get() else "0")
             if self.random_enabled.get():
@@ -1544,15 +1602,15 @@ class SegmentEditor(ttk.Frame):
             sync = int(self.sync_ratio.get())
             if not 2 <= sync <= 65535:
                 raise ValueError("同步载波比必须在 2～65535")
-            parts += [str(sync), str(WAVEFORM_TO_ID[self.waveform.get()])]
+            parts += [str(sync), WAVEFORM_TO_WIRE[self.waveform.get()]]
             self._append_ratio(parts)
-        elif mode == "CHM":
-            bank_id = ALT_BANK_TO_ID.get(self.bank.get(), 65535)
-            parts.append(str(bank_id))
+        elif wire_mode == "SWAngle":
+            bank_wire = bank_wire_name_for_display(self.bank.get())
+            parts.append(bank_wire)
             self._append_ratio(parts)
             # EDGE 是 EP 专属可选字段：固件行没回读该字段时保持未读取，
-            # 下发时不附加，固件按旧布局解析，不用本机默认值替代。
-            edge_text = str(self.chm_ep_edge_deg.get()).strip()
+            # 下发时不附加，由固件按现有配置解析，不用本机默认值替代。
+            edge_text = str(self.swa_ep_edge_deg.get()).strip()
             if self._is_ep_bank() and edge_text:
                 try:
                     edge = int(round(float(edge_text)))
@@ -1573,7 +1631,7 @@ class SegmentEditor(ttk.Frame):
             parts += _dtc_protocol_fields(self._dtc_values())
         elif mode == "SQUARE":
             # 续流方式是紧跟模式名的纯数字字段，取值与 VESC pwm_mode 一致。
-            parts.append(str(SQUARE_PWM_LABELS.get(self.square_pwm.get(), SQUARE_PWM_DEFAULT)))
+            parts.append(SQUARE_PWM_LABELS.get(self.square_pwm.get(), SQUARE_PWM_DEFAULT))
             chop = self._append_square_chop(parts)
             self._append_ratio(parts)
             if chop == "ASYNC":
@@ -1606,7 +1664,7 @@ class SegmentEditor(ttk.Frame):
         t = line.strip().split(",")
         if len(t) < 5 or t[0] not in ("ASEG", "DSEG", "SEG") or int(t[1]) != self.index:
             raise ValueError(f"无法解析频段数据：{line}")
-        mode = t[2]
+        mode = normalize_mode_token(t[2])
         self.mode_var.set(MODE_FROM_CODE[mode])
         self.freq_start.set(unscale(t[3], FREQ_SCALE))
         self.freq_end.set(unscale(t[4], FREQ_SCALE))
@@ -1623,7 +1681,7 @@ class SegmentEditor(ttk.Frame):
                 self.carrier_end.set(unscale(t[pos + 1], FREQ_SCALE))
                 self.carrier_exp.set(unscale(t[pos + 2], EXP_SCALE))
                 pos += 3
-            self.waveform.set(WAVEFORM_FROM_ID[int(t[pos])])
+            self.waveform.set(WAVEFORM_FROM_WIRE.get(t[pos], WAVEFORMS[0]))
             pos += 1
             pos = self._load_ratio(t, pos)
             enabled = int(t[pos])
@@ -1635,11 +1693,24 @@ class SegmentEditor(ttk.Frame):
                 pos += 2
         elif mode == "SYNC":
             self.sync_ratio.set(t[pos])
-            self.waveform.set(WAVEFORM_FROM_ID[int(t[pos + 1])])
+            self.waveform.set(WAVEFORM_FROM_WIRE.get(t[pos + 1], WAVEFORMS[0]))
             pos += 2
             pos = self._load_ratio(t, pos)
-        elif mode == "CHM":
-            self.bank.set(ALT_BANK_FROM_ID.get(int(t[pos]), ALT_BANKS[0] if ALT_BANKS else ""))
+        elif mode == "SWAngle":
+            bank_wire = t[pos]
+            bank_id = bank_id_for_wire_name(bank_wire)
+            bank_name = bank_wire if bank_wire != "AUTO" else ""
+            # 回读时按 bank 反推 UI 分组：CP 计算型 → 中间60°调制，
+            # EP 计算型 → 折角调制，动态表 → 开关角调制。
+            if is_cp_bank_id(bank_id):
+                self.mode_var.set(MODE_FROM_CODE["MID60"])
+                bank_name = bank_name or computed_bank_name(bank_id) or ""
+            elif is_ep_bank_id(bank_id):
+                self.mode_var.set(MODE_FROM_CODE["FOLD"])
+                bank_name = bank_name or computed_bank_name(bank_id) or ""
+            else:
+                self.mode_var.set(MODE_FROM_CODE["SWAngle"])
+            self.bank.set(bank_name or (ALT_BANKS[0] if ALT_BANKS else ""))
             pos += 1
             pos = self._load_ratio(t, pos)
             if pos < len(t) and t[pos].startswith("EDGE="):
@@ -1649,25 +1720,20 @@ class SegmentEditor(ttk.Frame):
                     raise ValueError("EP 边缘角 EDGE 字段无效") from exc
                 if not 0 <= edge <= 30:
                     raise ValueError("EP 边缘角 EDGE 必须为 0～30°")
-                self.chm_ep_edge_deg.set(str(edge))
+                self.swa_ep_edge_deg.set(str(edge))
                 pos += 1
-            self._sync_bank_family()
+            self._sync_bank_to_mode()
         elif mode == "CASCADE":
             pos = self._load_ratio(t, pos)
         elif mode == "DTC":
             pos = self._load_ratio(t, pos)
             pos = _load_dtc_protocol_fields(t, pos, self._dtc_values())
         elif mode == "SQUARE":
-            def _num(token):
-                return token.lstrip("+-").isdigit()
-
-            # 紧跟模式名的是拓扑/续流方式（0 = 120° 二极管续流、1 = 120°
-            # 同步整流、2 = 180° 三桥臂斩波）。旧行没有这个字段，按 0 处理；
-            # 它与以字母开头的载波块（ASYNC/SYNC）和调制比块（FIXED/AUTO）
-            # 不会混淆，因为固件只在这个位置允许纯数字。
-            if pos < len(t) and _num(t[pos]):
-                code = int(t[pos])
-                self.square_pwm.set(SQUARE_PWM_FROM_CODE.get(code, SQUARE_PWM_DEFAULT))
+            # 紧跟模式名的是续流方式名（DIODE/SYNC_RECT/THREE_PHASE）。
+            # 行中没有这个字段时按默认续流处理；名字以字母开头，
+            # 与载波块（ASYNC/SYNC）和调制比块（FIXED/AUTO）可按首字母区分。
+            if pos < len(t) and t[pos] in SQUARE_PWM_FROM_CODE:
+                self.square_pwm.set(SQUARE_PWM_FROM_CODE[t[pos]])
                 pos += 1
             else:
                 self.square_pwm.set(SQUARE_PWM_FROM_CODE[SQUARE_PWM_DEFAULT])
@@ -1682,7 +1748,7 @@ class SegmentEditor(ttk.Frame):
                 self.carrier_start.set(hz)
                 self.carrier_end.set(hz)
                 pos += 1
-                if pos < len(t) and _num(t[pos]):
+                if pos < len(t) and t[pos].lstrip("+-").isdigit():
                     self.carrier_mode.set(CARRIER_FROM_CODE["AUTO"])
                     self.carrier_end.set(unscale(t[pos], FREQ_SCALE))
                     self.carrier_exp.set(unscale(t[pos + 1], EXP_SCALE))
@@ -1708,7 +1774,7 @@ class SegmentEditor(ttk.Frame):
                 pos += 1
                 pos = self._load_ratio(t, pos)
             else:
-                # 旧行：没有斩波块，只有调制比块或直接是 HFI。等价于纯六步，
+                # 没有斩波块、只有调制比块或直接是 HFI 的行，等价于纯六步，
                 # 即 SYNC,1（每步 1 个脉冲）。
                 self.square_chop.set(SQUARE_CHOP_FROM_CODE["SYNC"])
                 self.sync_ratio.set(str(SQUARE_SIXSTEP_PULSES_PER_STEP))
@@ -1760,8 +1826,6 @@ class SegmentEditor(ttk.Frame):
         return pos + 1
 
 
-MODE_NAMES = {"ASYNC": "异步", "SYNC": "同步", "CHM": "开关角", "SQUARE": "方波", "DTC": "磁链滞环"}
-MODE_COLORS = {"ASYNC": "#1769aa", "SYNC": "#16835b", "CHM": "#b06b00", "SQUARE": "#7b4bb7", "DTC": "#b42318"}
 
 
 def _editor_mode(editor: SegmentEditor) -> str:
@@ -1799,7 +1863,7 @@ def _segment_ratio(editor: SegmentEditor, freq: float) -> float:
         t = 0.0 if fe <= fs else (freq - fs) / (fe - fs)
         value = _curve_value(float(editor.ratio_start.get()), float(editor.ratio_end.get()),
                              float(editor.ratio_exp.get()), t)
-    # No SPWM/SVPWM/DPWM operating m ceiling: permit overmodulation.
+    # SPWM/SVPWM/DPWM 不设置工作 m 上限，允许过调制。
     return max(0.0, value + float(editor.compensation.get()))
 
 
@@ -1818,9 +1882,9 @@ def _segment_carrier(editor: SegmentEditor, freq: float) -> tuple[float, str]:
         return fc, mode
     if mode == "SYNC":
         return freq * float(editor.sync_ratio.get()), mode
-    if mode == "CHM":
+    if mode == "SWAngle":
         bank_id = ALT_BANK_TO_ID.get(editor.bank.get(), 65535)
-        return chm_equivalent_switching_hz(freq, bank_id), mode
+        return swa_equivalent_switching_hz(freq, bank_id), mode
     if mode == "SQUARE":
         if SQUARE_CHOP_LABELS.get(editor.square_chop.get(), "SYNC") == "ASYNC":
             if CARRIER_LABELS.get(editor.carrier_mode.get()) == "FIXED":
@@ -1851,9 +1915,9 @@ def _cascade_carrier(editor: SegmentEditor, freq: float) -> tuple[float, str]:
                 return fc, mode
             if mode == "SYNC":
                 return freq * float(tier.sync_ratio.get()), mode
-            if mode == "CHM":
+            if mode == "SWAngle":
                 bank_id = BANK_TO_ID.get(tier.bank.get(), 65535)
-                return chm_equivalent_switching_hz(freq, bank_id), mode
+                return swa_equivalent_switching_hz(freq, bank_id), mode
             return freq, mode
     return _segment_carrier_for_cascade_fallback(editor, freq)
 
@@ -1865,9 +1929,9 @@ def _segment_carrier_for_cascade_fallback(editor, freq):
     mode = MODE_LABELS.get(tier.mode_var.get(), "ASYNC")
     if mode == "SYNC":
         return freq * float(tier.sync_ratio.get()), mode
-    if mode == "CHM":
+    if mode == "SWAngle":
         bank_id = BANK_TO_ID.get(tier.bank.get(), 65535)
-        return chm_equivalent_switching_hz(freq, bank_id), mode
+        return swa_equivalent_switching_hz(freq, bank_id), mode
     if mode == "ASYNC":
         cm = CARRIER_LABELS.get(tier.carrier_mode.get(), "FIXED")
         return (float(tier.carrier_fixed.get()) if cm == "FIXED" else
@@ -1975,7 +2039,7 @@ class StrategyPlotFrame(ttk.Frame):
                     c.create_line(*points, fill=MODE_COLORS[mode], width=2)
             bx = self._x(fs, max_freq, left, right)
             c.create_line(bx, top, bx, bottom, fill="#929292", dash=(3, 4))
-            if mode == "CHM":
+            if mode == "SWAngle":
                 c.create_text((self._x(fs, max_freq, left, right) + self._x(fe, max_freq, left, right)) / 2,
                               top + 10, text=f"N={int(vals[0])}", fill=MODE_COLORS[mode])
             elif mode == "SQUARE":
@@ -2021,7 +2085,7 @@ class StrategyPlotFrame(ttk.Frame):
         left, right, top, bottom = 58, w - 20, 20, h - 32
         max_freq = max(row[4] for row in rows)
         max_ratio = max(1.0, max(max(row[6]) for row in rows))
-        # Autoscale the preview so overmodulation remains visible above m=1.0.
+        # 预览自动缩放，使 m=1.0 以上的过调制仍可见。
         y_max = max(0.25, (int(max_ratio * 4 + 0.999) / 4.0))
         for i in range(6):
             val = y_max * i / 5.0
@@ -2052,26 +2116,23 @@ class StrategyPlotFrame(ttk.Frame):
         c.create_text((left + right) / 2, h - 4, text="基波频率 (Hz)", anchor="s", fill="#333")
 
 
-# === APK schedule JSON interop =============================================
-# The Android app persists its modulation schedule as
-#   {"id", "name", "accelSchedule": {"bands": [...]}, "decelSchedule": {...}}
-# where every band is anchored by startHz and the next band's startHz is its
-# end. The helpers below translate that structure to/from the SegmentEditor
-# state dictionaries. DTC transition defaults follow the firmware defaults:
-# fixed 0.5 us loop width, 0.3 s low-pass, 0.1 s MODULATION delay, sample-hold
-# and 4 loop-width updates per second.
+# APK 调度 JSON 互操作
+# Android 应用以 {"id","name","accelSchedule":{"bands":[...]},"decelSchedule":{...}} 保存调制调度，
+# 每段以 startHz 锚定，下一段 startHz 即本段终点。以下辅助函数在该结构与
+# SegmentEditor 状态字典之间转换。DTC 过渡默认值与固件一致：固定 0.5 us 环宽、
+# 0.3 s 低通、0.1 s MODULATION 延迟、采样保持、每秒 4 次环宽更新。
 import uuid
 
 APK_KIND_TO_MODE = {
     "异步SPWM": "ASYNC", "异步调制": "ASYNC", "异步": "ASYNC",
     "同步SPWM": "SYNC", "同步调制": "SYNC", "同步": "SYNC",
-    "CHM": "CHM", "开关角调制": "CHM", "SHE": "CHM",
+    "CHM": "SWAngle", "开关角调制": "SWAngle", "SHE": "SWAngle",
     "1分频": "SQUARE", "方波": "SQUARE", "方波调制": "SQUARE",
     "自定义级联": "CASCADE", "级联": "CASCADE",
     "DTC": "DTC", "磁链滞环（DTC）": "DTC", "磁链滞环": "DTC",
 }
 APK_MODE_TO_KIND = {
-    "ASYNC": "异步SPWM", "SYNC": "同步SPWM", "CHM": "CHM",
+    "ASYNC": "异步SPWM", "SYNC": "同步SPWM", "SWAngle": "CHM",
     "SQUARE": "1分频", "CASCADE": "自定义级联", "DTC": "DTC",
 }
 APK_WAVEFORM_TO_NAME = {
@@ -2084,9 +2145,8 @@ APK_WAVEFORM_TO_NAME = {
     "DPWM3": "DPWM3",
 }
 APK_NAME_TO_WAVEFORM = {name: key for key, name in APK_WAVEFORM_TO_NAME.items()}
-# The APK schedule is open-ended: the last band has no stored end frequency.
-# 400 Hz is the firmware's DTC ceiling (18 edges x 6 ticks at 44.1 kHz) and the
-# safest general default for the last band.
+# APK 调度开放末端，最后一段不保存终止频率。400 Hz 为固件 DTC 上限
+# （18 边沿 × 6 拍 @ 44.1 kHz），也是最后一段最稳妥的默认值。
 APK_LAST_BAND_END_HZ = 400.0
 APK_CHM_MODULATION_LIMIT = 1.246
 
@@ -2118,10 +2178,9 @@ def _apk_bank_for_pulse(pulse, alt_index=0):
         pulse = 0
     if pulse <= 0:
         return ALT_BANK_AUTO
-    # poly_model's a_num counts switching angles per 90 deg; the APK stores the
-    # pulse number, which is 2*a_num+1 (L2Chm9Alt1 -> a_num=4 -> pulse 9).
-    # CP/EP banks are computed at runtime and have a_num=0, so they never match.
-    candidates = sorted(int(b) for b, p in CHM_PULSES.items()
+    # poly_model 的 a_num 为每 90 度开关角数，APK 存储脉冲数 2*a_num+1
+    # （L2Chm9Alt1：a_num=4 → 脉冲 9）。CP/EP bank 运行时计算，a_num=0，不匹配。
+    candidates = sorted(int(b) for b, p in SWA_PULSES.items()
                         if int(b) < COMPUTED_BANK_BASE and 2 * int(p) + 1 == pulse)
     if not candidates:
         return ALT_BANK_AUTO
@@ -2129,15 +2188,14 @@ def _apk_bank_for_pulse(pulse, alt_index=0):
     return BANK_FROM_ID.get(chosen, ALT_BANK_AUTO)
 
 
-# --- APK JSON extension: fields the APK schema cannot express ---------------
-# Everything lives in one per-band object so a strict APK reader ignores it and
-# a C8T6 round trip is lossless. APK-native keys are never renamed.
+# APK JSON 扩展：APK 结构无法表达的字段，全部放在同一段对象内，
+# 使严格 APK 读取器忽略它而 C8T6 往返无损；APK 原生键名不变。
 APK_EXT_KEY = "c8t6Ext"
 APK_EXT_STATE_FIELDS = (
     "compensation",
     "hfi_frequency", "hfi_amplitude",
     "hfi_harmonic_proportional", "hfi_amplitude_proportional",
-    "chm_ep_edge_deg",
+    "swa_ep_edge_deg",
     "dtc_source", "dtc_width_us", "dtc_smoothing", "dtc_lowpass",
     "dtc_sample_hold", "dtc_delay_mode", "dtc_delay_s",
     "dtc_mpow_enabled", "dtc_mpow_a", "dtc_mpow_x1", "dtc_mpow_x2",
@@ -2146,7 +2204,7 @@ APK_EXT_STATE_FIELDS = (
     "dtc_ratio_limit_1f", "dtc_flux_track_limit",
     "dtc_lowpass_s", "dtc_updates_per_second", "dtc_geometry_mode",
 )
-# APK-native fields with no editor widget: keep the source value verbatim.
+# APK 原生但无编辑器控件的字段：原样保留源值。
 APK_EXT_PASSTHROUGH_FIELDS = (
     "spwmInvertCarrier", "sheBase", "chm5Alt3LowModulationOffset",
     "chmModulationLimit",
@@ -2177,8 +2235,7 @@ def _apk_ext(source, outgoing=False):
                 ext[key] = source[key]
         if "id" in source and "bandId" not in ext:
             ext["bandId"] = source["id"]
-        # Keep the exact waveform encoding. "THI"+false and "SPWM"+false both
-        # look like plain SPWM to the editor, but APK distinguishes them.
+        # 保留原波形编码。编辑器中 "THI"+false 与 "SPWM"+false 均视为普通 SPWM，APK 区分二者。
         ext.setdefault("spwmRaw", [
             str(source.get("spwmReferenceSelection", "SPWM")),
             bool(source.get("spwmEnableTHI", False)),
@@ -2195,7 +2252,7 @@ def _apk_pulse_for_bank(name):
     bank_id = BANK_TO_ID.get(str(name))
     if bank_id is None or int(bank_id) >= COMPUTED_BANK_BASE:
         return 0
-    a_num = int(CHM_PULSES.get(bank_id, 0) or 0)
+    a_num = int(SWA_PULSES.get(bank_id, 0) or 0)
     return 2 * a_num + 1 if a_num > 0 else 0
 
 
@@ -2205,16 +2262,16 @@ def _apk_carrier_fields(band):
     y2 = _apk_num(band, "asyncCarrierPowY2", carrier)
     a = _apk_num(band, "asyncCarrierPowA", 1.0)
     if _apk_bool(band, "useAsyncCarrierPow") and y1 > 0 and y2 > 0:
-        return ("自动载波（AUTO）", _apk_fmt(carrier), _apk_fmt(y1),
+        return ("自动载波", _apk_fmt(carrier), _apk_fmt(y1),
                 _apk_fmt(y2), _apk_fmt(a))
-    return ("固定载波（FIXED）", _apk_fmt(carrier), _apk_fmt(carrier),
+    return ("固定载波", _apk_fmt(carrier), _apk_fmt(carrier),
             _apk_fmt(carrier), "1")
 
 
 def _apk_waveform_name(band):
     ref = str(band.get("spwmReferenceSelection", "SPWM")).upper()
     if ref == "THI":
-        # spwmEnableTHI is the actual switch: THI stored but disabled is plain SPWM.
+        # spwmEnableTHI 为实际开关：THI 已保存但关闭时即普通 SPWM。
         return (APK_WAVEFORM_TO_NAME["THI"] if _apk_bool(band, "spwmEnableTHI")
                 else WAVEFORMS[0])
     return APK_WAVEFORM_TO_NAME.get(ref, WAVEFORMS[0])
@@ -2226,14 +2283,14 @@ def _apk_ratio_fields(band):
     y2 = _apk_num(band, "modIndexCurveY2", 1.5)
     a = _apk_num(band, "modIndexCurveA", 1.0)
     if mode == 2:
-        return ("固定调制比（FIXED）", _apk_fmt(y1), _apk_fmt(y1),
+        return (RATIO_FROM_CODE["FIXED"], _apk_fmt(y1), _apk_fmt(y1),
                 _apk_fmt(y1), "1")
-    return ("自动调制比（AUTO）", "0", _apk_fmt(y1), _apk_fmt(y2), _apk_fmt(a))
+    return (RATIO_FROM_CODE["AUTO"], "0", _apk_fmt(y1), _apk_fmt(y2), _apk_fmt(a))
 
 
 def _apk_random_fields(band):
     enabled = _apk_bool(band, "useRandomCarrier")
-    # Bands store bandRandomCarrier*, cascade steps store stepRandomCarrier*.
+    # 段保存 bandRandomCarrier*，级联步保存 stepRandomCarrier*。
     amp = _apk_num(band, "bandRandomCarrierRange",
                    _apk_num(band, "stepRandomCarrierRange", 100.0))
     interval_s = _apk_num(band, "bandRandomCarrierInterval",
@@ -2269,7 +2326,7 @@ def _apk_cascade_tiers(band):
             "waveform": _apk_waveform_name(step),
             "sync_ratio": str(max(2, int(_apk_num(step, "syncDivider", 15)))),
             "bank": bank,
-            "chm_bank_family": BANK_FAMILY_LOOKUP,
+            "swa_bank_family": BANK_FAMILY_CSV,
             "random_enabled": renabled,
             "random_range": rrange, "random_interval": rinterval,
             "hfi_enabled": _apk_bool(step, "enableHighFrequencyInjection"),
@@ -2298,7 +2355,7 @@ def apk_band_to_state(band, freq_start, freq_end):
     apk_limit = (_apk_num(band, "modulationIndexLimit", 0.0)
                  or _apk_num(band, "chmModulationLimit", 0.0))
     state = {key: value for key, value in DTC_DEFAULTS.items()}
-    state.update({key: value for key, value in CHM_DEFAULTS.items()})
+    state.update({key: value for key, value in SWA_DEFAULTS.items()})
     state.update({
         "mode_var": MODE_FROM_CODE[mode],
         "freq_start": _apk_fmt(freq_start),
@@ -2328,8 +2385,8 @@ def apk_band_to_state(band, freq_start, freq_end):
         "dtc_curve_exp": _apk_fmt(_apk_num(band, "dtcLoopWidthPowA", 1.0)),
         "cascade_tiers": _apk_cascade_tiers(band),
     })
-    # The extension object wins over APK-derived defaults for every field the
-    # APK schema cannot express (CP/EP identity, EDGE, DTC scheduler, HFI ...).
+    # 对 APK 结构无法表达的字段（CP/EP 标识、EDGE、DTC 调度、HFI 等），
+    # 扩展对象优先于 APK 推导默认值。
     for key in APK_EXT_STATE_FIELDS:
         if key in ext:
             state[key] = ext[key]
@@ -2377,8 +2434,8 @@ def apk_json_to_editor_states(payload, last_end_hz=APK_LAST_BAND_END_HZ):
 def _apk_band_from_state(state, index=0):
     """Convert one SegmentEditor state to an APK-schema band."""
     mode = MODE_LABELS.get(str(state.get("mode_var", "异步调制")), "ASYNC")
-    cmode = CARRIER_LABELS.get(str(state.get("carrier_mode", "固定载波（FIXED）")), "FIXED")
-    rmode = RATIO_LABELS.get(str(state.get("ratio_mode", "自动调制比（AUTO）")), "AUTO")
+    cmode = CARRIER_LABELS.get(str(state.get("carrier_mode", "固定载波")), "FIXED")
+    rmode = RATIO_LABELS.get(str(state.get("ratio_mode", RATIO_FROM_CODE["AUTO"])), "AUTO")
     waveform = str(state.get("waveform", WAVEFORMS[0]))
     ref = APK_NAME_TO_WAVEFORM.get(waveform, "SPWM")
     ext = _apk_ext(state, outgoing=True)
@@ -2387,12 +2444,11 @@ def _apk_band_from_state(state, index=0):
     pulse = _apk_pulse_for_bank(bank)
     alt_index = 0
     if pulse > 0:
-        same_pulse = sorted(int(b) for b, p in CHM_PULSES.items()
+        same_pulse = sorted(int(b) for b, p in SWA_PULSES.items()
                             if int(b) < COMPUTED_BANK_BASE and 2 * int(p) + 1 == pulse)
         if bank_id in same_pulse:
             alt_index = same_pulse.index(int(bank_id))
-    # If the bank was not changed, keep the exact source pulse/alt so tables
-    # this catalog does not ship (e.g. 11-pulse) still survive the round trip.
+    # bank 未变化时保留源 pulse/alt，使本目录未附带的开关角表（如 11 脉冲）仍能无损往返。
     try:
         raw_pulse = int(ext["chmPulse"])
         raw_alt = int(ext.get("chmAltIndex", 0))
@@ -2464,8 +2520,7 @@ def _apk_band_from_state(state, index=0):
         "modIndexCurveA": ma,
         "cascadeSteps": [],
     }
-    # Some APK builds carry the carrier-curve X axis on bands as well; only
-    # echo it when the source had it, to keep the band layout APK-native.
+    # 部分 APK 版本在段上也携带载频曲线 X 轴；仅当源数据存在时才回显，保持 APK 原生段布局。
     for key in ("asyncCarrierPowX1", "asyncCarrierPowX2", "asyncCarrierPowXAxis"):
         if key in ext:
             band[key] = ext[key]
@@ -2481,7 +2536,7 @@ def _apk_step_from_tier(tier):
     mode = MODE_LABELS.get(str(tier.get("mode_var", "异步调制")), "ASYNC")
     if mode == "CASCADE":
         mode = "ASYNC"
-    cmode = CARRIER_LABELS.get(str(tier.get("carrier_mode", "固定载波（FIXED）")), "FIXED")
+    cmode = CARRIER_LABELS.get(str(tier.get("carrier_mode", "固定载波")), "FIXED")
     carrier_fixed = _apk_num(tier, "carrier_fixed", 500.0)
     if cmode == "AUTO":
         use_pow = True
@@ -2500,7 +2555,7 @@ def _apk_step_from_tier(tier):
     pulse = _apk_pulse_for_bank(bank)
     alt_index = 0
     if pulse > 0:
-        same_pulse = sorted(int(b) for b, p in CHM_PULSES.items()
+        same_pulse = sorted(int(b) for b, p in SWA_PULSES.items()
                             if int(b) < COMPUTED_BANK_BASE and 2 * int(p) + 1 == pulse)
         if bank_id in same_pulse:
             alt_index = same_pulse.index(int(bank_id))

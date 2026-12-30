@@ -1,6 +1,4 @@
-// J-Link Commander script: STM32F103C8 (c8t6) 烧录
-// 用法: JLink.exe -CommanderScript .vscode\jlink_program.jlink
-// 工作目录必须为工程根目录（build/Debug/c8t6_vvvf.hex 相对路径）
+// J-Link 烧录：App 镜像已内嵌 bootloader（0x08000000），单文件即完整固件。
 EoE 1
 si SWD
 speed 4000

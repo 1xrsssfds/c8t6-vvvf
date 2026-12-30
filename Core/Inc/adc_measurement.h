@@ -4,201 +4,126 @@
 #include <stdint.h>
 #include <stdbool.h>
 
-/* ---------------------------------------------------------------------------
- * Sensor scaling - the single configuration point for both analog front ends
- *
- * These are physical descriptions of the board, not pre-folded conversion
- * constants. Both helpers (ADC_BusMillivolt / ADC_CurrentMilliamp) derive their
- * arithmetic from the values below, so retargeting the firmware to different
- * hardware means editing only this block.
- *
- * DC bus: a resistive divider from the rail to the ADC pin.
- *     Vadc = Vbus * Rbottom / (Rtop + Rbottom)
- *
- * Phase current: a low-side shunt followed by a fixed-gain amplifier.
- *     Vadc = Iphase * Rshunt * gain
- * ------------------------------------------------------------------------- */
+/* 模拟前端物理参数，ADC_BusMillivolt 与 ADC_CurrentMilliamp 据此换算：
+ * 母线：Vadc = Vbus * Rbottom / (Rtop + Rbottom)
+ * 相电流：Vadc = Iphase * Rshunt * gain */
 
-/* ADC reference and resolution (12-bit, right aligned, VDDA = VREF+). */
+/* ADC 参考电压 3300 mV，12 位右对齐，VDDA = VREF+ */
 #define ADC_VREF_MV                    3300UL
 #define ADC_FULL_SCALE                 4095UL
 
-/* DC bus divider: Rtop from the rail down to the tap, Rbottom from the tap to
-   ground. Current board: 596 kOhm / 2 kOhm, i.e. a 299:1 divider -> 986.7 V
-   full scale at a 3.3 V reference (241.0 mV per code). */
+/* 母线分压 596 kOhm / 2 kOhm（299:1），3.3 V 参考对应 986.7 V 满量程，
+   每码 241.0 mV。 */
 #define BUS_DIV_TOP_OHMS               596000UL
 #define BUS_DIV_BOTTOM_OHMS            2000UL
 
-/* Low-side shunt and the gain stage that feeds the ADC pin.
-   Bench calibration: with the previous 2 mOhm / 50 V/V assumption (100 mV per
-   ampere) an injected 1.000 A in the W shunt read 6.176 A, so the board's real
-   transimpedance is 6.176x that, i.e. 617.6 mV per ampere. Keeping the 50 V/V
-   gain and scaling only the shunt gives 12.352 mOhm, expressed here in
-   micro-ohms so the correction stays exact in integer arithmetic:
-     12.352 mOhm x 50 = 617.6 mV/A -> 5.34 A full scale (1.305 mA per code).
-   This is a one-point gain calibration: a residual offset would show up as a
-   non-zero reading with no current injected. */
+/* 低边采样电阻与放大倍数标定：W 相注入 1.000 A 时按 2 mOhm / 50 V/V
+   读数 6.176 A，实际跨阻为 617.6 mV/A。保持 50 V/V 增益时等效采样电阻
+   12.352 mOhm，以微欧表示以保持整数运算精确，满量程 5.34 A（每码 1.305 mA）。 */
 #define SHUNT_RESISTOR_MICROOHM        12352UL
 #define SHUNT_AMPLIFIER_GAIN           50UL
 
-/* Derived quantities, kept in integer form so no floating point enters the
-   conversion path. Transimpedance is in microvolts per ampere:
-   12352 uOhm * 50 = 617600 uV/A = 617.6 mV/A. */
+/* 跨阻 12352 uOhm * 50 = 617600 uV/A = 617.6 mV/A，换算全程整数。 */
 #define SHUNT_TRANSIMPEDANCE_UVM_PER_A (SHUNT_RESISTOR_MICROOHM * SHUNT_AMPLIFIER_GAIN)
 #define BUS_DIVIDER_RATIO_NUM          (BUS_DIV_TOP_OHMS + BUS_DIV_BOTTOM_OHMS)
 #define BUS_DIVIDER_RATIO_DEN          (BUS_DIV_BOTTOM_OHMS)
 
-/* What a full-scale code means with the values above, in engineering units. */
+/* 满量程码对应的工程单位 */
 #define ADC_BUS_FULL_SCALE_MV          ((ADC_VREF_MV * BUS_DIVIDER_RATIO_NUM) / BUS_DIVIDER_RATIO_DEN)
 #define ADC_CURRENT_FULL_SCALE_MA      ((int32_t)((ADC_VREF_MV * 1000000LL) / SHUNT_TRANSIMPEDANCE_UVM_PER_A))
 
-/* Millivolt per ADC code, Q16. Compile-time constant: the code -> volt
-   conversion becomes a multiply and a shift on the interrupt path. */
+/* 每码毫伏数 Q16，中断中只需乘法与移位 */
 #define ADC_BUS_MV_PER_CODE_Q16 \
     ((uint32_t)(((uint64_t)ADC_VREF_MV * BUS_DIVIDER_RATIO_NUM * 65536ULL) / \
                 ((uint64_t)ADC_FULL_SCALE * BUS_DIVIDER_RATIO_DEN)))
 
-/* A zero in any of these would divide by zero at run time. */
+/* 以下参数不可为零 */
 _Static_assert(SHUNT_RESISTOR_MICROOHM > 0UL, "shunt resistance must be non-zero");
 _Static_assert(SHUNT_AMPLIFIER_GAIN > 0UL, "shunt amplifier gain must be non-zero");
 _Static_assert(BUS_DIV_BOTTOM_OHMS > 0UL, "bus divider bottom resistor must be non-zero");
 _Static_assert(BUS_DIV_TOP_OHMS > 0UL, "bus divider top resistor must be non-zero");
 
-/*
- * Low-side shunt sampling chain.
+/* 低边采样链路：
+ * PA0 / PA1 / PA4 为 U / V / W 相低边采样放大器
+ * PA5 为母线分压（596 k : 2 k），PA6 为 NTC 分压
  *
- * PA0 / PA1 / PA4 : phase U / V / W low-side shunt amplifiers
- * PA5             : DC bus resistive divider (596 k : 2 k)
- * PA6             : NTC divider
+ * 三相电流由 ADC1 注入组转换，触发源为 TIM1_CC4 比较事件。采样点按本周期
+ * 占空比计算，落在 [max(CCR) + 死区, ARR] 内，此时三个低边同时导通。
+ * 采样点与波形在 SPWM、方波、开关角、DTC 各模式下均保持锁定。
  *
- * The three phase shunts are converted by the ADC1 *injected* group, triggered
- * by the TIM1_CC4 compare event. The sample point is not the carrier peak: it
- * is computed from this period's duty values so the whole three-rank sequence
- * converts inside [max(CCR) + dead time, ARR], the only interval in which all
- * three low-side shunts conduct together. See ADC_SamplerPickTrigger().
- * Sampling stays locked to the waveform in every mode: SPWM, square wave,
- * switch-angle, DTC.
+ * 某相是否导通由该桥臂两个引脚电平决定：浮空桥臂电流恒为零，上管导通时
+ * 该相电流不可测；缺一相时由 Iu+Iv+Iw = 0 补齐。一个载波周期发布一帧，
+ * 不跨周期拼接。母线电压与 NTC 走规则组；直流母线电流不采集，
+ * IPM 故障输出直接接 TIM1_BKIN 触发硬件过流保护。
  *
- * Whether a given phase's shunt is actually carrying current is decided from
- * both pins of its leg. A phase whose leg is floating has exactly zero current;
- * a phase conducting through its upper switch is not measurable at that
- * instant. One missing phase follows from Iu+Iv+Iw = 0. A whole carrier period
- * is published as one frame, or not at all - values are never spliced across
- * periods and never carried over from an earlier sample. The DC-bus voltage and
- * NTC are slow signals and stay on the regular software-triggered group.
- * DC-link current is not digitised; the IPM fault output goes directly to
- * TIM1_BKIN for hardware over-current trip.
- *
- * The regular group also provides the zero-offset reference while the bridge is
- * disabled. It is never published as a phase current: with a low-side switch
- * open its amplifier sits against a rail, which reads as a large current.
- */
+ * 桥臂关断时规则组提供零点偏置，但不作为相电流发布。 */
 
-/* Regular-group channel order used by CubeMX: IN0, IN1, IN4, IN5, IN6. */
+/* 规则组通道顺序：IN0, IN1, IN4, IN5, IN6 */
 #define ADC_MEASURE_CHANNEL_COUNT 5U
 
 void ADC_MeasurementInit(void);
+/* 元件参数写入 Flash 后刷新换算系数与电流采样拓扑（无需重启）。 */
+void ADC_ApplyDeviceConfig(void);
+/* 元件参数提交后按引脚功能重写 ADC 通道映射/采样时间/序列。 */
+void ADC_ApplyChannelMap(void);
 
-/* ---------------------------------------------------------------------------
- * Synchronous (injected) sampling
+/* 同步注入采样：单一触发源、单一时基，采样器不写 TIM1 寄存器。
  *
- * ONE trigger source, ONE timebase, ZERO TIM1 writes.
+ * TIM1 由调制引擎独占。DTC 与开关角模式下 CCPC = 1，CCMR1/CCMR2 与 CCER
+ * 为 COM 锁存的预装载寄存器，采样器对它们的读改写会破坏待生效的三相电平。
  *
- * TIM1 is the only power-stage timebase and is owned exclusively by the
- * modulation engines. In DTC / switch-angle mode it runs with CCPC = 1, where
- * CCMR1/CCMR2 and CCER are COM-latched PRELOAD registers: any read-modify-write
- * of them from the sampler could corrupt the pending three-phase levels and
- * therefore the output waveform.
+ * 注入组监听 TIM1_CC4 比较事件，采样器在 ADC1->CR2 中选择该事件；
+ * 调制引擎调用 ADC_SamplerPickTrigger() 将 CCR4 与 CCR1..3 一同预装载，
+ * 使采样时刻与占空比在同一更新事件生效。强制输出引擎只改 OC3M，
+ * CH4 在所有调制切换中保持有效。
  *
- * The injected group therefore listens to the TIM1_CC4 compare event. The
- * sampler selects that event in ADC1->CR2 and never writes a TIM1 register; the
- * modulation engine writes CCR4 from ADC_SamplerPickTrigger() together with
- * CCR1..3, so the sampling instant and the duty it was derived from commit on
- * the same update event. Forced-output engines change OC3M only, so CH4
- * survives every modulation change, and whoever moves ARR also keeps CCR4
- * reachable so the compare never stops firing through a carrier sweep.
- *
- * Sample validity is decided after each conversion from the real leg pins: a
- * floating leg is exactly zero, and one missing phase follows from
- * Iu + Iv + Iw = 0 - both from the same frame.
- * ------------------------------------------------------------------------- */
+ * 转换后按实际桥臂引脚判定有效性：浮空相为零，缺一相由 Iu+Iv+Iw = 0 补齐，
+ * 均取自同一帧。 */
 
-/* Report a real forced-output commutation edge (switch-angle and DTC).
-   Used solely for the ringing blanking window, expressed as an elapsed-time
-   comparison against the same DWT cycle counter. No mode flag is involved. */
+/* 上报一次强制输出换相边沿（开关角与 DTC），用同一 DWT 周期计数器计时，
+   仅用于振铃消隐窗口。 */
 void ADC_MeasurementNotifySwitchEdge(void);
 
-/* Update the blanking budget after BDTR.DTG changes. The value is the decoded
-   timer-clock count, not the encoded 8-bit DTG field. Recomputed outside the
-   interrupt-off window. */
+/* BDTR.DTG 变化后更新消隐时长，参数为解码后的定时器时钟计数，
+   在关中断窗口外调用。 */
 void ADC_MeasurementSetDeadTimeCounts(uint16_t counts);
 
-/* ADC1_2_IRQHandler entry. */
+/* ADC1_2_IRQHandler 入口 */
 void ADC_MeasurementJEOCIRQ(void);
 
-/* Start one injected sequence without waiting for it (DTC only).
- *
- * DTC commutates asynchronously to TIM1, so its sampling is scheduled from the
- * control tick instead of the carrier compare. The conversion is collected by
- * the normal JEOC path, so the frame is still validated against the real leg
- * pins. Returns false when a sequence is still in flight, the blanking window is
- * active, or the caller must retry next tick. */
+/* 启动一次注入序列并返回（DTC 使用）。
+ * DTC 换相与 TIM1 异步，采样由控制拍调度；转换由 JEOC 路径收集
+ * 并按桥臂引脚校验。序列进行中、消隐窗口有效或需下拍重试时
+ * 返回 false。 */
 bool ADC_MeasurementRequestInjected(void);
 
-/* Select the event that starts the injected group.
- *
- * Engines whose duty defines the sample instant use TIM1_CC4. DTC switches to
- * the software start for its whole session: it forces output levels
- * asynchronously, so a carrier-compare sample belongs to no particular vector
- * and 111 frames (no low-side conduction) would be mixed into the DTC's own
- * schedule.
- *
- * Both selections keep JEXTTRIG set. On STM32F1 the software start is itself a
- * JEXTSEL entry (111 = JSWSTART), so the enable is shared and clearing it
- * disables the injected group completely - including JSWSTART. */
+/* 选择注入组触发源。
+ * 占空比决定采样时刻的引擎使用 TIM1_CC4；DTC 整个会话切换为软件启动，
+ * 因为其异步强制输出电平不属于某个载波比较点，111 状态（无低边导通）
+ * 会混入 DTC 自身时序。
+ * 两种方式均保持 JEXTTRIG 置位：STM32F1 的软件启动本身是 JEXTSEL 项
+ * （111 = JSWSTART），清除会使能失效，连 JSWSTART 一并禁用。 */
 void ADC_MeasurementUseCarrierTrigger(bool enable);
 
-/* Sampler housekeeping, called unconditionally from the main loop.
- *
- * It refreshes the slow regular-group shunt snapshot, maintains the idle zero
- * offset, and takes a software-started sample if the hardware trigger has gone
- * quiet. It is deliberately NOT called from the readout path: sampling must not
- * depend on the host being connected, on telemetry being enabled, or on the TX
- * ring having room, otherwise a serial outage silently stops acquisition until
- * the mode is restarted. */
+/* 主循环无条件调用，刷新规则组慢速采样、维护空闲零点偏置，
+   并在硬件触发静默时进行软件启动采样。不放在读数路径中，
+   使采样不依赖上位机连接、遥测开关或发送环形缓冲空间。 */
 void ADC_MeasurementService(void);
 
-/* ---------------------------------------------------------------------------
- * Measurement access
- * ------------------------------------------------------------------------- */
-
-/* One coherent snapshot for telemetry: phase currents in mA plus
-   slow_raw[0] = DC-bus code and slow_raw[1] = NTC code from the regular group.
-   When two phases conducted, the third is reconstructed from Iu+Iv+Iw = 0.
-   When only ONE phase conducted (180-degree drive: square mode, DTC forced
-   vectors) only that phase is reported; the other two stay at exactly 0
-   instead of being split from the return current, which is not observable.
-   The currents are NOT rounded back into ADC codes: the old raw[] contract
-   truncated twice toward zero and cost up to one ADC LSB per phase (8.06 mA
-   with the old 2 mOhm assumption, 1.30 mA with the calibrated 12.352 mOhm). */
+/* 遥测用一致快照：相电流（mA）以及 slow_raw[0] 母线码、slow_raw[1] NTC 码。
+   两相导通时第三相由 Iu+Iv+Iw = 0 重构；仅一相导通（180 度驱动：方波、
+   DTC 强制矢量）时只上报该相，其余两相为零。 */
 void ADC_ReadTelemetry(int32_t phase_ma[3], uint16_t slow_raw[2]);
 
-/* Signed phase currents in mA. valid_mask returns one bit per phase:
-   1 = this phase carried a real low-side sample in the published frame.
-   A phase whose leg was floating (both switches off) is exactly zero and is
-   reported through reconstructed_mask; a phase solved from Iu+Iv+Iw = 0 is
-   also reported there - both from the same frame, never from another carrier
-   period. With a single conducting phase the other two stay 0 and are neither
-   valid nor reconstructed. */
+/* 有符号相电流（mA）。valid_mask 每相一位，1 表示该相在本帧有真实低边采样。
+   浮空桥臂电流为零，由 Iu+Iv+Iw = 0 补齐的相也在 reconstructed_mask 中,
+   均取自同一帧。 */
 bool ADC_ReadCurrents(int32_t ma[3], uint8_t *valid_mask,
                       uint8_t *reconstructed_mask);
 
-/* Where the injected sequence must start so that all three ranks convert
-   inside the common low-side conduction window of this carrier period.
-   Called by the modulation engine (which owns TIM1->CCR4) with the duty values
-   it is about to commit; the result is preloaded and therefore takes effect on
-   the same update event as CCR1..3. Pure function: reads TIM1.PSC, never
-   writes any timer register. */
+/* 注入序列起始时刻，使三个排序通道都落在本载波周期的低边公共导通窗口内。
+   由调制引擎（TIM1->CCR4 的所有者）以即将提交的占空比调用，结果预装载后
+   与 CCR1..3 在同一更新事件生效。只读 TIM1.PSC，不写任何定时器寄存器。 */
 uint16_t ADC_SamplerPickTrigger(uint16_t arr, uint16_t ccr1, uint16_t ccr2,
                                 uint16_t ccr3);
 
@@ -207,18 +132,14 @@ uint32_t ADC_ReadBusMillivolt(void);
 int32_t ADC_CurrentMilliamp(uint16_t raw, uint8_t phase_index);
 uint32_t ADC_BusMillivolt(uint16_t raw);
 
-/* Force a fresh zero-offset capture. Refuses unless the power stage is idle
-   (MOE off) so it can only ever store a genuine no-current offset. */
+/* 强制重新捕获零点偏置，仅在功率级空闲（MOE 关）时允许。 */
 void ADC_CurrentSenseRecalibrate(void);
 
-/* True when the power stage is disabled (TIM1 MOE off): no phase current can
-   flow, so any shunt reading is the true zero offset. */
+/* 功率级关断（TIM1 MOE 关）时无相电流，采样值即为真实零点偏置。 */
 bool ADC_IsOutputIdle(void);
 
-/* Low-end (low-current-range) accuracy control. DTC is current-independent and
-   never calls these; they only refine the shunt readout for the current-dependent
-   modes, telemetry and protection. The NTC is the IPM temperature and is
-   deliberately not involved. */
+/* 小电流区间精度控制，供依赖电流的调制模式、遥测与保护使用；
+   DTC 与电流无关，NTC 不参与。 */
 void ADC_SetLowEndDeadbandMa(int32_t ma);
 int32_t ADC_GetLowEndDeadbandMa(void);
 void ADC_SetEmaDivisor(uint8_t n);
@@ -226,35 +147,32 @@ uint8_t ADC_GetEmaDivisor(void);
 void ADC_SetAutoCalEnabled(bool en);
 bool ADC_GetAutoCalEnabled(void);
 
-/* ---------------------------------------------------------------------------
- * Diagnostics
- * ------------------------------------------------------------------------- */
-
 typedef struct {
-    uint8_t  valid_mask;         /* last trigger: low-side conducting per phase */
-    uint8_t  reconstructed_mask; /* phases filled by Iu+Iv+Iw = 0 */
-    uint16_t divider;            /* carrier periods per sample */
-    uint32_t sequence;           /* injected conversion counter */
-    uint32_t window_low_count;   /* triggers with at least one narrow window */
-    uint32_t age_ms;             /* time since the last injected conversion */
-    uint16_t window_counts;      /* TIM1 counts the slowest rank needs in total */
-    uint8_t  trigger_dead;       /* 1 = hardware trigger produced nothing; software fallback in use */
-    uint32_t software_samples;   /* gated software conversions taken by the fallback */
-    uint32_t rejected_samples;   /* conversions dropped because no low side conducted */
-    uint32_t degenerate_windows; /* carrier periods where only the widest phase fit */
+    uint8_t  valid_mask;         /* 最近触发中各相低边导通位 */
+    uint8_t  reconstructed_mask; /* 由 Iu+Iv+Iw = 0 补齐的相 */
+    uint16_t divider;            /* 每次采样的载波周期数 */
+    uint32_t sequence;           /* 注入转换计数 */
+    uint32_t window_low_count;   /* 出现窄窗口的触发次数 */
+    uint32_t age_ms;             /* 距最近一次注入转换的时间 */
+    uint16_t window_counts;      /* 最慢排序通道所需 TIM1 计数总和 */
+    uint8_t  trigger_dead;       /* 1 表示硬件触发无输出，正在使用软件回退 */
+    uint32_t software_samples;   /* 软件回退执行的门控转换次数 */
+    uint32_t rejected_samples;   /* 因无低边导通而丢弃的转换次数 */
+    uint32_t degenerate_windows; /* 仅最宽相落入窗口的载波周期数 */
 } ADCSampleDiagnostics_t;
 
 void ADC_GetSampleDiagnostics(ADCSampleDiagnostics_t *diag);
 
-/* Low-end (low-current-range) tuning state, surfaced for diagnostics. */
+/* 小电流区间调参状态，供诊断读取 */
 typedef struct {
-    int32_t  deadband_ma;      /* current snap-to-zero band, mA (0 = off) */
-    uint8_t  ema_divisor;      /* 0 = off; otherwise alpha = 1 / divisor */
-    uint8_t  autocal_enabled;  /* idle offset self-maintenance on/off */
-    uint32_t autocal_count;    /* number of idle re-zero events since boot */
-    uint16_t offset_raw[3];    /* current per-phase zero offset, ADC codes */
+    int32_t  deadband_ma;      /* 电流归零带宽（mA，0 为关闭） */
+    uint8_t  ema_divisor;      /* 0 为关闭，否则 alpha = 1 / divisor */
+    uint8_t  autocal_enabled;  /* 空闲零点自动维护开关 */
+    uint32_t autocal_count;    /* 上电以来空闲重新归零次数 */
+    uint16_t offset_raw[3];    /* 各相零点偏置（ADC 码） */
 } ADCLowEndDiagnostics_t;
 
 void ADC_GetLowEndDiagnostics(ADCLowEndDiagnostics_t *d);
 
-#endif /* ADC_MEASUREMENT_H */
+#endif
+

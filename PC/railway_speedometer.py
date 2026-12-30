@@ -43,7 +43,7 @@ class RailwaySpeedometer(tk.Canvas):
         cy = h * 0.505
         radius = max(72.0, min((w - 34.0) * 0.34, (h - 24.0) * 0.455))
 
-        # Layered metal bezel and an ivory instrument face, inspired by Japanese cab meters.
+        # 金属表圈与象牙色表盘，参考日式驾驶台仪表。
         self.create_oval(cx - radius - 11, cy - radius - 11,
                          cx + radius + 11, cy + radius + 11,
                          fill="#07090b", outline="#5f666b", width=3)
@@ -69,7 +69,7 @@ class RailwaySpeedometer(tk.Canvas):
                 self.create_text(lx, ly, text=str(value), fill="#111416",
                                   font=("Arial", max(9, int(radius * 0.105)), "bold"))
 
-        # Needle is clipped to the calibrated dial; the center value remains readable.
+        # 指针裁剪在刻度盘内，中心读数保持可见。
         dial_speed = min(self.MAX_SPEED_KMH, self.speed_kmh)
         angle = 225.0 - 270.0 * dial_speed / self.MAX_SPEED_KMH
         tip_x, tip_y = self._point(cx, cy, radius * 0.60, angle)

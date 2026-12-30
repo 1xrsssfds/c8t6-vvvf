@@ -4,11 +4,9 @@
 #define DISCHARGE_MAX_MS   60000U
 #define BKIN_PIN           GPIO_PIN_12
 #define DISCHARGE_PIN      GPIO_PIN_5
-/* Default release-to-rearm delay. The break line is often wired to an open-drain
-   IPM /FO output, so it can glitch or simply float high when the power stage is
-   not powered; with the default debounce the latch does not become a permanent
-   lock-out. Set the debounce to 0 for a strict latch that only a host
-   FAULT,CLEAR acknowledges. */
+/* 默认释放后重新使能延时。刹车线常接 IPM 开漏 /FO 输出，功率级未上电时
+   可能抖动或悬空为高；默认消抖避免锁存变成永久封锁。
+   消抖设为 0 时仅由上位机 FAULT,CLEAR 清除锁存。 */
 #define BKIN_RELEASE_DEBOUNCE_MS 200U
 
 static volatile bool     s_fault_latched;
@@ -28,14 +26,13 @@ void Protection_Init(void)
     __HAL_RCC_GPIOB_CLK_ENABLE();
     __HAL_RCC_AFIO_CLK_ENABLE();
 
-    /* PB12 = TIM1_BKIN, active low. The internal pull-up keeps the input
-       inactive when no IPM fault line is wired. */
+    /* PB12 = TIM1_BKIN，低有效；未接 IPM 故障线时内部上拉保持无效。 */
     gpio.Pin = BKIN_PIN;
     gpio.Mode = GPIO_MODE_INPUT;
     gpio.Pull = GPIO_PULLUP;
     HAL_GPIO_Init(GPIOB, &gpio);
 
-    /* PB5 = BUS_DISCHARGE_EN, push-pull, idles low. */
+    /* PB5 = BUS_DISCHARGE_EN，推挽输出，空闲低电平。 */
     gpio.Pin = DISCHARGE_PIN;
     gpio.Mode = GPIO_MODE_OUTPUT_PP;
     gpio.Pull = GPIO_NOPULL;
@@ -43,21 +40,15 @@ void Protection_Init(void)
     HAL_GPIO_Init(GPIOB, &gpio);
     HAL_GPIO_WritePin(GPIOB, DISCHARGE_PIN, GPIO_PIN_RESET);
 
-    /*
-     * Break: enabled, ACTIVE LOW, no automatic output re-enable.
-     *   BKP = 0 -> the BRK/BKIN input is active low, which is what an IPM
-     *   (open-drain /FO) line needs and what the internal pull-up on PB12
-     *   provides when nothing is wired. Leaving BKP at 1 would make the
-     *   pull-up level itself a permanent break: TIM1 would be braked from
-     *   reset, MOE could never be set and every FREQ command would fail.
-     * OSSR/OSSI are left at 0 so the outputs are driven inactive on break.
-     * Only BKE/BKP/AOE are touched: the dead-time generator field written by
-     * MX_TIM1_Init() must survive.
-     */
+    /* 刹车使能、低有效、不自动恢复输出。
+ * BKP = 0 使 BRK/BKIN 低有效，匹配 IPM 开漏 /FO 与 PB12 内部上拉；
+ * BKP 保持 1 会使上拉电平本身成为永久刹车，MOE 无法置位，FREQ 命令全部失败。
+ * OSSR/OSSI 保持 0，刹车时输出驱动为无效电平。
+ * 仅修改 BKE/BKP/AOE，保留 MX_TIM1_Init() 写入的死区时间字段。 */
     TIM1->BDTR &= ~(TIM_BDTR_AOE | TIM_BDTR_BKP);
     TIM1->BDTR |= TIM_BDTR_BKE;
 
-    /* Break interrupt: NVIC is already enabled by HAL_TIM1_MspInit(). */
+    /* 刹车中断，NVIC 已由 HAL_TIM1_MspInit() 使能。 */
     TIM1->SR &= ~TIM_SR_BIF;
     TIM1->DIER |= TIM_DIER_BIE;
 
@@ -79,7 +70,7 @@ bool Protection_IsLatched(void)
 
 bool Protection_IsBkinActive(void)
 {
-    /* Active low: pin == 0 means the IPM is asserting /FO. */
+    /* 低有效：引脚为 0 表示 IPM 拉低 /FO。 */
     return (GPIOB->IDR & BKIN_PIN) == 0U;
 }
 
@@ -90,7 +81,7 @@ uint32_t Protection_GetLastFaultTickMs(void)
 
 bool Protection_Clear(void)
 {
-    /* Refuse to re-arm while the IPM fault line is still asserted. */
+    /* IPM 故障线仍有效时拒绝重新使能。 */
     if (Protection_IsBkinActive()) {
         return false;
     }
@@ -100,7 +91,7 @@ bool Protection_Clear(void)
     s_fault_latched = false;
     s_stop_requested = false;
     s_fault_release_mark_ms = 0U;
-    /* Re-enable the break latch; MOE is restored by the normal start path. */
+    /* 重新使能刹车锁存，MOE 由正常启动流程恢复。 */
     TIM1->SR &= ~TIM_SR_BIF;
     return true;
 }
@@ -115,7 +106,7 @@ void Protection_BreakIRQ(void)
     if ((TIM1->SR & TIM_SR_BIF) == 0U) {
         return;
     }
-    /* Writing 0 clears BIF; the outputs are already disabled by hardware. */
+    /* 写 0 清除 BIF，输出已由硬件关断。 */
     TIM1->SR &= ~TIM_SR_BIF;
     s_fault_count++;
     s_last_fault_tick_ms = HAL_GetTick();
@@ -170,15 +161,10 @@ void Protection_DischargeRequest(uint32_t duration_ms)
 
 void Protection_Update(uint32_t now_ms)
 {
-    /*
-     * Auto-recovery for the break latch.
-     *
-     * The latch exists so the host can observe that a fault happened; it must
-     * never become a lock-out on a board whose fault line is unconnected. If
-     * IPM_FAULT_BKIN is high again the latch is dropped after a configurable
-     * debounce (200 ms by default, 0 = strict host-acknowledged latch). A
-     * release event is published so the host can refresh its status panel.
-     */
+    /* 刹车锁存自动恢复。
+ * 锁存用于让上位机观测到故障发生，但在故障线未接入的板上不能变成永久封锁。
+ * IPM_FAULT_BKIN 恢复高电平后经可配置消抖（默认 200 ms，0 为严格锁存）清除锁存，
+ * 并发布一次释放事件供上位机刷新状态面板。 */
     if (s_fault_latched && (s_release_debounce_ms != 0U)) {
         if (!Protection_IsBkinActive()) {
             if (s_fault_release_mark_ms == 0U) {

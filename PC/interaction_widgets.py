@@ -178,30 +178,23 @@ class DirectionLever(tk.Canvas):
                              fill="#64748b", font=("TkDefaultFont", 8))
 
 
-# --- Live waveform window budgets -------------------------------------------
-# How long one GUI pass may spend consuming queued frames. The rest of the
-# 16 ms tick is left to Tk so the window keeps painting and answering input;
-# Bluetooth SPP delivers frames in 15-47 ms bursts, so an unbounded drain is
-# exactly what made this window unresponsive.
+# 实时波形窗口预算
+# 单次 GUI 遍历消耗队列帧的时间上限，其余 16 ms 留给 Tk 保持绘制与响应；
+# 蓝牙 SPP 以 15~47 ms 突发送达帧，无上限排空正是此窗口失去响应的原因。
 WAVE_DRAIN_BUDGET_S = 0.006
 WAVE_REDRAW_INTERVAL_MS = 16
-# A live scope only needs the newest data: past this backlog the oldest frames
-# are discarded instead of being replayed, which would keep the display seconds
-# behind the machine.
+# 实时示波器只需最新数据：积压超过此阈值时丢弃最旧帧，避免画面滞后机器数秒。
 WAVE_BACKLOG_LIMIT = 512
 WAVE_BACKLOG_KEEP = 256
-# Hard cap on retained level transitions. Bounds both memory and the per-redraw
-# scan; the visible window never needs more than a couple of periods.
+# 保留电平跳变数上限，同时约束内存与重绘扫描；可视窗口只需数个周期。
 TRACE_POINT_CAP = 8192
 
 
 class WaveformWindow(tk.Toplevel):
     """Continuously capture and reconstruct one U-V line-voltage waveform."""
     LINE_COLOR = "#c23b33"
-    # Cap on how far the sweep may be advanced by host wall time while no packet
-    # arrives. The MCU timestamps edges on its own clock; the wall-clock term only
-    # exists to keep a constant level scrolling, and leaving it unbounded lets the
-    # display window detach from the samples during a stall.
+    # 无新包到达时按主机时钟推进扫描的上限。MCU 用自身时钟给边沿打时间戳，
+    # 墙钟项仅用于让恒定电平继续滚动；不设上限会使显示窗口在停顿时脱离采样。
     IDLE_ADVANCE_MAX_S = 0.25
 
     def __init__(self, app):
@@ -220,12 +213,11 @@ class WaveformWindow(tk.Toplevel):
             self.capture_window_ms = min(100, max(0, int(round(float(self.app.wave_window_ms_var.get())))))
         except (AttributeError, TypeError, ValueError, tk.TclError):
             self.capture_window_ms = 10
-        # Share the exact same setting with the main window's visible control.
+        # 与主窗口可视控件共用同一设置。
         self.window_ms_var = self.app.wave_window_ms_var
         self._wave_stream_owned = False
-        # Serial-link generation this window has already subscribed on. A new
-        # generation means the firmware lost its VOFA setting; _poll_telemetry
-        # re-requests it on that link.
+        # 本窗口已订阅的串口链路代次。代次变化意味着固件丢失 VOFA 设置，
+        # _poll_telemetry 在该链路上重新请求。
         self._link_generation = None
         self._telemetry_retry_at = 0.0
         self._stream_mode_code = 0
@@ -236,12 +228,10 @@ class WaveformWindow(tk.Toplevel):
         self._stream_now_rel = 0.0
         self._stream_trace = deque()
         self._stream_phase_markers = deque(maxlen=512)
-        # Frozen copy of the very first display window, used as the provisional
-        # initial phase until the first U-V zero crossing locks the sweep.
+        # 首个显示窗口的冻结副本，在首个 U-V 过零锁定扫描前作为临时初始相位。
         self._prelock_frozen = None
-        # Time of the trigger currently anchoring the sweep, with the level at
-        # that instant. Normal-trigger scopes hold this while waiting for the
-        # next trigger, so the phase cannot drift between acquisitions.
+        # 当前锚定扫描的触发时刻及该时刻电平。普通触发示波器在等待下一次触发时
+        # 保持该值，使两次采集之间相位不漂移。
         self._trigger_view_start = None
         self._trigger_view_level = 0
         self._stream_export_records = deque(maxlen=100000)
@@ -251,27 +241,23 @@ class WaveformWindow(tk.Toplevel):
         self._stream_last_sample_rel = 0.0
         self._stream_data_seen = False
         self._stream_redraw_after_id = None
-        # 方波策略的门极波形由上位机本地重建，不再依赖 MCU 采样。模型只
-        # 需要 f / m / N / pwm_mode 四个量，全部可以从遥测行与下发策略行得到。
+        # 方波策略的门极波形由上位机本地重建，不依赖 MCU 采样。模型只需
+        # f / m / N / pwm_mode 四个量，均可由遥测行与下发策略行得到。
         self._square_model = SquareWaveModel()
         self._square_plan = None            # (pulses_per_step, pwm_mode)
         self._model_traces = None           # U-V 线电压 (t, level) 列表
         self._model_key = None
         self._model_carrier_hz = 0.0
         self._stream_gap_pending = False
-        # One-shot diagnostic: a rising drop counter means edges were lost, so
-        # the drawn shape cannot be trusted until the link stops dropping.
+        # 一次性诊断：丢帧计数上升表示边沿丢失，链路停止丢帧前绘制的波形不可信。
         self._gap_logged = False
-        # Host-side trigger synthesis remains as a backward-compatibility
-        # fallback for older marker-less EVENT/DTC-COMPACT firmware. Current
-        # DTC firmware emits an MCU Q32 phase marker in every electrical turn;
-        # once received, that marker becomes the authoritative scope trigger.
+        # 上位机侧触发合成用于无标记 EVENT/DTC-COMPACT 固件的回退。
+        # DTC 固件每电周期发出 MCU Q32 相位标记，收到后以该标记作为权威触发。
         self._stream_mcu_marker_seen = False
         self._host_trigger_prev_level = 0
         self._host_trigger_last_t = None
-        # Only configure the export button on a state CHANGE. Under DTC the
-        # EVENT stream can carry thousands of frames per second; calling Tk for
-        # every frame was a major part of the UI stutter.
+        # 仅在状态变化时配置导出按钮；DTC 下 EVENT 流每秒可达数千帧，
+        # 避免逐帧调用 Tk。
         self._export_button_enabled = False
 
         content = ttk.Frame(self, padding=8)
@@ -285,8 +271,8 @@ class WaveformWindow(tk.Toplevel):
         self.capture_button.pack(side="left", padx=(0, 6))
         self.export_button = ttk.Button(toolbar, text="导出 CSV", command=self.export_csv, state="disabled")
         self.export_button.pack(side="left", padx=6)
-        # Shared host-side rolling-scope time window; changing it only changes
-        # the visible interval and never clears the raw/export sample history.
+        # 上位机侧共享滚动示波器时间窗口；改变它只改变可视区间，
+        # 不清空原始与导出样本历史。
         ttk.Label(toolbar, text="显示窗口 ms").pack(side="left", padx=(14, 3))
         self.window_length_spin = ttk.Spinbox(
             toolbar, from_=0, to=100, increment=1, width=5,
@@ -302,7 +288,7 @@ class WaveformWindow(tk.Toplevel):
         self.canvas.grid(row=1, column=0, sticky="nsew", padx=1, pady=(0, 4))
         self.canvas.bind("<Configure>", lambda _e: self.redraw())
 
-        # Three required operating values, arranged horizontally immediately below the trace.
+        # 波形下方紧邻横向排列的三个必需运行值。
         parameter_strip = ttk.Frame(content, padding=(8, 5))
         parameter_strip.grid(row=2, column=0, sticky="ew", pady=(0, 4))
         for column in range(3):
@@ -337,7 +323,7 @@ class WaveformWindow(tk.Toplevel):
         self.speedometer = RailwaySpeedometer(speed_frame, width=500, height=240)
         self.speedometer.grid(row=0, column=0, sticky="nsew")
 
-        # Status remains available to the capture code/logging but is not displayed in this window.
+        # 状态供采集代码与日志使用，本窗口不显示。
         self.status_var = tk.StringVar(value="尚未捕获。请先连接串口并让变频器处于运行状态。")
         self.protocol("WM_DELETE_WINDOW", self.close_window)
         self._draw_empty()
@@ -367,10 +353,8 @@ class WaveformWindow(tk.Toplevel):
         if not self.winfo_exists():
             return
         app = self.app
-        # A reconnect or a board reset clears the firmware's VOFA subscription
-        # while this window stays open. More importantly, the host's UDP flag
-        # is NOT proof that the MCU is still sending: detect a stale numeric
-        # row directly and re-arm the stream, off the GUI thread.
+        # 重连或板卡复位会清除固件 VOFA 订阅而窗口仍打开。上位机 UDP 标志
+        # 不能证明 MCU 仍在发送：直接检测数值行停滞并在 GUI 线程外重新开启流。
         generation = getattr(app, "_wire_rx_generation", None)
         link_open = (getattr(app, "ser", None) is not None
                      and getattr(app.ser, "is_open", False))
@@ -391,12 +375,16 @@ class WaveformWindow(tk.Toplevel):
         snapshot = getattr(app, "_latest_telemetry", None)
         fresh = False
         if snapshot is not None:
-            values, sample_time = snapshot
+            values = snapshot[0]
+            sample_time = snapshot[1]
+            chop_async = snapshot[2] if len(snapshot) > 2 else 0
+            topology = snapshot[3] if len(snapshot) > 3 else 0
             fresh = len(values) == 10 and max(0.0, time.monotonic() - sample_time) < 3.0
         if fresh:
             f_hz, ratio, mode_id, _waveform_id, _carrier_hz, _iu, _iv, _iw, _vbus, _temp_c = values
             self.frequency_var.set(f"{f_hz:.3f} Hz")
-            self.strategy_var.set(app.describe_mode_id(int(round(mode_id)))
+            self.strategy_var.set(app.describe_mode_id(int(round(mode_id)),
+                                  _carrier_hz, f_hz, chop_async, topology)
                                   if hasattr(app, "describe_mode_id")
                                   else f"模式 ID {int(round(mode_id))}")
             display_voltage_ratio = app.normalized_voltage_ratio(int(round(mode_id)), ratio, int(round(_waveform_id)))
@@ -421,11 +409,10 @@ class WaveformWindow(tk.Toplevel):
             return
         self.capture_window_ms = value
         self.app._save_ui_settings()
-        # The frozen provisional window is defined by the old width; rebuild it.
+        # 冻结的临时窗口与冻结时的宽度绑定，需重建。
         self._prelock_frozen = None
         self._prune_stream_trace()
-        # 窗口长度是模型序列的一部分：旧的边沿列表按旧窗口生成，直接拿新
-        # 宽度去映射会把波形拉伸。重建一次缓冲，画布只画一次。
+        # 窗口长度是模型序列的一部分，窗口变化后重建模型缓冲。
         self._model_key = None
         self._refresh_square_model()
         self._set_status(f"显示时间窗已设为 {value} ms；采集和实时刷新不中断。")
@@ -436,9 +423,8 @@ class WaveformWindow(tk.Toplevel):
 
     def close_window(self):
         self._stop_wave_stream(send_command=True)
-        # Numeric telemetry is shared with the main window, the speed model and
-        # any external VOFA+ consumer. Closing this scope must not mute it:
-        # that used to leave the three-value strip dead until a restart.
+        # 数值遥测与主窗口、转速模型及外部 VOFA+ 共享。关闭本示波器不得静音，
+        # 否则三值条在重启前一直失效。
         self._wave_stream_owned = False
         if getattr(self.app, "waveform_window", None) is self:
             self.app.waveform_window = None
@@ -461,9 +447,8 @@ class WaveformWindow(tk.Toplevel):
             return
         try:
             self._ensure_telemetry_stream()
-            # Join the shared stream. If another window (e.g. the flux locus)
-            # already started it, this only adopts its clock - it does not
-            # restart the firmware stream or depend on that window's state.
+            # 加入共享流。若其他窗口（如磁链轨迹）已启动，本窗口只采用其时钟，
+            # 不重启固件流也不依赖该窗口状态。
             info = self.app.acquire_wave_stream(self, window_ms)
             self.mode = info["mode_name"]
             self._stream_mode_code = info["mode_code"]
@@ -484,8 +469,7 @@ class WaveformWindow(tk.Toplevel):
                 "连续二进制波形流已启动；当前未检测到活动输出。启动任意调制输出后，"
                 "将自动接收对应的 PWM/引脚事件波形数据。")
             self.redraw()
-            # Anything still in flight from before this handshake belongs to the
-            # previous acquisition; drop it so the first drawn window is this one.
+            # 握手前仍在途的帧属于上一次采集，丢弃后第一幅显示窗口即本次采集。
             self._clear_wave_stream_queue()
             self._stream_redraw_after_id = self.after(16, self._poll_wave_stream)
         except Exception as exc:
@@ -504,9 +488,8 @@ class WaveformWindow(tk.Toplevel):
             except tk.TclError:
                 pass
             self._stream_redraw_after_id = None
-        # Leave the shared stream. It is only stopped on the wire when the
-        # LAST consumer leaves, so closing this window cannot cut off the
-        # flux-locus window (and vice versa).
+        # 离开共享流。仅最后一个消费者离开时才在链路上停止，
+        # 关闭本窗口不会切断磁链轨迹窗口（反之亦然）。
         self.app.release_wave_stream(self, send_command=send_command and was_continuous)
         self.capture_button.configure(text="开始实时波形流", state="normal")
         self._set_status("实时波形流已停止；停止后不再接收波形数据，已采集的 CSV 历史保留。")
@@ -557,9 +540,8 @@ class WaveformWindow(tk.Toplevel):
         if relative_time < -1e-8:
             return
         relative_time = max(0.0, relative_time)
-        # 归一化 U-V 线电压，取值落在 [-1, +1]：实时 EVENT 帧只有 3 位开关
-        # 状态，差分后天然是 -1/0/+1；本地重建的方波还带浮空相的 ±0.5 平台，
-        # 因此这里按浮点保存，不再截断成整数。
+        # 归一化 U-V 线电压，取值落在 [-1, +1]：EVENT 帧电平为 -1/0/+1，
+        # 本地重建的方波还带浮空相的 ±0.5 平台，按浮点保存。
         try:
             level = float(level)
         except (TypeError, ValueError):
@@ -585,8 +567,8 @@ class WaveformWindow(tk.Toplevel):
             self.mode = {0: "NONE", 1: "EVENT", 2: "PWM", 3: "DTC-COMPACT"}.get(mode_code, "NONE")
             self._stream_seq = seq
             self._stream_dropped_reported = dropped
-            # An output-off reset is a real signal state, not permission to hold the old trace.
-            # Start a new rolling view at 0 V while preserving previously exported records.
+            # 关断复位是真实信号状态，不得保持旧轨迹。从 0 V 开始新的滚动视图，
+            # 保留已导出记录。
             self._reset_stream_view(reset_export=False)
             if mode_code == 0:
                 self._stream_current_level = 0
@@ -617,21 +599,15 @@ class WaveformWindow(tk.Toplevel):
         self._stream_seq = seq
         self._stream_dropped_reported = dropped
         if discontinuity:
-            # A rising capture-ring drop counter or a sequence gap is NOT a reason
-            # to wipe the acquisition. The old reset zeroed the reconstructed
-            # timeline, discarded every phase marker and forced a fresh trigger
-            # search; at high EVENT rates it fired on 35.7% of all frames, so the
-            # scope kept restarting from t=0 and stitched unrelated frame
-            # fragments into one 10 ms window - the torn, uneven pulse train.
-            # Keep both the timeline and the trace. Only remember that one
-            # unreconstructable gap exists; a level change is still appended
-            # verbatim, so no invented transition is drawn across it.
+            # 捕获环丢帧计数上升或序号跳变不构成清空采集的理由：高 EVENT 速率下
+            # 每帧都可能丢沿，若清零重建时间轴、丢弃所有相位标记并强制重新搜索触发，
+            # 画面会不断从 t=0 重启，把无关帧片段拼进 10 ms 窗口形成撕裂不均的脉冲串。
+            # 因此保留时间轴与轨迹，仅记录一处不可重建间隙；电平变化仍原样追加，
+            # 不跨间隙虚构跳变。
             self._stream_gap_pending = True
             if not self._gap_logged:
-                # Say it once per acquisition: a dropped edge holds a level
-                # across a missing pulse, so the SHAPE cannot be trusted any
-                # more. Without this line a saturated 115200 link looks like a
-                # host drawing bug.
+                # 每次采集提示一次：丢沿会使电平跨越缺失脉冲保持，波形形状不可信。
+                # 缺少此提示时，饱和的 115200 链路看起来像上位机绘图故障。
                 self._gap_logged = True
                 try:
                     self.app.log(
@@ -642,9 +618,8 @@ class WaveformWindow(tk.Toplevel):
 
         if frame_type == WAVE_STREAM_TYPE_PWM:
             for index in range(count):
-                # v2 layout: duty_u, duty_v, duty_w, period_lo, period_hi.
-                # All three duties are firmware-captured TIM1 CCR values; the
-                # line-voltage scope only needs U/V, but W is kept in the export.
+                # v2 布局：duty_u, duty_v, duty_w, period_lo, period_hi。
+                # 三相占空比均为固件捕获的 TIM1 CCR 值；线电压示波器只需 U/V，W 保留在导出中。
                 base = index * 5
                 duty_u, duty_v, duty_w = payload[base], payload[base + 1], payload[base + 2]
                 period_word = payload[base + 3] | (payload[base + 4] << 8)
@@ -668,8 +643,7 @@ class WaveformWindow(tk.Toplevel):
                                    bool(packed & 0x0010),
                                    self.event_tick_cycles / self.core_clock_hz))
             else:
-                # Legacy type-3 compatibility only. Current firmware sends DTC
-                # as full-resolution type-2 EVENT words with MCU phase markers.
+                # 兼容 type-3 协议。固件以全分辨率 type-2 EVENT 字配 MCU 相位标记发送 DTC。
                 events = [(ticks8, state, False, 8e-6)
                           for ticks8, state in _iter_dtc_compact_records(payload, count)]
             for delta_ticks, state, marker, seconds_per_tick in events:
@@ -788,8 +762,7 @@ class WaveformWindow(tk.Toplevel):
                 period_s = measured
         if period_s > 0.0:
             return max(0.2e-3, 0.6 * period_s)
-        # Fundamental genuinely unknown: keep a conservative small floor so the
-        # very first cycles still produce an anchor instead of freezing.
+        # 基波确实未知时保留保守下限，使最初几个周期仍能产生锚点。
         return max(0.2e-3, min(window_s, 2e-3))
 
     def _scope_marker_period(self, window_s):
@@ -813,30 +786,25 @@ class WaveformWindow(tk.Toplevel):
             frequency_hz = 0.0
         if math.isfinite(frequency_hz) and frequency_hz > 0.0:
             return max(float(window_s), 1.0 / frequency_hz)
-        # No live/commanded frequency is available yet. Keep a conservative
-        # one-second acquisition grace instead of expiring a valid first marker.
+        # 尚无实时与指令频率可用。保留一秒采集宽限，不使首个有效标记过期。
         return max(float(window_s), 1.0)
 
     def _prune_stream_trace(self):
         window_s = max(0.001, self.capture_window_ms / 1000.0)
         now = max(0.0, self._stream_now_rel)
-        # Keep one marker period behind the trigger as well, so a sweep anchored
-        # to a phase marker still has the samples that precede it.
+        # 同时在触发点之前保留一个标记周期，使锚定相位标记的扫描仍能显示其前置样本。
         period_s = self._scope_marker_period(window_s)
         keep_from = max(0.0, now - window_s - 0.10 - period_s)
-        # A held (stale) sweep is frozen on purpose, and the wall clock keeps
-        # advancing past its samples while the pins stay still. Keep everything
-        # from its anchor onwards, otherwise the picture would erode into an
-        # empty grid exactly when the display is supposed to stay locked.
+        # 冻结（停滞）的扫描是有意保持的，墙钟继续越过其样本而引脚电平未变。
+        # 保留锚点之后全部样本，否则本应锁定显示时画面会侵蚀为空白网格。
         locked_start = self._trigger_view_start
         if locked_start is not None:
             self._prelock_frozen = None
             if now - locked_start <= window_s + period_s * 3.0 + 0.5:
                 keep_from = min(keep_from, max(0.0, locked_start - 0.002))
         else:
-            # Provisional initial phase: snapshot the first display window once it
-            # is fully acquired, then let normal pruning run on the rest. Until
-            # then nothing may be dropped - the frozen picture is built from it.
+            # 临时初始相位：首个显示窗口采集完整后快照，其余按常规裁剪。
+            # 在此之前不丢弃任何样本，冻结画面由它构建。
             if (self._prelock_frozen is None and self._stream_trace and
                     self._stream_trace[-1][0] > window_s):
                 self._prelock_frozen = [p for p in self._stream_trace
@@ -845,8 +813,7 @@ class WaveformWindow(tk.Toplevel):
                 keep_from = 0.0
         while len(self._stream_trace) > 2 and self._stream_trace[1][0] < keep_from:
             self._stream_trace.popleft()
-        # Hard cap (performance only): no drawing can use more than this many
-        # transitions, and an unbounded trace is both memory and repaint cost.
+        # 性能上限：绘制最多使用此数量的跳变，无上限轨迹同时消耗内存与重绘开销。
         if len(self._stream_trace) > TRACE_POINT_CAP:
             while len(self._stream_trace) > TRACE_POINT_CAP:
                 self._stream_trace.popleft()
@@ -914,21 +881,18 @@ class WaveformWindow(tk.Toplevel):
                 if not self._stream_trace:
                     self._stream_trace.append((0.0, int(self._stream_current_level or 0)))
                 self._prune_stream_trace()
-            # Repaint when the data changed, and always for the output-off
-            # baseline, whose sweep advances on wall time rather than frames.
+            # 数据变化即重绘，关断基线始终重绘（其扫描按墙钟推进）。
             if changed or self._stream_mode_code == 0:
                 self.redraw()
         except Exception as exc:
-            # One bad frame must never break the after() chain. That is what
-            # used to freeze this window on its last picture, with the serial
-            # thread still feeding a queue nobody drained, until restart.
+            # 单帧异常不得中断 after() 链。
             self._set_status(f"波形刷新异常：{exc}")
         finally:
             if self.continuous:
                 self._stream_redraw_after_id = self.after(WAVE_REDRAW_INTERVAL_MS,
                                                           self._poll_wave_stream)
 
-    # ---------------------------------------------------------- square model
+    # 方波模型
     def update_square_plan(self, pulses_per_step=None, pwm_mode=None):
         """Remember the square parameters that the downloaded strategy used.
 
@@ -951,7 +915,7 @@ class WaveformWindow(tk.Toplevel):
             mode_id = int(round(snapshot[0][2]))
         except (TypeError, ValueError):
             return False
-        return mode_id == 3          # MOD_SQUARE as reported by UART_QueueTelemetry
+        return mode_id == 3          # 遥测上报的 MOD_SQUARE
 
     def _refresh_square_model(self) -> bool:
         """Rebuild the gate traces and hand them to the acquisition buffer.
@@ -967,6 +931,8 @@ class WaveformWindow(tk.Toplevel):
         if snapshot is None or len(snapshot[0]) != 10:
             return False
         values = snapshot[0]
+        chop_async = snapshot[2] if len(snapshot) > 2 else 0
+        topology = snapshot[3] if len(snapshot) > 3 else 0
         try:
             freq = float(values[0])
             square_ratio = float(values[1])
@@ -983,8 +949,8 @@ class WaveformWindow(tk.Toplevel):
         if mode is None:
             mode = 0
         if mode != 2 and freq > 0.0 and carrier_hz > 0.0:
-            # ASYNC chopping decouples the carrier from N, and the telemetry row
-            # already carries the real carrier, so derive N from it.
+            # 异步斩波以遥测斩波频率为准，折算为每步等效脉冲数；
+            # 同步斩波按每步脉冲数与基波频率得到斩波频率。
             derived = int(round(carrier_hz / (6.0 * freq)))
             if derived >= 1:
                 pulses = derived
@@ -999,15 +965,10 @@ class WaveformWindow(tk.Toplevel):
             single = self._model_traces
         else:
             self._model_key = key
-            # 与实时帧同一口径：一相 U-V 线电压。模型本身就按差分定义电平，
-            # 直接取它的边沿序列即可，不再额外加工。
-            #
-            # 窗口左端要对齐到 U-V 由非正变正的那一刻，也就是正半周的第一个
-            # 上升沿，而不是电周期起点：180° 模式下两者恰好重合，120° 同步整
-            # 流时扇区 0 开头还有一段 0 电平（回流臂上管仍在导通），从那里起
-            # 画，屏幕上第一段就不是正脉冲，看上去像相位偏了。
-            # 不能反过来找"负→正"：120° 的正半周起点在 300°，那里之后是一整
-            # 段恒定的浮空电平，10 ms 窗口里一条跳变都没有。
+            # 与实时帧同一口径：一相 U-V 线电压，直接取边沿序列。
+            # 窗口左端对齐 U-V 由非正变正的第一个上升沿（正半周起点）：
+            # 180° 模式下与电周期起点重合；120° 同步整流时扇区 0 开头
+            # 有一段 0 电平，取电周期起点会使屏幕首段不是正脉冲。
             period = (1.0 / freq) if freq > 0.0 else 0.0
             shift = 0.0
             for edge_t, edge_level in self._square_model.edges(0.0, period):
@@ -1069,7 +1030,7 @@ class WaveformWindow(tk.Toplevel):
         self._wave_stream_owned = True
 
     def _draw_empty(self):
-        # A scope with no acquisition shows its zero baseline, not a placeholder message.
+        # 未采集的示波器显示零基线，不显示占位文字。
         self.redraw()
 
     def redraw(self):
@@ -1087,28 +1048,20 @@ class WaveformWindow(tk.Toplevel):
             now_rel = max(self._stream_now_rel, self._live_now_rel())
         else:
             now_rel = max(0.0, self._stream_now_rel)
-        # Two-stage presentation, no status text drawn on the plot:
-        #   * before the first phase marker the very first acquisition is held
-        #     frozen with the first pulse at the left edge - a provisional
-        #     initial phase that does not scroll or drift;
-        #   * as soon as a marker exists, the sweep locks to it and stays locked.
-        #     The newest marker whose whole window has already been acquired wins,
-        #     so a steady stream shows a fixed picture; when no marker is complete
-        #     yet the newest one is used and the sweep fills towards the right.
-        # No newer trigger simply keeps the last screen: never fall back to a
-        # free-running sweep, and never jump backwards to an older marker.
-        # DTC's real hysteresis waveform is NOT periodic (switching instants
-        # move with the flux error), so the PC derives a rising U-V zero crossing
-        # from the captured 3-phase gate states as its trigger. The displayed
-        # edges are always the raw captured data - only the window anchor is
-        # chosen; the waveform itself is never smoothed or re-timed.
+        # 两级展示，图上不绘制状态文字：
+        #   首个相位标记到达前，第一次采集冻结并保持首个脉冲在左边缘，作为不滚动、
+        #   不漂移的临时初始相位；
+        #   标记到达后扫描锁定到该标记并保持。采用整窗已采集的最新标记，使稳定流显示
+        #   固定画面；尚无完整标记时使用最新标记，扫描向右填充。
+        # 无更新触发时保持上一屏：不退回自由运行扫描，也不跳回旧标记。
+        # DTC 真实滞环波形非周期（开关时刻随磁链误差移动），上位机由捕获的三相门极
+        # 状态推导 U-V 上升过零作为触发。显示边沿始终为原始捕获数据，仅选择窗口锚点，
+        # 波形本身不做平滑或重定时。
         markers = self._stream_phase_markers
         trigger_level = None
         if self.continuous and markers:
-            # Keep the sweep locked, but let every new trigger REFRESH the
-            # screen with the newest real edges. Pass no max_age (a real
-            # edge never "expires") and forbid going backwards; a missing
-            # newer trigger simply keeps the last screen.
+            # 保持扫描锁定，但允许每个新触发用最新真实边沿刷新画面。
+            # 不传 max_age（真实边沿不会过期），禁止回退；缺少更新的触发则保持上一屏。
             chosen = choose_scope_trigger(markers, now_rel, window_s,
                                           not_before_s=self._trigger_view_start)
             if chosen is not None:
@@ -1119,9 +1072,7 @@ class WaveformWindow(tk.Toplevel):
             view_end = view_start + window_s
             trigger_level = self._trigger_view_level
         else:
-            # No crossing captured yet: hold the very first acquisition
-            # frozen, with the first pulse at the left edge as the
-            # provisional initial phase.
+            # 尚未捕获过零点：冻结第一次采集，首个脉冲置于左边缘作为临时初始相位。
             view_start = 0.0
             view_end = window_s
 
@@ -1149,17 +1100,14 @@ class WaveformWindow(tk.Toplevel):
             level = max(-1.0, min(1.0, float(level)))
             return y_mid - level * (y_mid - y_high)
 
-        # Both presentations show the same raw acquired edges; only the visible
-        # interval differs (frozen first window vs. trigger-anchored sweep).
+        # 两种展示使用同一批原始采集边沿，仅可视区间不同（冻结首窗与触发锚定扫描）。
         trace = (list(self._prelock_frozen)
                  if (not locked and self._prelock_frozen is not None)
                  else list(self._stream_trace))
         if not trace:
             trace = [(0.0, 0)]
-        # Find the actual level at the left edge of the display. When the sweep
-        # is locked and the marker's own samples were already pruned, the marker
-        # still carries the level that cycle started from, so the left edge shows
-        # the true state rather than a false 0 V line.
+        # 求显示左边缘的实际电平。扫描锁定且标记自身样本已被裁剪时，
+        # 标记仍保存该周期起始电平，左边缘显示真实状态。
         level_at_start = 0
         level_known = False
         for t, level in trace:
@@ -1203,7 +1151,7 @@ class WaveformWindow(tk.Toplevel):
             self.canvas.create_line(*points, fill=self.LINE_COLOR, width=1.4,
                                     capstyle=tk.ROUND, joinstyle=tk.ROUND)
 
-        # Frame lines only: the plot carries no status overlays or hint text.
+        # 仅绘制帧线，图上不叠加状态或提示文字。
         self.canvas.create_line(left, top, left, bottom, fill="#0b7895", dash=(4, 3), width=1.0)
         self.canvas.create_line(left, bottom, right, bottom, fill="#475569")
 
@@ -1228,37 +1176,25 @@ class WaveformWindow(tk.Toplevel):
             messagebox.showerror("导出失败", str(exc), parent=self)
 
 
-# ======================================================================
-# Normalized alpha-beta switch-vector trajectory window
-# ----------------------------------------------------------------------
-# EVENT frames (DTC / switch-angle / square) provide the full three-bit
-# U/V/W bridge state; PWM frames provide all three captured TIM1 duties.
-# Both paths are transformed with the centred-pole Clarke transform and then
-# divided by the active-vector magnitude (2/3), leaving direction and relative
-# dwell/duty only. The normalized integral advances 0.02 units per 50 us when
-# a full active vector is applied. It is intentionally NOT expressed in Wb and
-# does not read, assume, or retain a DC-link voltage.
+# 归一化 alpha-beta 开关矢量轨迹窗口：EVENT 帧（DTC/开关角/方波）提供完整
+# U/V/W 三位桥臂状态，PWM 帧提供三相捕获 TIM1 占空比。两路均经中心极 Clarke
+# 变换并按有源矢量模长（2/3）归一化，只保留方向与相对驻留/占空比。
+# 施加满有源矢量时归一化积分每 50 us 推进 0.02。不以 Wb 表示，
+# 也不读取、假设或保留母线电压。
 #
-# Only the integration constant is chosen, by centring the cloud on its
-# centroid - exactly the `ψ -= mean(ψ)` step of the reference. NO further
-# detrending / DC removal is applied: a steady periodic gate pattern has zero
-# mean voltage by construction (otherwise no steady flux could exist), and the
-# reference's `v - mean(v)` merely cancels the numerical DC of a finite
-# simulated array. On a live rolling window a line fit couples with the orbit
-# itself and visibly distorts it (measured: a 3-cycle SPWM circle turns into a
-# ~44% ellipse). The orbit is drawn EXACTLY as reconstructed: no shape
-# classification, no polygon/vertex verdict, no reference circle.
-# ======================================================================
+# 仅以质心居中确定积分常数（ψ -= mean(ψ)），不做进一步去趋势或直流消除：
+# 稳态周期门极模式平均电压本就为零，参考实现的 v - mean(v) 仅抵消有限仿真数组的
+# 数值直流。实时滚动窗口上做直线拟合会与轨道耦合，明显扭曲形状
+# （实测 3 周期 SPWM 圆变为约 44% 椭圆）。轨道严格按重建结果绘制，
+# 不做形状分类、顶点判定或参考圆。
 
-# Dimensionless flux normalization shared with Core/Src/dtc.c:
-# one full-scale active-vector interval of 50 us advances 0.02 normalized units.
-# Thus d(psi_norm)/dt = unit_voltage_vector / 2500 us. No Vdc value is used.
+# 与 Core/Src/dtc.c 共享无量纲磁链归一化：满量程有源矢量作用 50 us 推进 0.02
+# 归一化单位，即 d(psi_norm)/dt = 单位电压矢量 / 2500 us，不使用 Vdc。
 NORMALIZED_FLUX_TIMEBASE_US = 2500.0
 
-# Fixed alpha-beta frame for the flux-locus plot. NEVER adapt this to the data:
-# psi=0 stays at the canvas centre and 1 n.u. always maps to the same number of
-# pixels. Any real DC drift must remain VISIBLE as the orbit walking away from
-# the crosshair -- it is not to be hidden by centring or auto-scaling.
+# 磁链轨迹图固定 alpha-beta 坐标系，不随数据自适应：psi=0 始终在画布中心，
+# 1 归一化单位始终对应相同像素数。真实直流漂移须表现为轨道偏离十字线，
+# 不得通过居中或自动缩放掩盖。
 FIXED_FLUX_RANGE = 2.0
 
 
@@ -1357,48 +1293,36 @@ class FluxTrajectoryWindow(tk.Toplevel):
         self._flux_beta = 0.0
         self._prev_edge_t = None
         self._prev_edge_state = None
-        # Set after a link discontinuity. The first gate edge that follows spans
-        # a lost gap we cannot reconstruct, so its dt is ambiguous; we skip
-        # integrating exactly that one segment instead of wiping the whole locus.
+        # 链路间断后设置。随后首个门极边沿跨越无法重建的丢失间隙，其 dt 含义不明；
+        # 仅跳过该段积分，不清空整条轨迹。
         self._pending_gap = False
         self._traj = deque()               # (t_s, alpha_norm, beta_norm)
         self._data_seen = False
         self._last_packet_wall = time.monotonic()
         self._redraw_after_id = None
-        # Frames arrive on the serial reader thread. The sink integrates each
-        # frame IN PLACE on that thread, under this lock, instead of queueing it
-        # for the GUI. Flux must not depend on how fast the Canvas repaints:
-        # the old design integrated inside _poll_redraw() with a 12 ms budget,
-        # so any GUI stutter (window drag, dialog, slow paint) let the bounded
-        # queue overflow and silently drop the oldest frames. Every dropped
-        # frame is a lost slice of integration time, which bent the orbit -
-        # exactly the "waveform stalls for a moment and the flux plot goes
-        # wrong" complaint. Integration here is independent of the display.
+        # 帧由串口读线程送达，在该线程持锁就地积分，不入队给 GUI，
+        # 使磁链积分独立于 Canvas 重绘速度；GUI 卡顿不会造成帧丢失与积分时间缺口。
         self._flux_lock = threading.RLock()
         self._accept_frames = False
-        # Last PWM vector/period, used to integrate spans the firmware dropped.
+        # 最近一次 PWM 矢量与周期，用于补积分固件漏掉的区间。
         self._last_pwm_vec = None
         self._last_pwm_dt_us = 0.0
         self._pwm_gap_records = 0
-        # Status text produced by the reader thread, applied by the GUI loop.
+        # 读线程产生的状态文字，由 GUI 循环应用。
         self._pending_status = None
         self._stream_sink = self.enqueue_wave_stream_packet
         self._flux_window_ms = 1000
-        # Auto-centring view state (the original behaviour). The orbit is pinned
-        # to its own (time-weighted, low-pass smoothed) centroid so the locus
-        # stays centred as the rolling window prunes old samples and as a real DC
-        # drift walks it. The true reconstruction origin (psi = 0) is marked
-        # separately, so the constant DC offset stays visible instead of hidden.
+        # 自动居中视图状态（原始行为）。轨道 pinned 到自身（时间加权、低通平滑）质心，
+        # 使滚动窗口裁剪旧样本与真实直流漂移时轨迹保持居中；
+        # 真实重建原点（psi = 0）单独标记，恒定直流偏置仍可见。
         self._auto_center = True
         self._view_cx = 0.0
         self._view_cy = 0.0
         self._view_scale = 1.0
         self._view_init = False
         self._scale_init = False
-        # EVENT time base, mirrored from the firmware STREAM,START reply so
-        # normalized integration time and the rolling time window are correct.
-        # Defaults assume the common case core_clock_hz == event_tick_cycles·1e6
-        # (1 tick = 1 µs).
+        # EVENT 时基，镜像自固件 STREAM,START 应答，使归一化积分时间与滚动时间窗准确。
+        # 默认按常见情形 core_clock_hz == event_tick_cycles·1e6（1 拍 = 1 us）。
         self._core_clock_hz = 1_000_000.0
         self._event_tick_cycles = 1
 
@@ -1442,7 +1366,7 @@ class FluxTrajectoryWindow(tk.Toplevel):
         self.protocol("WM_DELETE_WINDOW", self.close_window)
         self._auto_start_capture()
 
-    # ---- acquisition -------------------------------------------------
+    # 采集
     def _auto_start_capture(self):
         if not self.winfo_exists() or self.continuous:
             return
@@ -1471,12 +1395,12 @@ class FluxTrajectoryWindow(tk.Toplevel):
         self._flux_window_ms = window_ms
         self.window_ms_var.set(str(window_ms))
 
-        # Frames arrive on the serial reader thread and are integrated there
-        # (see enqueue_wave_stream_packet); rendering stays on the GUI thread.
+        # 帧由串口读线程送达并在该线程积分（见 enqueue_wave_stream_packet），
+        # 渲染留在 GUI 线程。
         self._accept_frames = True
         self.app.add_wave_stream_subscriber(self._stream_sink)
 
-        # window_ms: local display window (default 1000 ms)
+        # window_ms：本地显示窗口（默认 1000 ms）
         try:
             info = self.app.acquire_wave_stream(self, window_ms)
             self._mode_code = info["mode_code"]
@@ -1502,8 +1426,7 @@ class FluxTrajectoryWindow(tk.Toplevel):
     def stop_capture(self, *, send_command: bool):
         was = self.continuous
         self.continuous = False
-        # Stop accepting frames before unsubscribing so a frame already in the
-        # reader thread cannot append to an orbit the user has just stopped.
+        # 退订前先停止接收帧，防止读线程中已在途的帧追加到用户刚停止的轨道。
         self._accept_frames = False
         if self._redraw_after_id is not None:
             try:
@@ -1511,9 +1434,8 @@ class FluxTrajectoryWindow(tk.Toplevel):
             except tk.TclError:
                 pass
             self._redraw_after_id = None
-        # Leave the shared stream. Only the last remaining consumer stops it
-        # on the wire, so closing this window cannot affect the line-voltage
-        # scope, and closing that scope cannot starve this window.
+        # 离开共享流。仅最后一个消费者在链路上停止，关闭本窗口不影响线电压示波器，
+        # 关闭该示波器也不会使本窗口断流。
         self.app.release_wave_stream(self, send_command=send_command and was)
         self._owns_stream = False
         self.app.remove_wave_stream_subscriber(self._stream_sink)
@@ -1527,8 +1449,7 @@ class FluxTrajectoryWindow(tk.Toplevel):
         self.destroy()
 
     def _reset_view(self):
-        # The reader thread may be integrating right now; take the lock so the
-        # orbit cannot be half-cleared underneath it.
+        # 读线程可能正在积分，持锁以防轨道被清到一半。
         with self._flux_lock:
             self._abs_time = 0.0
             self._flux_alpha = 0.0
@@ -1565,7 +1486,7 @@ class FluxTrajectoryWindow(tk.Toplevel):
         except tk.TclError:
             pass
 
-    # ---- stream processing ------------------------------------------
+    # 流处理
     def enqueue_wave_stream_packet(self, packet):
         """Serial-reader-thread sink: integrate this frame immediately.
 
@@ -1582,8 +1503,7 @@ class FluxTrajectoryWindow(tk.Toplevel):
         with self._flux_lock:
             self._integrate_packet(packet)
             if len(self._traj) > 140000:
-                # The GUI may be stalled (modal dialog, dragged window). Keep
-                # memory bounded here instead of relying on the repaint loop.
+                # GUI 可能卡顿（模态对话框、拖动窗口），在此约束内存。
                 self._prune_traj()
 
     def _integrate_packet(self, packet):
@@ -1596,29 +1516,15 @@ class FluxTrajectoryWindow(tk.Toplevel):
         frame_type, seq, count, dropped, payload = packet
         if frame_type == WAVE_STREAM_TYPE_RESET:
             mode_code = payload[0] if payload else 0
-            # A mode change (e.g. EVENT<->PWM) changes the data source, but the
-            # locus is the same normalized switch-vector integral, so we do NOT
-            # wipe the accumulated orbit; we only adopt the new mode and refresh
-            # the status. Wiping here used to collapse the trace to a few points
-            # whenever the link churned through resets in a "messy" state.
-            #
-            # The firmware keeps its frame sequence number running across a mode
-            # switch, so _integrate_packet() will NOT flag a discontinuity
-            # for us on the switch itself. But the data source really changed,
-            # so we must treat the first post-switch segment as ambiguous: mark
-            # a pending gap and drop any stale gate-edge state. This stops the
-            # first event/DTC segment after the switch from being integrated
-            # with the previous mode's last state (which would inject a bogus
-            # flux area and make the locus lurch). The single shared _abs_time
-            # timeline is simply continued, so timestamps stay monotonic across
-            # the seam and the sliding-window prune keeps working.
+            # 模式切换沿用同一归一化矢量积分轨道，不清空累积样本。
+            # 帧序号连续但数据源改变：切换后首段视为间隙并清除旧门极沿状态；
+            # 时间轴跨接缝保持单调。
             if mode_code != self._mode_code:
                 self._pending_gap = True
                 self._prev_edge_state = None
                 self._prev_edge_t = None
             if mode_code == 0:
-                # Reader thread: never write a Tk variable here. The GUI loop
-                # applies this text on its next tick.
+                # 读线程：此处绝不写 Tk 变量，状态文字由 GUI 循环下一拍应用。
                 self._pending_status = "当前无开关输出；等待启动调制输出。"
             self._mode_code = mode_code
             return
@@ -1636,13 +1542,9 @@ class FluxTrajectoryWindow(tk.Toplevel):
         elif frame_type == WAVE_STREAM_TYPE_DTC_COMPACT:
             self._process_dtc_compact_payload(payload, count)
         elif frame_type == WAVE_STREAM_TYPE_PWM:
-            # The capture ring can overflow (the 115200 link is slower than the
-            # carrier record rate). Every dropped record is a slice of time the
-            # integral must still advance by, otherwise the orbit creeps and
-            # distorts. The firmware reports how many records it dropped, so
-            # integrate that span with the last known vector (zero-order hold).
-            # Only a forward delta is usable: a restarted stream resets the
-            # counter to 0 and must not look like a 65535-record gap.
+            # 捕获环可能溢出（115200 链路慢于载波记录速率）。每丢一条记录都对应一段
+            # 积分须推进的时间，否则轨道蠕动变形。固件上报丢帧数，用最近已知矢量以零阶
+            # 保持补积分该段。仅前向增量可用：重启流会把计数清零，不应被当作 65535 条间隙。
             missing = 0
             if (self._mode_code == 2 and prev_dropped is not None
                     and dropped > prev_dropped):
@@ -1659,24 +1561,22 @@ class FluxTrajectoryWindow(tk.Toplevel):
             packed = payload[index * 2] | (payload[index * 2 + 1] << 8)
             delta_ticks = (packed >> 5) & 0x07FF
             state = packed & 0x07
-            # Convert EVENT ticks to microseconds using the firmware time base
-            # reported by CAPTURE,STREAM,START (core_clock_hz, event_tick_cycles).
+            # 用 CAPTURE,STREAM,START 上报的固件时基（core_clock_hz, event_tick_cycles）
+            # 将 EVENT 拍换算为微秒。
             seconds = delta_ticks * self._event_tick_cycles / self._core_clock_hz
             dt_us = seconds * 1_000_000.0
             self._abs_time += seconds
             t = self._abs_time
             if self._pending_gap:
-                # First edge after a link discontinuity: its dt spans a lost gap
-                # we cannot reconstruct, so skip integrating this one segment.
-                # We still advance the edge trackers so the next edge is normal.
+                # 链路间断后首个边沿：其 dt 跨越无法重建的丢失间隙，跳过该段积分；
+                # 仍推进边沿跟踪器使下个边沿正常。
                 self._pending_gap = False
                 self._prev_edge_t = t
                 self._prev_edge_state = state
                 continue
             if self._prev_edge_state is not None and dt_us > 0:
-                # The interval between two real gate edges applies the PREVIOUS
-                # three-phase state. Integrate its unit alpha-beta direction in
-                # normalized units: Δψn = uαβ · dt / 2500 us.
+                # 两个真实门极边沿之间的区间应用前一三相状态，按归一化单位积分其 alpha-beta
+                # 方向：Δψn = uαβ · dt / 2500 us。
                 v_alpha, v_beta = flux_voltage_vector(self._prev_edge_state)
                 self._flux_alpha += v_alpha * dt_us / NORMALIZED_FLUX_TIMEBASE_US
                 self._flux_beta += v_beta * dt_us / NORMALIZED_FLUX_TIMEBASE_US
@@ -1692,8 +1592,7 @@ class FluxTrajectoryWindow(tk.Toplevel):
             self._abs_time += seconds
             t = self._abs_time
             if self._pending_gap:
-                # First edge after a link discontinuity: skip integrating the one
-                # ambiguous segment that spans the lost gap, then resume normally.
+                # 链路间断后首个边沿：跳过跨越丢失间隙的那一段歧义积分，随后恢复正常。
                 self._pending_gap = False
                 self._prev_edge_t = t
                 self._prev_edge_state = state
@@ -1708,10 +1607,8 @@ class FluxTrajectoryWindow(tk.Toplevel):
             self._prev_edge_state = state
 
     def _process_pwm_payload(self, payload, count, missing=0):
-        # Records the firmware dropped before this frame: advance the integral
-        # by that many carrier periods using the last known vector. Without this
-        # the lost time is simply gone, so the orbit shrinks and turns even
-        # though every individual sample was integrated "correctly".
+        # 本帧之前固件丢弃的记录数：用最近已知矢量按对应载波周期数推进积分。
+        # 缺少此步时丢失的时间直接消失，即使每个样本积分正确，轨道仍会收缩变形。
         if missing > 0 and self._last_pwm_vec is not None and self._last_pwm_dt_us > 0.0:
             gap_us = missing * self._last_pwm_dt_us
             self._abs_time += gap_us * 1e-6
@@ -1720,8 +1617,8 @@ class FluxTrajectoryWindow(tk.Toplevel):
             self._pwm_gap_records += missing
             self._traj.append((self._abs_time, self._flux_alpha, self._flux_beta))
         for index in range(count):
-            # v2 layout: duty_u, duty_v, duty_w, period_lo, period_hi.
-            # All three duties are the firmware's captured TIM1 CCR values.
+            # v2 布局：duty_u, duty_v, duty_w, period_lo, period_hi。
+            # 三相占空比均为固件捕获的 TIM1 CCR 值。
             base = index * 5
             duty_u = payload[base]
             duty_v = payload[base + 1]
@@ -1729,13 +1626,11 @@ class FluxTrajectoryWindow(tk.Toplevel):
             period_word = payload[base + 3] | (payload[base + 4] << 8)
             period_us = max(1, period_word & 0x7FFF)
             dt_us = period_us
-            # Use the single shared timeline (_abs_time) so a switch between
-            # PWM and EVENT/DTC never produces a non-monotonic time axis.
+            # 使用单一共享时间轴 _abs_time，使 PWM 与 EVENT/DTC 切换时不产生非单调时间轴。
             self._abs_time += dt_us * 1e-6
             t = self._abs_time
-            # Per-carrier average of the same normalized centred-pole vector
-            # used by EVENT mode. All three captured duties are used; W is not
-            # reconstructed from U/V. The integral is independent of Vdc.
+            # 与 EVENT 模式相同的归一化中心极矢量按载波平均。使用全部三相捕获占空比，
+            # W 不由 U/V 推算；积分与 Vdc 无关。
             v_alpha, v_beta = flux_pwm_voltage_vector(duty_u, duty_v, duty_w)
             self._flux_alpha += v_alpha * dt_us / NORMALIZED_FLUX_TIMEBASE_US
             self._flux_beta += v_beta * dt_us / NORMALIZED_FLUX_TIMEBASE_US
@@ -1761,19 +1656,15 @@ class FluxTrajectoryWindow(tk.Toplevel):
         self._redraw_after_id = None
         if not self.winfo_exists():
             return
-        # Flux integration happens on the serial reader thread (see
-        # enqueue_wave_stream_packet), NOT here: the orbit must not depend on
-        # this repaint loop. The GUI thread only applies status text produced
-        # off-thread and then paints the Canvas.
+        # 磁链积分在串口读线程完成（见 enqueue_wave_stream_packet），不在此处：
+        # 轨道不得依赖重绘循环。GUI 线程仅应用后台产生的状态文字并绘制 Canvas。
         pending = self._pending_status
         if pending is not None:
             self._pending_status = None
             self._set_status(pending)
         if self._owns_stream and self.continuous and self._data_seen:
-            # 不再主动 STOP+START 重建流：蓝牙/串口瞬断很常见，过去每 2 秒无包就
-            # 重发 CAPTURE,STREAM,STOP+START，在糟糕链路上频繁超时，正是“断链”观感
-            # 的来源，属于明确不要的自愈合。解码器已能优雅处理 seq 缺口
-            # （_pending_gap），链路恢复后数据会自然续传。这里仅标记“暂歇”，不发包。
+            # 不主动 STOP+START 重建流：解码器能处理 seq 缺口（_pending_gap），
+            # 链路恢复后数据自然续传；此处仅标记“暂歇”，不发包。
             if (time.monotonic() - self._last_packet_wall) > 8.0:
                 self._set_status("数据流暂歇，等待链路恢复…")
         if self._data_seen and not getattr(self, "_export_button_enabled", False) and len(self._traj) > 0:
@@ -1787,7 +1678,7 @@ class FluxTrajectoryWindow(tk.Toplevel):
             self._schedule_redraw()
 
 
-    # ---- drawing ----------------------------------------------------
+    # 绘制
     def redraw(self):
         canvas = self.canvas
         canvas.delete("all")
@@ -1795,12 +1686,9 @@ class FluxTrajectoryWindow(tk.Toplevel):
         h = max(320, canvas.winfo_height())
         cx, cy = w / 2.0, h / 2.0
         margin = 30.0
-        # Snapshot under the integrator lock: the reader thread appends to the
-        # orbit while this thread paints it. Cap the points fed to the O(n)
-        # passes below - a Canvas cannot resolve more than about one point per
-        # pixel, and pushing 100k points through the centroid / max-radius /
-        # translate passes every 30 ms starved Tk's event loop. Sub-sample
-        # uniformly and keep the newest point exact.
+        # 在积分锁下取快照：读线程持续向轨道追加样本而本线程绘制。限制喂给后续 O(n)
+        # 遍历的点数——Canvas 每像素至多分辨约一个点，每 30 ms 将 10 万点送入质心、
+        # 最大半径与平移遍历会饿死 Tk 事件循环。均匀二次采样并保留最新点精确。
         with self._flux_lock:
             self._prune_traj()
             source = list(self._traj)
@@ -1817,18 +1705,13 @@ class FluxTrajectoryWindow(tk.Toplevel):
                               fill="#64748b", font=("TkDefaultFont", 11))
             return
 
-        # Centre the orbit on its own (low-pass smoothed) centroid and smooth the
-        # scale, so the locus sits at the view origin and never jumps as the
-        # sliding window prunes old samples. The true reconstruction origin
-        # (psi = 0) is marked separately so the constant DC offset stays visible.
+        # 以轨道自身（低通平滑）质心居中并平滑缩放，使滑动窗口裁剪旧样本时画面不跳动；
+        # 真实重建原点（psi = 0）单独标记，恒定直流偏置仍可见。
         pts = points
         n = len(pts)
-        # EVENT/PWM records are NOT equally spaced in time (one gate edge or one
-        # carrier period produces one sample). Averaging by point count
-        # over-weights short intervals and shifts the drawn orbit off-centre.
-        # Use the TIME-weighted centroid of the reconstructed flux instead:
-        # that is the physically meaningful integration constant, and it cannot
-        # distort the shape (it is a rigid translation only).
+        # EVENT/PWM 记录时间间隔不均（一条门极边沿或一个载波周期产生一条样本）。
+        # 按点数平均会过高加权短间隔，使绘制轨道偏离中心。采用重建磁链的时间加权质心：
+        # 这是物理上有意义的积分常数，且只作刚体平移，不扭曲形状。
         if self._auto_center and n > 1:
             total_dt = 0.0
             weighted_a = 0.0
@@ -1869,27 +1752,25 @@ class FluxTrajectoryWindow(tk.Toplevel):
         canvas.create_text(w - margin - 2, cy - 8,
                            text="视图中心（时间加权质心）" if self._auto_center else "ψ=0（真实原点）",
                            anchor="ne", fill="#94a3b8", font=("TkDefaultFont", 8))
-        # True reconstruction origin (psi = 0): off-centre by the constant DC offset.
+        # 真实重建原点（psi = 0）：因恒定直流偏置而偏离中心。
         ox = cx - self._view_cx * scale
         oy = cy + self._view_cy * scale
         canvas.create_line(ox - 4, oy, ox + 4, oy, fill="#9aa3af", width=1)
         canvas.create_line(ox, oy - 4, ox, oy + 4, fill="#9aa3af", width=1)
         canvas.create_text(ox + 5, oy - 5, text="ψ=0", anchor="nw", fill="#9aa3af", font=("TkDefaultFont", 8))
 
-        # Keep every corner, drop straight-run / repeated-lap samples. The orbit
-        # itself is unchanged; only the Tk call size is bounded.
+        # 保留所有拐角，剔除直线段与重复绕行样本；轨道本身不变，仅约束 Tk 调用规模。
         poly = flux_decimate_polyline(centred, to_px, min_px=1.2)
         if len(poly) >= 4:
             canvas.create_line(*poly, fill="#1d4ed8", width=1.2,
                                capstyle=tk.ROUND, joinstyle=tk.ROUND)
 
-        # current flux point (already centred)
+        # 当前磁链点（已居中）
         ca, cb = centred[-1][1], centred[-1][2]
         px, py = to_px(ca, cb)
         canvas.create_oval(px - 3, py - 3, px + 3, py + 3, outline="", fill="#b42318")
 
-        # Neutral, non-interpretive information only - deliberately NO shape
-        # verdict, vertex count or reference circle.
+        # 仅显示中性信息，刻意不给出形状判定、顶点数或参考圆。
         if self._mode_code == 2:
             source = "PWM 三相实测占空比 U/V/W（未反推）"
         else:
@@ -1898,7 +1779,8 @@ class FluxTrajectoryWindow(tk.Toplevel):
         ratio_note = ""
         snapshot = getattr(self.app, "_latest_telemetry", None)
         if snapshot is not None:
-            values, stamp = snapshot
+            values = snapshot[0]
+            stamp = snapshot[1]
             if len(values) >= 3 and (time.monotonic() - stamp) < 3.0:
                 try:
                     mode_id = int(round(float(values[2])))
@@ -1918,9 +1800,9 @@ class FluxTrajectoryWindow(tk.Toplevel):
         canvas.create_text(margin + 4, margin + 4, text=info, anchor="nw",
                            fill="#334155", font=("TkDefaultFont", 9))
 
-    # ---- export -----------------------------------------------------
+    # 导出
     def export_csv(self):
-        # Snapshot so the reader thread may keep integrating during the dialog.
+        # 取快照，使对话框期间读线程仍可继续积分。
         with self._flux_lock:
             rows = list(self._traj)
         if not rows:

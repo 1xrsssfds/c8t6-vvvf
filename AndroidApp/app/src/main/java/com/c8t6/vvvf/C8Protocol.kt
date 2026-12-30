@@ -49,6 +49,24 @@ object C8Protocol {
     const val WAVE_DPWM3 = 8
     const val WAVE_COUNT = 9
 
+    /** 线协议波形名，索引与固件 s_waveform_names 一致。 */
+    val WAVE_WIRE_NAMES = listOf(
+        "SPWM", "DPWM0", "DPWM1", "DPWM2", "DPWM_MIN", "DPWM_MAX",
+        "THI_SIN", "THI_TRI", "DPWM3"
+    )
+
+    /** 波形 ID 转线协议名。 */
+    fun waveformWireName(waveformId: Int): String =
+        WAVE_WIRE_NAMES.getOrNull(waveformId) ?: "SPWM"
+
+    /** 线协议波形名转波形 ID；未知名字返回 null。 */
+    fun waveformIdFromWire(name: String): Int? =
+        WAVE_WIRE_NAMES.indexOf(name.trim()).takeIf { it >= 0 }
+
+    /** 方波续流线协议名集合，与固件 s_square_pwm_names 一致。 */
+    val SQUARE_PWM_WIRE_NAMES = setOf("DIODE", "SYNC_RECT", "THREE_PHASE")
+    const val SQUARE_PWM_WIRE_DEFAULT = "DIODE"
+
     const val WAVE_STREAM_MAGIC_0 = 0xA5
     const val WAVE_STREAM_MAGIC_1 = 0x5A
     const val WAVE_STREAM_TYPE_PWM = 1
@@ -233,9 +251,9 @@ object C8Protocol {
     }
 
     /**
-     * Legacy type-3 DTC record: 5-bit delta in 8 µs units plus a 3-bit gate
-     * state; code 31 escapes to a little-endian uint16 delta. Kept for the
-     * older DTC firmware traces that the PC host also decodes.
+     * Compact type-3 DTC record: 5-bit delta in 8 µs units plus a 3-bit gate
+     * state; code 31 escapes to a little-endian uint16 delta. The PC host
+     * decodes the same record format.
      */
     data class DtcCompactRecord(val deltaTicks8us: Int, val state: Int)
 
@@ -300,12 +318,37 @@ object C8Protocol {
         }
     }
 
-    /** Ten-field ASCII telemetry line produced by the firmware. */
-    fun telemetry(line: String): DoubleArray? {
-        val fields = line.split(',')
-        if (fields.size != 10) return null
-        val values = fields.map { it.trim().toDoubleOrNull() ?: return null }
-        return if (values.all { it.isFinite() }) values.toDoubleArray() else null
+    /** 遥测行解析结果；carrierField 保留原文（SWAngle 模式为 bank 策略名）。 */
+    data class TelemetryFrame(
+        val frequencyHz: Double, val ratio: Double, val modeId: Int, val waveformId: Int,
+        val carrierField: String,
+        val iu: Double, val iv: Double, val iw: Double,
+        val busV: Double, val tempRaw: Double,
+        val chopAsync: Int?, val topology: Int?
+    )
+
+    /** 解析固件遥测行（10～12 字段，波形/bank 字段为名字字符串）。 */
+    fun telemetry(line: String): TelemetryFrame? {
+        val fields = line.split(',').map { it.trim() }
+        if (fields.size != 10 && fields.size != 11 && fields.size != 12) return null
+        val waveformId = waveformIdFromWire(fields.getOrNull(3) ?: return null) ?: return null
+        fun num(index: Int): Double? =
+            fields.getOrNull(index)?.toDoubleOrNull()?.takeIf { it.isFinite() }
+        val f0 = num(0) ?: return null
+        val f1 = num(1) ?: return null
+        val f2 = num(2)?.toInt() ?: return null
+        val f5 = num(5) ?: return null
+        val f6 = num(6) ?: return null
+        val f7 = num(7) ?: return null
+        val f8 = num(8) ?: return null
+        val f9 = num(9) ?: return null
+        return TelemetryFrame(
+            frequencyHz = f0, ratio = f1, modeId = f2,
+            waveformId = waveformId, carrierField = fields[4],
+            iu = f5, iv = f6, iw = f7, busV = f8, tempRaw = f9,
+            chopAsync = fields.getOrNull(10)?.toIntOrNull(),
+            topology = fields.getOrNull(11)?.toIntOrNull()
+        )
     }
 
     fun deadtimeNsToUs(ns: Long): Double = ns / 1000.0

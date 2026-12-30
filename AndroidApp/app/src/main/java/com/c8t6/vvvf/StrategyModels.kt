@@ -99,6 +99,23 @@ fun bankFamilyOf(bankId: Int): String = when {
     else -> BANK_FAMILY_EP
 }
 
+/** bank ID 转线协议名：65535 为 AUTO，计算型用固定名，其余查目录。 */
+fun bankWireName(bankId: Int, banks: List<ChmBank>): String {
+    if (bankId == 65535) return "AUTO"
+    computedBankName(bankId)?.let { return it }
+    return banks.firstOrNull { it.id == bankId }?.name ?: bankId.toString()
+}
+
+/** 线协议 bank 名转 ID：AUTO 为 65535，计算型与目录名反查；未知返回 null。 */
+fun bankIdFromWireName(name: String, banks: List<ChmBank>): Int? {
+    val text = name.trim()
+    if (text == "AUTO" || text == "65535") return 65535
+    COMPUTED_BANK_NAMES.forEachIndexed { index, computed ->
+        if (computed.equals(text, ignoreCase = true)) return COMPUTED_BANK_BASE + index
+    }
+    return banks.firstOrNull { it.name.equals(text, ignoreCase = true) }?.id
+}
+
 // ----- DTC 磁链轨迹：对外开放六边形/十八边形/圆形，内核保留 12c+6 通用构造 -----
 
 const val DTC_EDGES_AUTO = 0
@@ -122,6 +139,9 @@ fun dtcShapeEncode(edges: Int, ratioLimit1F: Boolean): Int =
     edges * 2 + if (ratioLimit1F) 1 else 0
 
 fun dtcShapeDecode(shape: Int): Pair<Int, Boolean> = (shape shr 1) to (shape and 1 != 0)
+
+/** 线协议模式令牌归一化：SWAngle 与 CHM 表示同一调制模式。 */
+fun normalizeModeToken(token: String): String = if (token == "SWAngle") "CHM" else token
 
 data class ChmBank(
     val id: Int,
@@ -158,7 +178,7 @@ data class CascadeTier(
         globalIndex: Int,
         parentIndex: Int,
         localIndex: Int,
-        validBankIds: Set<Int>
+        banks: List<ChmBank>
     ): String {
         require(group == "A" || group == "D")
         require(ratioMin >= 0.0 && ratioMin.isFinite() && ratioMin < ratioMax &&
@@ -184,7 +204,7 @@ data class CascadeTier(
         require(carrierStartX10 in 1..1_000_000 && carrierEndX10 in 1..1_000_000 &&
             carrierExpX1000 in 1..100_000) { "载波参数超出范围" }
         require(mode != "SYNC" || syncRatio in 2..65535) { "同步载波比必须在 2～65535" }
-        require(mode != "CHM" || bankId == 65535 || bankId in validBankIds) {
+        require(mode != "CHM" || bankId == 65535 || bankId in banks.map { it.id }.toSet()) {
             "开关角策略 ID 不在当前 poly_model 策略表中"
         }
 
@@ -201,9 +221,9 @@ data class CascadeTier(
             scale(ratioMin, 1_000_000, "级联调制比下限").toString(),
             scale(ratioMax, 1_000_000, "级联调制比上限").toString(),
             mode,
-            (if (mode == "ASYNC" || mode == "SYNC") waveformId else 0).toString(),
+            if (mode == "ASYNC" || mode == "SYNC") C8Protocol.waveformWireName(waveformId) else "SPWM",
             cm, carrierStartX10.toString(), carrierEndX10.toString(), carrierExpX1000.toString(),
-            syncRatio.toString(), bankId.toString(), if (randomOn) "1" else "0",
+            syncRatio.toString(), bankWireName(bankId, banks), if (randomOn) "1" else "0",
             randomAmp.toString(), randomInterval.toString()
         )
         fields += hfiFields(
@@ -214,21 +234,21 @@ data class CascadeTier(
     }
 
     companion object {
-        fun fromProtocol(fields: List<String>): CascadeTier {
+        fun fromProtocol(fields: List<String>, banks: List<ChmBank>): CascadeTier {
             require(fields.size == 19 || fields.size == 25)
             require(fields[0] == "PARAM" && fields[1] == "CASCADE")
             val tier = CascadeTier(
                 ratioMin = fields[6].toDouble() / 1_000_000.0,
                 ratioMax = fields[7].toDouble() / 1_000_000.0,
-                mode = fields[8],
-                waveformId = fields[9].toInt(),
+                mode = normalizeModeToken(fields[8]),
+                waveformId = C8Protocol.waveformIdFromWire(fields[9]) ?: C8Protocol.WAVE_SPWM,
                 carrierMode = fields[10],
                 carrierStart = fields[11].toDouble() / 10.0,
                 carrierEnd = fields[12].toDouble() / 10.0,
                 carrierExponent = fields[13].toDouble() / 1000.0,
                 carrierFixed = fields[11].toDouble() / 10.0,
                 syncRatio = fields[14].toInt(),
-                bankId = fields[15].toInt(),
+                bankId = bankIdFromWireName(fields[15], banks) ?: 65535,
                 randomEnabled = fields[16] == "1",
                 randomRangeHz = fields[17].toDouble() / 10.0,
                 randomIntervalMs = fields[18].toDouble() / 1000.0
@@ -306,6 +326,7 @@ data class StrategySegment(
     var chmBankFamily: String = BANK_FAMILY_LOOKUP,
     var chmEpEdgeDeg: Int = 12,
 
+    var squarePwmWire: String = C8Protocol.SQUARE_PWM_WIRE_DEFAULT,
     var squareChopFields: MutableList<String> = mutableListOf(),
     var squareRandomFields: MutableList<String> = mutableListOf()
 ) {
@@ -328,6 +349,23 @@ data class StrategySegment(
             "SYNC" -> frequency * syncRatio
             "CHM" -> chmCarrier(frequency, bankId, banks)
             "DTC" -> 0.0
+            "SQUARE" -> {
+                val chop = squareChopFields
+                when (chop.firstOrNull()) {
+                    "ASYNC" -> {
+                        val startX10 = chop.getOrNull(1)?.toDoubleOrNull() ?: 0.0
+                        if (chop.size >= 4) {
+                            val endX10 = chop[2].toDoubleOrNull() ?: startX10
+                            val exponent = (chop[3].toDoubleOrNull() ?: 1000.0) / 1000.0
+                            curve(startX10 / 10.0, endX10 / 10.0, exponent, t)
+                        } else {
+                            startX10 / 10.0
+                        }
+                    }
+                    "SYNC" -> frequency * 6.0 * (chop.getOrNull(1)?.toDoubleOrNull() ?: 1.0)
+                    else -> frequency * 6.0
+                }
+            }
             "CASCADE" -> {
                 val ratio = ratioAt(frequency)
                 val tier = cascadeTiers.firstOrNull { ratio >= it.ratioMin && ratio < it.ratioMax }
@@ -344,7 +382,7 @@ data class StrategySegment(
         }
     }
 
-    fun toProtocolLine(tag: String, index: Int, validBankIds: Set<Int>): String {
+    fun toProtocolLine(tag: String, index: Int, banks: List<ChmBank>): String {
         require(tag == "ASEG" || tag == "DSEG")
         require(frequencyStartHz >= 0.0 && frequencyEndHz > frequencyStartHz && frequencyEndHz <= 20_000.0) {
             "频段 ${index + 1} 必须满足 0 ≤ 起点 < 终点 ≤ 20000 Hz"
@@ -371,7 +409,7 @@ data class StrategySegment(
                     require(cs in 1..1_000_000 && ce in 1..1_000_000 && exp in 1..100_000)
                     fields += listOf(cs.toString(), ce.toString(), exp.toString())
                 }
-                fields += waveformId.toString()
+                fields += C8Protocol.waveformWireName(waveformId)
                 fields += ratioFields()
                 val randomOn = randomEnabled
                 fields += if (randomOn) "1" else "0"
@@ -384,14 +422,14 @@ data class StrategySegment(
             }
             "SYNC" -> {
                 require(syncRatio in 2..65535)
-                fields += listOf(syncRatio.toString(), waveformId.toString())
+                fields += listOf(syncRatio.toString(), C8Protocol.waveformWireName(waveformId))
                 fields += ratioFields()
             }
             "CHM" -> {
-                require(bankId == 65535 || bankId in validBankIds) {
+                require(bankId == 65535 || bankId in banks.map { it.id }.toSet()) {
                     "开关角策略 ID $bankId 不存在于 poly_model 模型中"
                 }
-                fields += bankId.toString()
+                fields += bankWireName(bankId, banks)
                 fields += ratioFields()
                 if (computedBankName(bankId) != null) {
                     require(chmEpEdgeDeg in 0..30) { "EP 边缘角 EDGE 必须为 0～30°" }
@@ -414,11 +452,13 @@ data class StrategySegment(
                 var previousHigh = -1.0
                 cascadeTiers.forEachIndexed { tierIndex, tier ->
                     require(tier.ratioMin >= previousHigh) { "级联策略区间重叠或顺序错误" }
-                    require(tier.mode != "CHM" || tier.bankId == 65535 || tier.bankId in validBankIds)
+                    require(tier.mode != "CHM" || tier.bankId == 65535 || tier.bankId in banks.map { it.id }.toSet())
                     previousHigh = tier.ratioMax
                 }
             }
             "SQUARE" -> {
+                // 续流方式名固定跟随模式名；载波块可省略。
+                fields += squarePwmWire
                 if (squareChopFields.isNotEmpty()) {
                     fields += squareChopFields
                     fields += ratioFields()
@@ -540,7 +580,7 @@ data class StrategySegment(
             val legacyGeometry = t[next] == "DTCGEO"
             val geometry = t.subList(next + 1, next + 3).map { it.toInt() }
             val radiusNormX1000 = if (legacyGeometry) {
-                require(geometry[1] in 1..3000) { "旧版 DTC 几何半径超出范围" }
+                require(geometry[1] in 1..3000) { "DTCGEO 几何半径超出范围" }
                 (geometry[1] * 1000 + 400) / 800
             } else geometry[1]
             require(geometry[0] in 1000..20000 && radiusNormX1000 in 1..4000) {
@@ -655,12 +695,12 @@ data class StrategySegment(
             return out
         }
 
-        fun parseProtocolLine(line: String): StrategySegment {
+        fun parseProtocolLine(line: String, banks: List<ChmBank>): StrategySegment {
             val t = line.trim().split(',')
             require(t.size >= 5 && t[0] in listOf("ASEG", "DSEG", "SEG"))
             var p = 5
             val segment = StrategySegment(
-                mode = t[2],
+                mode = normalizeModeToken(t[2]),
                 frequencyStartHz = t[3].toDouble() / 10.0,
                 frequencyEndHz = t[4].toDouble() / 10.0
             )
@@ -691,7 +731,7 @@ data class StrategySegment(
                         segment.carrierEndHz = t[p++].toDouble() / 10.0
                         segment.carrierExponent = t[p++].toDouble() / 1000.0
                     }
-                    segment.waveformId = t[p++].toInt()
+                    segment.waveformId = C8Protocol.waveformIdFromWire(t[p++]) ?: C8Protocol.WAVE_SPWM
                     parseRatio()
                     segment.randomEnabled = t[p++] == "1"
                     if (segment.randomEnabled) {
@@ -701,11 +741,11 @@ data class StrategySegment(
                 }
                 "SYNC" -> {
                     segment.syncRatio = t[p++].toInt()
-                    segment.waveformId = t[p++].toInt()
+                    segment.waveformId = C8Protocol.waveformIdFromWire(t[p++]) ?: C8Protocol.WAVE_SPWM
                     parseRatio()
                 }
                 "CHM" -> {
-                    segment.bankId = t[p++].toInt()
+                    segment.bankId = bankIdFromWireName(t[p++], banks) ?: 65535
                     parseRatio()
                     if (p < t.size && t[p].startsWith("EDGE=")) {
                         val edge = t[p].removePrefix("EDGE=").toIntOrNull()
@@ -721,6 +761,10 @@ data class StrategySegment(
                 "SQUARE" -> {
                     segment.squareChopFields = mutableListOf()
                     segment.squareRandomFields = mutableListOf()
+                    // 续流方式名跟随模式名；行中没有该字段时按默认续流处理。
+                    if (t.getOrNull(p) in C8Protocol.SQUARE_PWM_WIRE_NAMES) {
+                        segment.squarePwmWire = t[p++]
+                    }
                     when (t.getOrNull(p)) {
                         "SYNC" -> if (p + 1 < t.size) {
                             segment.squareChopFields = mutableListOf("SYNC", t[p + 1])
@@ -757,9 +801,9 @@ data class StrategySegment(
             return segment
         }
 
-        fun parseCascadeProtocol(fields: List<String>): Triple<Int, Int, CascadeTier> {
+        fun parseCascadeProtocol(fields: List<String>, banks: List<ChmBank>): Triple<Int, Int, CascadeTier> {
             require(fields.size == 19 || fields.size == 25)
-            return Triple(fields[4].toInt(), fields[5].toInt(), CascadeTier.fromProtocol(fields))
+            return Triple(fields[4].toInt(), fields[5].toInt(), CascadeTier.fromProtocol(fields, banks))
         }
     }
 }
@@ -802,7 +846,7 @@ fun chmCarrier(frequencyHz: Double, bankId: Int, banks: List<ChmBank>): Double {
 fun validateStrategyRanges(
     segments: List<StrategySegment>,
     label: String,
-    validBankIds: Set<Int>
+    banks: List<ChmBank>
 ): Int {
     require(segments.isNotEmpty() && segments.size <= C8Protocol.MAX_SEGMENTS) {
         "$label 频段数量必须为 1～${C8Protocol.MAX_SEGMENTS}"
@@ -817,7 +861,7 @@ fun validateStrategyRanges(
                 "$label 第 $index 段与第 ${index + 1} 段频率不连续"
             }
         }
-        segment.toProtocolLine(if (label == "加速") "ASEG" else "DSEG", index, validBankIds)
+        segment.toProtocolLine(if (label == "加速") "ASEG" else "DSEG", index, banks)
         if (segment.mode == "CASCADE") cascadeCount += segment.cascadeTiers.size
     }
     require(cascadeCount <= C8Protocol.MAX_CASCADE_TIERS) {

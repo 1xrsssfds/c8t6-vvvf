@@ -1,15 +1,19 @@
 #include "app_switchangle.h"
+#include "main.h"
+#include "boot_meta.h"
+#include "swa_catalog.h"
 #include "adc_measurement.h"
 #include "electrical_phase.h"
 #include "wave_capture.h"
 #include "timing_clock.h"
 #include "stm32f1xx_hal.h"
+#include "stm32f1xx_hal_flash_ex.h"
 #include <string.h>
 
 extern TIM_HandleTypeDef htim1;
 extern TIM_HandleTypeDef htim2;
 
-/* ================= 基本配置 ================= */
+/* 基本配置 */
 
 #define SWA_ARR                 65535U
 #define SWA_MAX_FREQ_X10        2000U
@@ -18,20 +22,15 @@ extern TIM_HandleTypeDef htim2;
 #define SWA_MAX_ANGLES          16U
 #define SWA_MAX_EVENTS          66U
 
-/* ================= 用户可调参数 ================= */
+/* 用户可调参数 */
 
 /*
  * 调度裕量，单位：tick，当前 1 tick = 1us。
  * schedule_phase_from() 中，已经到达或距离当前时间小于该值的边沿会直接补写电平。
  */
 #ifndef SWA_NOW_MARGIN
-/*
- * Do not pre-consume future edges. The output is changed by the IRQ handler,
- * not directly by the timer compare unit; a wide look-ahead window can swallow
- * narrow but valid switch-angle pulses. Keep this at zero so only edges that
- * are actually due are applied. If board-specific latency requires a margin,
- * it must remain strictly smaller than the minimum planned pulse width.
- */
+/* 不预消费未来边沿：输出由中断改变，前瞻窗口过大会吞掉窄但有效的开关角脉冲。
+   保持为 0，只执行已到期的边沿；若需裕量须严格小于最小计划脉宽。 */
 #define SWA_NOW_MARGIN          0U
 #endif
 
@@ -80,16 +79,16 @@ extern TIM_HandleTypeDef htim2;
 #define SWA_HEALTH_STALL_LIMIT  8U
 #define SWA_HEALTH_EVENT_LIMIT  16U
 
-#define SWA_FORCE_ACTIVE        (0x5U << 4U)   /* OCxM = 101 */
-#define SWA_FORCE_INACTIVE      (0x4U << 4U)   /* OCxM = 100 */
+#define SWA_FORCE_ACTIVE        (0x5U << 4U)   /* OCxM = 101，PWM 模式 1 */
+#define SWA_FORCE_INACTIVE      (0x4U << 4U)   /* OCxM = 100，强制输出无效 */
 
 #define SWA_CCER_OUT_MASK       (TIM_CCER_CC1E | TIM_CCER_CC1NE | \
                                  TIM_CCER_CC2E | TIM_CCER_CC2NE | \
                                  TIM_CCER_CC3E | TIM_CCER_CC3NE)
 
-/* ================= 内部类型 ================= */
+/* 内部类型 */
 
-/* Timer period is limited to 65535 us; pack tick/state into one 32-bit word. */
+/* 定时器周期上限 65535 us，tick 与状态打包为一个 32 位字。 */
 typedef struct
 {
     uint32_t tick : 16;
@@ -104,8 +103,7 @@ typedef struct
     SwEvent_t  ev[SWA_MAX_EVENTS];
 } SwPhasePlan_t;
 
-/* Phase events need only 29 q-bits plus 3 state bits; discard 3 LSBs
- * of Q32 phase, which is far below timer/interrupt timing resolution. */
+/* 相位只需 29 位加 3 位状态；舍弃 Q32 相位低 3 位，远低于定时与中断分辨率。 */
 typedef struct
 {
     uint32_t q_div8 : 29;
@@ -129,7 +127,7 @@ typedef struct
     SwPhasePlan_t   plan[3];
 } SwPlanSet_t;
 
-/* ================= 全局状态 ================= */
+/* 全局状态 */
 
 static const ModelRegion_t *sel_bank     = 0;
 static uint16_t             sel_bank_num = 0;
@@ -178,24 +176,136 @@ static volatile bool        s_phase_reverse = false;
 
 /* A 相边沿表 */
 static QEv_t                s_aev[SWA_MAX_EVENTS];
-static QEv_t                s_qtmp[SWA_MAX_EVENTS];
+/* s_aev 仅在 build_phase_plan() 移位到暂存数组期间读取，循环内 sn == i，
+   可原地覆盖；build_a_generic() 同样按 aev_n <= i 排空 tmp[]。共用省 264 B SRAM。 */
+#define s_qtmp s_aev
 static uint8_t              a_init_state = 0;
 static uint8_t              aev_n = 0;
 
-/* ================= 计算型策略（CP / EP）状态 ================= */
+/* 计算型策略（CP / EP）状态 */
 /* 计算型策略（CP / EP）激活标志：为 true 时绕过 select_model()/查表路径。 */
 static bool        g_computed_active = false;
 static uint16_t    g_computed_id = 0U;             /* 相对 SWITCHANGLE_COMPUTED_BASE 的索引 */
-static PolyModel_t g_computed_sentinel;             /* 占位模型，仅用于变更检测 */
-float              g_computed_ep_edge_deg = 12.0f;  /* EP 边缘角(度)，可被命令覆盖 */
+static PolyModel_t g_computed_sentinel;             /* 占位模型，用于变更检测 */
+uint32_t           g_computed_ep_edge_deg = 12U;  /* EP 边缘角(度)，可被命令覆盖 */
 
-/* ================= 内部函数声明 ================= */
+/* Flash 开关角表运行时目录 */
+static PolyModel_t    s_dyn_model;
+static ModelRegion_t  s_dyn_region;
+static uint16_t       s_swa_count = 0U;
+static uint16_t       s_dyn_idx = 0xFFFFU;
+static bool           s_dynamic_active = false;
+static uint32_t       s_dyn_m_min_q = 0U;
+static uint32_t       s_dyn_m_max_q = 0U;
+
+static uint32_t swa_cat_addr_page(void)
+{
+    return BootMeta_CatPage();
+}
+
+static uint32_t swa_table_limit(void)
+{
+    /* 与 bootloader 一致：策略区起点为上界，随固件与策略实际大小伸缩。 */
+    return BootMeta_TableLimit();
+}
+
+static SwaCatHeader_t s_cat_hdr;
+static uint32_t s_cat_addr = 0xFFFFFFFFUL;
+
+static uint32_t swa_program_end(void)
+{
+    /* 固件末端以 meta 页记录为准，与 bootloader 分区一致。 */
+    return BootMeta_ProgramEnd();
+}
+
+static bool swa_entry_at(uint16_t idx, SwaCatEntry_t *e)
+{
+    /* 表区为 [策略区起点, 数据区末端)；区间外的表项无效。 */
+    uint32_t low = swa_table_limit();
+    uint32_t data_end = BootMeta_DataEnd();
+
+    if (s_cat_addr == 0xFFFFFFFFUL || idx >= s_cat_hdr.count) return false;
+    memcpy(e, (const void *)(s_cat_addr + sizeof(SwaCatHeader_t) +
+                             (size_t)idx * sizeof(SwaCatEntry_t)), sizeof(*e));
+    if (e->addr < low || (e->addr & 3U) != 0U || e->size < SWA_TBL_HEADER_SIZE ||
+        e->addr > data_end || e->size > data_end - e->addr) {
+        return false;
+    }
+    return true;
+}
+
+/* 直接校验 Flash 中的表头并返回指针，避免在调用栈上复制 92 字节表头。 */
+static const SwaTableHeader_t *swa_header_ptr(uint16_t idx)
+{
+    SwaCatEntry_t e;
+    const SwaTableHeader_t *th;
+    if (!swa_entry_at(idx, &e)) return NULL;
+    th = (const SwaTableHeader_t *)e.addr;
+    if (th->magic != SWA_TBL_MAGIC || th->version != SWA_TBL_VERSION ||
+        th->coeff_bits != 32U || th->a_num == 0U || th->seg_num == 0U ||
+        SWA_TBL_HEADER_SIZE + th->data_size > e.size) {
+        return NULL;
+    }
+    return th;
+}
+
+static void swa_runtime_load(void)
+{
+    uint32_t cat = swa_cat_addr_page();
+    s_swa_count = 0U;
+    s_cat_addr = 0xFFFFFFFFUL;
+    if (!SwaCatalog_CatValid(cat, &s_cat_hdr)) {
+        memset(&s_cat_hdr, 0, sizeof(s_cat_hdr));
+        s_cat_hdr.version = SWA_CAT_VERSION;
+        return;
+    }
+    s_cat_addr = cat;
+    for (uint16_t i = 0U; i < s_cat_hdr.count; ++i) {
+        if (swa_header_ptr(i) != NULL) s_swa_count++;
+    }
+}
+
+static bool swa_bind_bank(uint16_t idx)
+{
+    SwaCatEntry_t e;
+    const SwaTableHeader_t *th;
+    uint32_t data_size;
+    const uint8_t *base;
+
+    if (!swa_entry_at(idx, &e)) return false;
+    th = swa_header_ptr(idx);
+    if (th == NULL) return false;
+    data_size = SWA_TBL_HEADER_SIZE + th->data_size;
+    if (SwaCatalog_TableCrc32(e.addr, data_size) != th->crc32) return false;
+    /* off_* 为表头之后的 payload 相对偏移。 */
+    base = (const uint8_t *)e.addr + SWA_TBL_HEADER_SIZE;
+    s_dyn_model.a_num = th->a_num;
+    s_dyn_model.seg_num = th->seg_num;
+    s_dyn_model.q_shift = th->q_shift;
+    s_dyn_model.b = (const uint16_t *)(base + th->off_b);
+    s_dyn_model.c = (const poly_coeff_t *)(base + th->off_c);
+    s_dyn_model.lv = (const int8_t *)(base + th->off_lv);
+    s_dyn_model.seg_lut = (const uint8_t *)(base + th->off_seg_lut);
+    s_dyn_model.lut_off = (th->n_lut > 0U) ? (const uint16_t *)(base + th->off_lut_off) : NULL;
+    s_dyn_model.lut_n = (th->n_lut > 0U) ? (const uint16_t *)(base + th->off_lut_n) : NULL;
+    s_dyn_model.lut_m = (th->n_lut > 0U) ? (const uint16_t *)(base + th->off_lut_m) : NULL;
+    s_dyn_model.lut_a = (th->n_lut > 0U) ? (const int16_t *)(base + th->off_lut_a) : NULL;
+    s_dyn_m_min_q = th->m_min_q;
+    s_dyn_m_max_q = th->m_max_q;
+    s_dyn_region.start = 0U;
+    s_dyn_region.end = 65531U;
+    s_dyn_region.model = &s_dyn_model;
+    s_dyn_idx = idx;
+    return true;
+}
+
+/* 内部函数声明 */
 static uint64_t switchangle_read_now(void);
 static void build_a_from_angles(uint32_t *aq, uint8_t n, uint8_t init, uint32_t eps_q);
 static uint8_t computed_angles_q32(uint16_t cid, poly_m_t m_q, uint32_t *aq);
 static void build_current_set(SwPlanSet_t *set, uint16_t m_q16, uint32_t period);
 
-/* ================= 临界区 ================= */
+/* 临界区 */
 
 static inline uint32_t swa_crit_enter(void)
 {
@@ -222,7 +332,7 @@ static inline void swa_crit_exit(uint32_t pm)
     __set_PRIMASK(pm);
 }
 
-/* ================= 小工具 ================= */
+/* 小工具 */
 
 static inline uint8_t swap_vw_mask(uint8_t mask)
 {
@@ -288,23 +398,20 @@ static inline void apply_phase_states(void)
     uint32_t ccmr2 = TIM1->CCMR2 & ~TIM_CCMR2_OC3M;
 
     ccmr1 |= current_state[0] ? SWA_FORCE_ACTIVE : SWA_FORCE_INACTIVE;
-    /* Reverse means swap V/W output legs. Event plans stay expressed as U/V/W;
-       only the physical output-channel mapping changes. */
+/* 反转即交换 V/W 输出桥臂，事件计划仍按 U/V/W 表示。 */
     uint8_t channel2_state = s_phase_reverse ? current_state[2] : current_state[1];
     uint8_t channel3_state = s_phase_reverse ? current_state[1] : current_state[2];
     ccmr1 |= (channel2_state ? SWA_FORCE_ACTIVE : SWA_FORCE_INACTIVE) << 8U;
     ccmr2 |= channel3_state ? SWA_FORCE_ACTIVE : SWA_FORCE_INACTIVE;
 
-    /* Publish the three-phase state before recording the combined state mask. */
+/* 先发布三相状态，再记录合并状态掩码。 */
     TIM1->CCMR1 = ccmr1;
     TIM1->CCMR2 = ccmr2;
-    /* Tell the sampling chain that the shunts have just been switched: samples
-       inside the blanking window after this edge are dropped. */
+/* 通知采样链刚刚换相，消隐窗内的样本丢弃。 */
     ADC_MeasurementNotifySwitchEdge();
     if (WaveCapture_StreamActive() &&
         WaveCapture_StreamMode() == WAVE_CAPTURE_SWITCHANGLE_PHASE) {
-        /* Use the actual MCU output-pin levels and the switch-angle reference phase.
-           The phase-wrap service arms/closes one complete electrical cycle. */
+/* 以实际 MCU 引脚电平与开关角参考相位判定；相位环绕服务覆盖一个完整电周期。 */
         uint8_t actual_mask = (uint8_t)((GPIOA->IDR >> 8U) & 0x07U);
         WaveCapture_PhaseService(SwitchAngle_GetPhaseQ32(), actual_mask, DWT->CYCCNT);
     }
@@ -335,19 +442,14 @@ static inline void swa_disable_power_stage(void)
     swa_force_all_inactive();
 
     TIM1->CCER &= ~SWA_CCER_OUT_MASK;
-    /* Keep CC4E set (do NOT clear it): the TIM1_CC4 ADC trigger is the CH4
-       output event and is suppressed while CC4E is cleared. The sampler needs
-       it to fire inside the conduction window; CH4 itself drives no external
-       pin, so leaving it enabled only routes the trigger. */
+/* 保持 CC4E 置位：TIM1_CC4 的 ADC 触发为 CH4 输出事件，清 CC4E 会抑制触发；
+   CH4 不驱动外部引脚，仅用于内部触发通路。 */
 
-    /*
-     * 关键：同时清 MOE 和 AOE。
-     * 避免 AOE=1 时后续 update 自动重新打开 MOE。
-     */
+/* 同时清 MOE 与 AOE，防止 AOE=1 时后续更新自动重新打开 MOE。 */
     TIM1->BDTR &= ~(TIM_BDTR_MOE | TIM_BDTR_AOE);
 }
 
-/* ================= 模型求值 ================= */
+/* 模型求值 */
 
 static int64_t eval_raw(const PolyModel_t *mo, uint16_t ai, uint16_t x)
 {
@@ -361,17 +463,14 @@ static int64_t eval_raw(const PolyModel_t *mo, uint16_t ai, uint16_t x)
         s++;
     }
 
-    /* 段类型分发(uint8): 0xFF=多项式，其余=LUT 段序号。
-     * LUT 段走原始采样点线性插值，不参与多项式求值。 */
+/* 段类型：0xFF 为多项式，其余为 LUT 段序号；LUT 段走原始点线性插值。 */
     uint8_t lut_sel = mo->seg_lut[s];
     if (lut_sel != 0xFFU) {
         uint16_t off = mo->lut_off[lut_sel];
         uint16_t cnt = mo->lut_n[lut_sel];
         const uint16_t *mm = &mo->lut_m[off];
-        /* lut_a 布局为 [point][a_num]（行优先）：通道 ai 的第 p 点位于
-         * lut_a[p * a_num + ai]。必须按 a_num 步进跨点；若直接从
-         * &lut_a[off*a_num+ai] 连续取 aa[k]，读到的是同一采样点的下一个
-         * 通道(a_num>1 时通道间角度差可达数十度)，会在跳变段产生 90° 假值。 */
+/* lut_a 为 [point][a_num] 行优先布局，通道 ai 的第 p 点在 lut_a[p * a_num + ai]。
+   须按 a_num 步进跨点，连续读取会取到同一采样点的其他通道。 */
         uint16_t stride = (mo->a_num != 0U) ? mo->a_num : 1U;
         const int16_t *col = &mo->lut_a[ai];          /* 通道 ai 的列首 */
         int32_t y0 = (int32_t)col[(uint32_t)off * stride];
@@ -391,15 +490,14 @@ static int64_t eval_raw(const PolyModel_t *mo, uint16_t ai, uint16_t x)
             k++;
         }
         uint32_t m0 = mm[k], m1 = mm[k + 1U];
+        int32_t yk = (int32_t)col[(uint32_t)(off + k) * stride];
         int32_t y1 = (int32_t)col[(uint32_t)(off + k + 1U) * stride];
         if (m1 <= m0) {
-            return y0;
+            return yk;
         }
-        /* y = y0 + dy*(x-m0)/den，四舍五入。
-         * 全部用 32 位：dy∈[-16384,16384]（Q14 角度差），
-         * (x-m0)<65536，故 |dy*(x-m0)| < 2^31，num/den 走 M3 硬件
-         * UDIV（约 2~12 周期），避免 64 位软件除法的上百周期开销。 */
-        int32_t dy = y1 - y0;
+/* y = yk + dy*(x-m0)/den，四舍五入。全程 32 位：|dy*(x-m0)| < 2^31，
+   除法走 Cortex-M3 硬件 UDIV，不使用 64 位软件除法。 */
+        int32_t dy = y1 - yk;
         uint32_t den = m1 - m0;
         int32_t num = dy * (int32_t)(x - m0);
         if (num >= 0) {
@@ -407,7 +505,7 @@ static int64_t eval_raw(const PolyModel_t *mo, uint16_t ai, uint16_t x)
         } else {
             num -= (int32_t)(den >> 1U);
         }
-        return y0 + num / (int32_t)den;
+        return yk + num / (int32_t)den;
     }
 
     uint16_t x0 = mo->b[s];
@@ -421,8 +519,7 @@ static int64_t eval_raw(const PolyModel_t *mo, uint16_t ai, uint16_t x)
     } else if (x >= x1) {
         u = one;
     } else {
-        /* 四舍五入替代截断：u = round(num / den)。
-         * q_shift <= 15 时 (x - x0) << q_shift 不会溢出 uint32。 */
+/* 四舍五入：u = round(num / den)，q_shift <= 15 时 (x - x0) << q_shift 不溢出 uint32。 */
         uint32_t num = (uint32_t)(x - x0) << mo->q_shift;
         uint32_t den = (uint32_t)(x1 - x0);
         u = (num + (den >> 1U)) / den;
@@ -430,8 +527,7 @@ static int64_t eval_raw(const PolyModel_t *mo, uint16_t ai, uint16_t x)
 
     const poly_coeff_t *c = &mo->c[((uint32_t)ai * mo->seg_num + s) * 6U];
 
-    /* Horner：每步 +half LSB 后算术右移，四舍五入，误差 <= 0.5 LSB。
-     * ARM GCC 对负 int64_t 的 >> 为算术右移，与 c_eval_q12() 一致。 */
+/* Horner 每步加半个 LSB 后算术右移，误差不超过 0.5 LSB。 */
     const int64_t half64 = (int64_t)half;
     int64_t y = c[5];
     y = (((y * (int64_t)u) + half64) >> mo->q_shift) + c[4];
@@ -452,8 +548,7 @@ static uint32_t eval_angle_q32(const PolyModel_t *mo, uint16_t ai, uint16_t m)
         y = 0;
     }
 
-    /* Q32 = y * 2^32 / 2^q_shift，移位实现，避免 64 位软件除法。
-     * 加 2^(q_shift-1) 后右移 = 四舍五入，误差 <= 0.5 LSB。 */
+/* Q32 = y * 2^32 / 2^q_shift，移位实现并四舍五入，误差不超过 0.5 LSB。 */
     uint64_t rnd = ((uint64_t)1U << mo->q_shift) >> 1U;
     uint64_t val = (((uint64_t)y * (uint64_t)ELECTRICAL_PHASE_Q32_90) + rnd)
                    >> mo->q_shift;
@@ -465,7 +560,7 @@ static uint32_t eval_angle_q32(const PolyModel_t *mo, uint16_t ai, uint16_t m)
     return (uint32_t)val;
 }
 
-/* ================= 模型选择 ================= */
+/* 模型选择 */
 
 #define SWA_HYST_Q16 300U
 
@@ -473,10 +568,11 @@ static const PolyModel_t *select_model(uint16_t m)
 {
     static uint16_t cur = 0U;
 
-    const ModelRegion_t *R  = sel_bank ? sel_bank : model_regions;
-    uint16_t             RN = sel_bank ? sel_bank_num : model_region_num;
+    /* 查表模型仅来自动态表目录；未绑定表时无模型可选。 */
+    const ModelRegion_t *R  = sel_bank;
+    uint16_t             RN = sel_bank_num;
 
-    if (RN == 0U) {
+    if (R == 0 || RN == 0U) {
         return 0;
     }
 
@@ -504,7 +600,7 @@ static const PolyModel_t *select_model(uint16_t m)
     return R[cur].model;
 }
 
-/* ================= A 相边沿构建 ================= */
+/* A 相边沿构建 */
 
 static void sort_qev(QEv_t *a, uint8_t n)
 {
@@ -623,10 +719,8 @@ static void build_a_from_angles(uint32_t *aq, uint8_t n, uint8_t init, uint32_t 
 
     an = out;
 
-    /* Reuse the global phase scratch buffer instead of placing 264 bytes on
-       the stack while SwitchAngle_Process builds a new plan. The function is
-       single-threaded (main-loop only), and s_aev is populated before the
-       scratch buffer is reused by build_phase_plan(). */
+/* 复用全局相位暂存数组，避免在计划构建时占用 264 B 栈空间；
+   该函数仅主循环单线程调用。 */
     QEv_t *tmp = s_qtmp;
     uint16_t tn = 0U;
 
@@ -726,7 +820,7 @@ static void build_a_from_angles(uint32_t *aq, uint8_t n, uint8_t init, uint32_t 
     a_init_state = init;
 }
 
-/* ================= 三相计划构建 ================= */
+/* 三相计划构建 */
 
 static void build_phase_plan(SwPhasePlan_t *pl, uint8_t ph, uint32_t period)
 {
@@ -862,7 +956,7 @@ static void build_phase_plan(SwPhasePlan_t *pl, uint8_t ph, uint32_t period)
     pl->n = outn;
 }
 
-/* ================= 计划集构建 ================= */
+/* 计划集构建 */
 
 static void build_set(SwPlanSet_t *set, const PolyModel_t *mo, uint16_t m_q16, uint32_t period)
 {
@@ -882,6 +976,17 @@ static void build_set(SwPlanSet_t *set, const PolyModel_t *mo, uint16_t m_q16, u
 
     uint32_t eps_q = make_min_q(period);
 
+    /* 未绑定动态表且非计算型时无模型可用，输出空计划。 */
+    if (!g_computed_active && mo == 0) {
+        for (uint8_t p = 0U; p < 3U; p++) {
+            set->plan[p].n = 0U;
+            set->plan[p].init_state = 0U;
+        }
+        a_init_state = 0U;
+        aev_n = 0U;
+        return;
+    }
+
     if (g_computed_active) {
         /* 计算型策略（CP / EP）：归一化 q16 -> Q16 定点调制比，全程整数；
          * 复用强制互补 + 死区引擎。 */
@@ -893,7 +998,7 @@ static void build_set(SwPlanSet_t *set, const PolyModel_t *mo, uint16_t m_q16, u
             m_q = lo + (poly_m_t)(((uint64_t)m_q16 * (uint64_t)(hi - lo)
                                    + 32765ULL) / 65531ULL);
         }
-        const poly_m_t m_q_cap = 83492U;   /* 1.274 * POLY_M_ONE */
+        const poly_m_t m_q_cap = 83492U;   /* 1.274 × POLY_M_ONE */
         if (m_q > m_q_cap) m_q = m_q_cap;
 
         uint32_t aq[SWA_MAX_ANGLES];
@@ -909,20 +1014,13 @@ static void build_set(SwPlanSet_t *set, const PolyModel_t *mo, uint16_t m_q16, u
     }
 }
 
-/* ================= CP / EP 整型查表计算 =================
- * 计算型策略（CP/EP）：由调制比 m（与 EP 的边角 edge）直接算出第一象限开关角，
- * 不经过任何样条/查表。波形经 build_a_from_angles 复用与查表策略完全相同的
- * 半波互补事件构建，并走强制互补 + 死区的 switch-angle 引擎
- *（与 DPWM 载波路径无关，无直通风险）。
- *
- * CP: flag=0 -> 初电平 2(high) -> 活动态 1；EP: flag=1 -> 初电平 0(low) -> 活动态 0。
- * 计算型 bank 中 cp15..cp3 对应 cid 0..6，ep9..ep3 对应 cid 7..10。
- *
- * 每个 CP 开关角 = B_q32 + C * V：V 为调制比 m（或 k=m/1.274）的 Q15 定点，
- * B、C 为编译期预计算整型常量（与参考 calc.cpp / main.py reference_alpha_degrees
- * 的角度公式逐一对应）。EP 含运行时边角 edge（度），以整型推导。
- * 角度 ≤ SWA_ANGLE_EPS_Q32 或 ≥ (Q32_90 - eps) 视为“本区间不切换”被剔除。 */
-#define SWA_DEG_TO_Q32   11930464u   /* Q32 per degree (≈ Q32_90 / 90) */
+/* CP / EP 整型查表计算
+ * 由调制比 m 与 EP 边角直接算出第一象限开关角，复用 build_a_from_angles
+ * 构建半波互补事件，并走强制互补加死区的开关角引擎。
+ * CP: flag=0，初电平 2(high)、活动态 1；EP: flag=1，初电平 0(low)、活动态 0。
+ * CP15..CP3 对应 cid 0..6，EP9..EP3 对应 cid 7..10。
+ * 每个 CP 开关角 = B_q32 + C * V，V 为调制比 m（或 k=m/1.274）的 Q15 定点。 */
+#define SWA_DEG_TO_Q32   11930464u   /* 每度对应的 Q32 增量（约 Q32_90 / 90） */
 
 static const int32_t  s_cpB[7][7] = {
     { 715828190,  818088872,  818088872,  920350237,  920350237, 1022611602, 1022611602},
@@ -950,7 +1048,7 @@ static uint8_t computed_angles_q32(uint16_t cid, poly_m_t m_q, uint32_t *aq)
     int32_t  Vk = (int32_t)(((int64_t)Vm * 32768) / 41727);       /* k=m/1.274 -> Q15 */
     /* CP9/CP7/CP5 (cid 3..5) 由 k 调制，其余 CP 由 m 调制 */
     int32_t  V  = ((cid >= 3U) && (cid <= 5U)) ? Vk : Vm;
-    uint32_t edge_q32 = (uint32_t)((int)g_computed_ep_edge_deg) * SWA_DEG_TO_Q32; /* edge(度)->Q32 */
+    uint32_t edge_q32 = g_computed_ep_edge_deg * SWA_DEG_TO_Q32; /* edge(度)->Q32 */
     uint8_t  out = 0U;
 
     if (cid <= 6U) {
@@ -969,7 +1067,7 @@ static uint8_t computed_angles_q32(uint16_t cid, poly_m_t m_q, uint32_t *aq)
     uint8_t  nc = 0U;
 
     if (cid == 7U) {                                   /* EP9 */
-        cand[nc++] = (uint32_t)(((uint64_t)edge_q32 * (uint64_t)Vk) >> 15); /* edge*k */
+        cand[nc++] = (uint32_t)(((uint64_t)edge_q32 * (uint64_t)Vk) >> 15); /* 边沿角乘 k */
         cand[nc++] = (uint32_t)( 715828190 +   7646 * Vk);                   /* 60+21k  */
         cand[nc++] = (uint32_t)( 966367851 -    364 * Vk);                   /* 81-1k   */
         cand[nc++] = (uint32_t)( 954436903 +   3641 * Vk);                   /* 80+10k  */
@@ -986,7 +1084,7 @@ static uint8_t computed_angles_q32(uint16_t cid, poly_m_t m_q, uint32_t *aq)
         cand[nc++] = edge_q32;
         cand[nc++] = (uint32_t)(ELECTRICAL_PHASE_Q32_90 - (uint32_t)term);
     } else {                                           /* EP3 (cid==10) */
-        cand[nc++] = (uint32_t)(((uint64_t)edge_q32 * (uint64_t)Vk) >> 15); /* edge*k */
+        cand[nc++] = (uint32_t)(((uint64_t)edge_q32 * (uint64_t)Vk) >> 15); /* 边沿角乘 k */
     }
 
     for (uint8_t i = 0U; i < nc; i++) {
@@ -1015,7 +1113,40 @@ uint8_t SwitchAngle_ComputedAngleCount(uint16_t cid)
     return n[cid];
 }
 
-/* ================= 双缓冲更新 ================= */
+/* 计算型策略名（与 app_switchangle.h 枚举顺序一致），供目录字符串上报。 */
+static const char *const s_computed_names[SWITCHANGLE_COMPUTED_COUNT] = {
+    "CP15", "CP13", "CP11", "CP9", "CP7", "CP5", "CP3",
+    "EP9", "EP7", "EP5", "EP3"
+};
+
+const char *SwitchAngle_ComputedBankName(uint16_t cid)
+{
+    if (cid >= (uint16_t)SWITCHANGLE_COMPUTED_COUNT) return NULL;
+    return s_computed_names[cid];
+}
+
+/* 按名称查找开关角策略：先匹配计算型（CP/EP），再匹配 Flash 动态表。 */
+bool SwitchAngle_BankByName(const char *name, uint16_t *bank)
+{
+    uint16_t i, idx;
+    if (name == NULL || bank == NULL) return false;
+    for (i = 0; i < (uint16_t)SWITCHANGLE_COMPUTED_COUNT; ++i) {
+        if (strcmp(s_computed_names[i], name) == 0) {
+            *bank = (uint16_t)(SWITCHANGLE_COMPUTED_BASE + i);
+            return true;
+        }
+    }
+    for (idx = 0; idx < s_swa_count; ++idx) {
+        const char *dyn = SwitchAngle_DynamicBankName(idx);
+        if (dyn != NULL && strcmp(dyn, name) == 0) {
+            *bank = (uint16_t)(SWITCHANGLE_DYNAMIC_BASE + idx);
+            return true;
+        }
+    }
+    return false;
+}
+
+/* 双缓冲更新 */
 
 static bool begin_build(void)
 {
@@ -1063,7 +1194,7 @@ static void commit_pending(void)
     swa_crit_exit(pm);
 }
 
-/* ================= 运行时调度 ================= */
+/* 运行时调度 */
 
 static void schedule_phase_from(uint8_t ph, uint64_t start, uint64_t now)
 {
@@ -1135,13 +1266,8 @@ static void begin_period(uint64_t start, uint64_t now)
     period_start = start;
     boundary_target = start + period;
 
-    /*
-     * Never re-anchor the electrical phase to the ISR arrival time. If a
-     * period update made the next boundary already elapsed, advance by an
-     * integer number of the active period from the existing phase grid.
-     * The phase origin therefore remains continuous and independent of ISR
-     * latency or when waveform capture/plotting starts.
-     */
+/* 不把电相位原点重锚到 ISR 到达时刻；若周期更新使下一边界已过期，
+   从现有相位栅格按当前周期的整数倍推进，保持相位连续且与 ISR 延迟无关。 */
     if ((int64_t)(now - boundary_target) >= 0) {
         uint64_t elapsed = now - start;
         uint64_t whole_periods = elapsed / (uint64_t)period;
@@ -1219,11 +1345,9 @@ static void handle_boundary_irq(uint64_t now)
     }
 
     /* 开关角时间网格：按整数倍 period 回退到最近已开始的周期并重排事件；
-     * period_start 不改为 now，避免隐含相位跳变。 */
-    /* now and boundary_target are both 32-bit DWT snapshots, so once d >= 0 it
-       fits in 32 bits. Keeping the quotient in 32-bit arithmetic selects the
-       hardware UDIV instead of the 64-bit library divide this edge IRQ would
-       otherwise pay for on every late boundary. */
+     * period_start 保持周期起点而非 now，避免隐含相位跳变。 */
+/* now 与 boundary_target 均为 32 位 DWT 快照，d >= 0 时落在 32 位内；
+   用 32 位除法选中硬件 UDIV，避免边界 IRQ 支付 64 位库除法开销。 */
     uint32_t cycles_late = (uint32_t)d / period;
     uint64_t start = boundary_target + cycles_late * (uint64_t)period;
 
@@ -1234,11 +1358,11 @@ static void handle_boundary_irq(uint64_t now)
     begin_period(start, now);
 }
 
-/* ================= 寄存器配置 ================= */
+/* 寄存器配置 */
 
 static void apply_switchangle_regs(void)
 {
-    /* TIM2 schedules microsecond events; TIM1 remains in its carrier mode. */
+/* TIM2 调度微秒事件，TIM1 保持载波模式。 */
     TIM2->CR1 &= ~TIM_CR1_DIR;
     TIM2->PSC = TimingClock_TIM2PrescalerForUsTicks();
     TIM2->ARR = SWA_ARR;
@@ -1250,17 +1374,16 @@ static void apply_switchangle_regs(void)
     TIM2->CCER = 0U;
     TIM2->DIER = 0U;
 
-    /* TIM1 channels remain enabled and forced to their matched vector. */
+/* TIM1 通道保持使能并强制到匹配矢量。 */
     TIM1->CR2 &= ~(TIM_CR2_CCPC | TIM_CR2_CCUS);
     TIM1->CCMR1 &= ~(TIM_CCMR1_OC1PE | TIM_CCMR1_OC2PE);
     TIM1->CCMR2 &= ~TIM_CCMR2_OC3PE;
-    /* CC4E left enabled: TIM1_CC4 ADC trigger keeps firing through the
-       conduction window of each carrier period. */
+/* 保持 CC4E 使能，TIM1_CC4 的 ADC 触发贯穿各载波周期的导通窗口。 */
     TIM1->DIER &= ~(TIM_DIER_UIE | TIM_DIER_CC1IE | TIM_DIER_CC2IE |
                     TIM_DIER_CC3IE | TIM_DIER_CC4IE);
 }
 
-/* ================= 对外 API ================= */
+/* 对外 API */
 
 bool SwitchAngle_SetPhaseReverse(bool reverse)
 {
@@ -1276,11 +1399,13 @@ bool SwitchAngle_SetPhaseReverse(bool reverse)
 
 void SwitchAngle_Init(void)
 {
+    swa_runtime_load();
+    s_dynamic_active = false;
     s_phase_reverse = false;
     sel_bank = 0;
     sel_bank_num = 0;
 
-    current_model = (model_region_num > 0U) ? model_regions[0].model : 0;
+    current_model = 0;
 
     s_running = false;
     s_vtime = 0;
@@ -1319,41 +1444,100 @@ void SwitchAngle_Init(void)
 
 void SwitchAngle_SetBankById(uint16_t id)
 {
-    if (id >= SWITCHANGLE_TOTAL) {
+    if (id >= SWITCHANGLE_TOTAL + s_swa_count) {
         return;
     }
 
-    if (id < SWITCHANGLE_STRAT_NUM) {
-        /* 原有查表策略 */
-        const ModelRegion_t *b = switchangle_banks[id].regions;
-        uint16_t n = switchangle_banks[id].num;
-
-        if ((sel_bank != b) || (sel_bank_num != n)) {
-            sel_bank = b;
-            sel_bank_num = n;
+    if (id >= SWITCHANGLE_TOTAL) {
+        uint16_t idx = (uint16_t)(id - SWITCHANGLE_TOTAL);
+        if (!swa_bind_bank(idx)) {
+            return;
+        }
+        if ((sel_bank != &s_dyn_region) || (sel_bank_num != 1U) ||
+            (s_dyn_idx != idx) || (!s_dynamic_active)) {
+            sel_bank = &s_dyn_region;
+            sel_bank_num = 1U;
             s_force_update = true;
         }
+        s_dynamic_active = true;
         g_computed_active = false;
     } else {
         /* 计算型策略（CP / EP） */
-        uint16_t cid = (uint16_t)(id - SWITCHANGLE_STRAT_NUM);
+        uint16_t cid = (uint16_t)(id - SWITCHANGLE_COMPUTED_BASE);
         if ((cid != g_computed_id) || (!g_computed_active)) {
             g_computed_id = cid;
             g_computed_active = true;
             s_force_update = true;
         }
+        s_dynamic_active = false;
         current_model = &g_computed_sentinel;
     }
 }
 
-/* 纯整数核心：Q16 定点调制比 -> 归一化查表坐标 q16(0..65531)。
-   上界取 65531 而非 65535：段边界 b[] 是 uint16_t 且语义为右开区间，
-   LUT 段右界需为最后点+1，后续段可能再 +1，故需 C+2 <= 65535，天然可表示，
-   避免 65536 被 uint16_t 截断为 0。与生成器 Q16_COORD_MAX 必须一致。 */
+void SwitchAngle_RefreshCatalog(void)
+{
+    swa_runtime_load();
+}
+
+uint16_t SwitchAngle_DynamicBankCount(void)
+{
+    return s_swa_count;
+}
+
+void SwitchAngle_TableRegion(uint32_t *low, uint32_t *high)
+{
+    if (low) *low = swa_program_end();
+    if (high) *high = swa_table_limit();
+}
+
+bool SwitchAngle_DynamicBankEntry(uint16_t idx, uint32_t *addr, uint32_t *size)
+{
+    SwaCatEntry_t e;
+    if (!swa_entry_at(idx, &e)) return false;
+    if (addr) *addr = e.addr;
+    if (size) *size = e.size;
+    return true;
+}
+
+const char *SwitchAngle_DynamicBankName(uint16_t idx)
+{
+    const SwaTableHeader_t *th;
+    if (idx >= s_swa_count) return NULL;
+    th = swa_header_ptr(idx);
+    return (th != NULL) ? th->name : NULL;
+}
+
+void SwitchAngle_DynamicBankDims(uint16_t idx, uint16_t *a_num, uint16_t *seg_num)
+{
+    const SwaTableHeader_t *th = (idx < s_swa_count) ? swa_header_ptr(idx) : NULL;
+    if (th == NULL) {
+        if (a_num) *a_num = 0U;
+        if (seg_num) *seg_num = 0U;
+        return;
+    }
+    if (a_num) *a_num = th->a_num;
+    if (seg_num) *seg_num = th->seg_num;
+}
+
+void SwitchAngle_DynamicBankLimits(uint16_t idx, uint32_t *m_min_q, uint32_t *m_max_q)
+{
+    const SwaTableHeader_t *th = (idx < s_swa_count) ? swa_header_ptr(idx) : NULL;
+    if (th == NULL) {
+        if (m_min_q) *m_min_q = 0U;
+        if (m_max_q) *m_max_q = POLY_M_ONE;
+        return;
+    }
+    if (m_min_q) *m_min_q = th->m_min_q;
+    if (m_max_q) *m_max_q = th->m_max_q;
+}
+
+/* Q16 定点调制比 -> 归一化查表坐标 q16(0..65531)。
+   上界 65531 保证右开区间边界 C+2 不超出 uint16_t。
+   与生成器 Q16_COORD_MAX 必须一致。 */
 uint16_t SwitchAngle_MQ_To_Q16(poly_m_t m_q)
 {
-    const poly_m_t lo = poly_model_m_min_q;
-    const poly_m_t hi = poly_model_m_max_q;
+    const poly_m_t lo = s_dynamic_active ? s_dyn_m_min_q : poly_model_m_min_q;
+    const poly_m_t hi = s_dynamic_active ? s_dyn_m_max_q : poly_model_m_max_q;
 
     if (hi <= lo) {
         return 0U;
@@ -1370,13 +1554,12 @@ uint16_t SwitchAngle_MQ_To_Q16(poly_m_t m_q)
     return (uint16_t)((num + den / 2ULL) / den);
 }
 
-/* 兼容包装：调用方仍传 float 调制比，只在此处做一次 float -> Q16 定点转换。 */
-uint16_t SwitchAngle_M_To_Q16(float m)
+/* 调用方传 1e-6 口径调制比，此处一次换算到模型的 Q16 定点口径。 */
+uint16_t SwitchAngle_M_Scaled_To_Q16(int32_t m_scaled)
 {
-    if (!(m > 0.0f)) {              /* 同时覆盖负值与 NaN */
-        return 0U;
-    }
-    const poly_m_t m_q = (poly_m_t)(m * (float)POLY_M_ONE + 0.5f);
+    if (m_scaled <= 0L) return 0U;
+    const poly_m_t m_q = (poly_m_t)(((uint64_t)m_scaled * (uint64_t)POLY_M_ONE +
+                                     500000ULL) / 1000000ULL);
     return SwitchAngle_MQ_To_Q16(m_q);
 }
 
@@ -1493,7 +1676,7 @@ bool SwitchAngle_StartAtPhase(uint32_t phase_q32, uint8_t held_state_mask,
         return false;
     }
 
-    /* Project to the handover point while TIM1 continues generating SPWM. */
+/* TIM1 继续生成 SPWM 时，将相位投影到交接点。 */
     takeover_phase = phase_q32 + TimingClock_PhaseAdvanceQ32(
         (uint32_t)(DWT->CYCCNT - cycle_anchor), freq_x10);
     phase_tick = (uint32_t)(((uint64_t)takeover_phase * period) >> 32U);
@@ -1521,11 +1704,8 @@ bool SwitchAngle_StartAtPhase(uint32_t phase_q32, uint8_t held_state_mask,
     __HAL_TIM_DISABLE(&htim2);
 
     if (timer_was_running && (held_state_mask != 0xFFU)) {
-        /*
-         * Preload all three forced output modes, then transfer them together
-         * only if the live pins still match the CHM vector at the projected
-         * phase. The counter keeps running throughout the COM event.
-         */
+/* 预装载三路强制输出模式，仅在实时引脚仍匹配投影相位的 SWAngle 矢量时，
+   通过 COM 事件一并转移；计数器持续运行。 */
         TIM1->CR2 |= TIM_CR2_CCPC;
          TIM1->CCER = ccer_snapshot;
          for (uint8_t attempt = 0U; attempt < 2U; attempt++) {
@@ -1553,9 +1733,7 @@ bool SwitchAngle_StartAtPhase(uint32_t phase_q32, uint8_t held_state_mask,
              return false;
          }
          TIM1->EGR = TIM_EGR_COMG;
-        /* This path latches the forced vector through a COM event instead of
-           apply_phase_states(), so it must report the edge explicitly - the
-           takeover commutation rings exactly like a normal one. */
+/* 本路径通过 COM 事件锁存强制矢量，须显式上报换相边沿。 */
         ADC_MeasurementNotifySwitchEdge();
     } else {
         if (held_state_mask == 0xFFU) held_state_mask = target_state;
@@ -1564,13 +1742,13 @@ bool SwitchAngle_StartAtPhase(uint32_t phase_q32, uint8_t held_state_mask,
         set_phase_state(2U, (uint8_t)((held_state_mask >> 2U) & 1U));
     }
 
-    /* COM has latched the matching levels without stopping the carrier timer. */
+/* COM 已锁存匹配电平，载波定时器未停。 */
     __HAL_TIM_CLEAR_FLAG(&htim1, TIM_FLAG_UPDATE | TIM_FLAG_CC1 |
                                   TIM_FLAG_CC2 | TIM_FLAG_CC3 | TIM_FLAG_CC4);
     HAL_NVIC_ClearPendingIRQ(TIM1_UP_IRQn);
     HAL_NVIC_ClearPendingIRQ(TIM1_CC_IRQn);
 
-    /* SetTarget built this candidate while SPWM was still driving the output. */
+/* SetTarget 在 SPWM 仍驱动输出时构造了该候选计划。 */
     apply_switchangle_regs();
 
     __HAL_TIM_CLEAR_FLAG(&htim2, TIM_FLAG_UPDATE | TIM_FLAG_CC1 |
@@ -1601,7 +1779,7 @@ bool SwitchAngle_StartAtPhase(uint32_t phase_q32, uint8_t held_state_mask,
 
     begin_period(0ULL, s_time_origin + (uint64_t)(uint16_t)TIM2->CNT);
 
-    /* CC4E left enabled so the TIM1_CC4 ADC trigger reaches the sampler. */
+/* 保持 CC4E 使能，使 TIM1_CC4 触发到达采样器。 */
     TIM1->CCER |= SWA_CCER_OUT_MASK;
     TIM1->BDTR &= ~TIM_BDTR_AOE;
     TIM1->BDTR |= TIM_BDTR_MOE;
@@ -1673,8 +1851,8 @@ static bool switchangle_capture_phase(bool disable_outputs,
 
     period = s_active_period;
 
-    /* Freeze the timer first, then snapshot its final virtual time and output state.
-       This keeps phase, GPIO state and DWT anchor from referring to different instants. */
+/* 先冻结定时器，再读取最终虚拟时间与输出状态，
+   保证相位、GPIO 与 DWT 锚点对应同一时刻。 */
     HAL_NVIC_DisableIRQ(TIM2_IRQn);
     __HAL_TIM_DISABLE_IT(&htim2, TIM_IT_UPDATE | TIM_IT_CC1 |
                                  TIM_IT_CC2 | TIM_IT_CC3 | TIM_IT_CC4);
@@ -1689,9 +1867,8 @@ static bool switchangle_capture_phase(bool disable_outputs,
     if ((period == 0U) || (vtime < period_start)) {
         phase = 0U;
     } else {
-        /* Use the same phase origin as SwitchAngle_GetPhaseQ32(). Do not take
-           absolute virtual time modulo a period that may have changed while
-           ramping; that creates apparent phase wander at every period update. */
+/* 使用与 SwitchAngle_GetPhaseQ32() 相同的相位原点；
+   不对可能已变化的周期取绝对虚拟时间模，以免出现相位游移。 */
         uint64_t elapsed = vtime - period_start;
         uint32_t tick;
         elapsed %= (uint64_t)period;
@@ -1773,8 +1950,7 @@ uint32_t SwitchAngle_GetPhaseQ32(void)
     uint64_t cycle_start;
     uint64_t elapsed;
 
-    /* Snapshot the clock, active period, and electrical-cycle origin atomically.
-       Nested critical sections in switchangle_read_now() preserve this mask. */
+/* 原子读取时钟、有效周期与电周期原点；嵌套临界区保持同一掩码。 */
     pm = swa_crit_enter();
     if (!s_running) {
         swa_crit_exit(pm);
@@ -1785,13 +1961,11 @@ uint32_t SwitchAngle_GetPhaseQ32(void)
     cycle_start = period_start;
     swa_crit_exit(pm);
 
-    /* Absolute vtime % period is WRONG while period changes during a frequency
-       ramp: changing the divisor makes phase jump even if time is continuous.
-       The phase origin is period_start, advanced only at a real cycle boundary. */
+/* 变频斜坡中绝对虚拟时间模周期会随除数变化产生相位跳变；
+   相位原点取 period_start，仅在真实周期边界推进。 */
     if (period == 0U || vtime < cycle_start) return 0U;
     elapsed = vtime - cycle_start;
-    /* If the boundary ISR was delayed, still report phase within the active
-       period without rebasing the electrical origin to ISR arrival time. */
+/* 边界 ISR 迟到时，仍在有效周期内报告相位，不重锚电周期原点。 */
     elapsed %= (uint64_t)period;
     return (uint32_t)((elapsed << 32U) / (uint64_t)period);
 }
@@ -1863,7 +2037,7 @@ uint8_t SwitchAngle_GetOutputState(void)
     return mask;
 }
 
-/* ================= 中断入口 ================= */
+/* 中断入口 */
 
 static uint64_t switchangle_read_now(void)
 {
@@ -1874,10 +2048,8 @@ static uint64_t switchangle_read_now(void)
 
     if (((sr & TIM_FLAG_UPDATE) != 0U) || (cnt_after < cnt_before)) {
         s_vtime += 65536ULL;
-        /*
-         * Map physical CNT=0 to virtual time on each TIM2 overflow so
-         * scheduled CCR values stay valid across electrical periods.
-         */
+/* 每次 TIM2 溢出将物理 CNT=0 映射到虚拟时间，
+   使已排定的 CCR 值跨电周期保持有效。 */
         s_time_origin = s_vtime;
         __HAL_TIM_CLEAR_FLAG(&htim2, TIM_FLAG_UPDATE);
     }
@@ -1887,7 +2059,7 @@ static uint64_t switchangle_read_now(void)
     return now;
 }
 
-/* Handle TIM2 UPDATE / CC1~CC4 before HAL can clear UIF. */
+/* 在 HAL 清除 UIF 前处理 TIM2 UPDATE / CC1~CC4。 */
 static void switchangle_handle_irq(void)
 {
     if (!s_running) {
@@ -1905,15 +2077,13 @@ static void switchangle_handle_irq(void)
         handle_boundary_irq(now);
     }
 
-    /* Coalesce cross-phase edges in one bounded scheduling window. */
+/* 在有限调度窗口内合并跨相边沿。 */
     handle_due_phase_events(now);
 
     pending = TIM2->SR & TIM2->DIER;
     if ((pending & TIM_FLAG_CC4) != 0U) {
-        /*
-         * UPDATE 与 CC4 可能在同一计数点分别触发 UP/CC IRQ。
-         * 再采样一次 UIF，避免 CC4 先进入时使用上一圈的虚拟时间。
-         */
+/* UPDATE 与 CC4 可能在同一计数点分别触发 UP/CC 中断；
+   再采样 UIF，防止 CC4 先进入时使用上一圈虚拟时间。 */
         pending = TIM2->SR & TIM2->DIER;
         now = switchangle_read_now();
 

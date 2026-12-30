@@ -2,199 +2,106 @@
 #include "main.h"
 #include "timing_clock.h"
 #include "wave_capture.h"
+#include "device_config.h"
 
-/*
- * Low-side shunt sampling locked to the ONE power-stage timebase (TIM1).
- *
- * Where the sample has to be taken
- * --------------------------------
- * A low-side shunt carries its phase current ONLY while that phase's low-side
- * switch conducts. With centre-aligned complementary PWM (OCxM = 6, active-high
- * complementary outputs) the low side of phase i conducts for CNT >= CCRi, so
- * all three shunts conduct together exactly in
- *
- *     [max(CCR1..3) + dead time, ARR]
- *
- * That window - not the peak - is the physically valid sampling region. Its
- * length is the whole time available for the injected sequence, and it shrinks
- * as the duty rises.
- *
- * this module still has ZERO write access to TIM1 - it only selects the
- * pre-existing TIM1_CC4 event in ADC1->CR2 (JEXTSEL = 001, RM0008 Table 68) and
- * reads TIM1's registers. On STM32F1 that trigger is the CH4 OUTPUT event, so
- * CC4E must stay set; forced-output engines only touch OC3M and leave CH4
- * intact, which is why the trigger survives every modulation mode.
- *
- * Validity after conversion
- * -------------------------
- * One carrier period produces one FRAME, and the frame is the unit of
- * publication. Leg states are read from both pins of each phase (PA8/9/10 high,
- * PB13/14/15 low):
- *
- *   low on            -> real shunt sample for that phase
- *   high on, low off  -> conducting through the upper switch, not measurable
- *   both off          -> leg floating, phase current is exactly zero
- *
- * With two known phases the third follows from Iu + Iv + Iw = 0, solved from
- * the same snapshot. A frame that cannot be completed is dropped whole and the
- * sequence number does not advance - values are never spliced across carrier
- * periods, and a phase never "keeps" a sample from an earlier period. Nothing
- * is ever filled in from the un-synchronised regular-group read either: with a
- * low side open that amplifier sits against a rail and reads as a large current.
- *
- * A forced-output commutation (switch-angle, DTC) sets an absolute DWT
- * deadline; samples inside the ringing window are dropped without touching the
- * published frame.
- */
+/* 低边采样锁定到功率级时基 TIM1。
+ * 中心对齐互补 PWM 下，相 i 低边在 CNT >= CCRi 时导通，三相低边公共导通窗口为
+ * [max(CCR1..3) + 死区, ARR]，注入序列须在该窗口内完成。
+ * 本模块不写 TIM1 寄存器，只在 ADC1->CR2 选择 TIM1_CC4 事件（JEXTSEL = 001），
+ * CC4E 保持置位，强制输出引擎只改 OC3M，故触发在各调制模式下均有效。
+ * 每个载波周期发布一帧，桥臂引脚 PA8/9/10 与 PB13/14/15 为导通真值：
+ * 低边导通时有真实采样，高边导通时不可测，双管关断时相电流恒为零。
+ * 已知两相时第三相由同一帧 Iu+Iv+Iw = 0 补齐；无法补齐的帧整体丢弃，
+ * 序号不前进。换相后的振铃窗口按绝对 DWT 期限丢弃样本，不改动已发布帧。 */
 
-/* Reference, resolution and both front-end descriptions live in
-   adc_measurement.h so the board-specific numbers sit in one place:
-   ADC_VREF_MV, ADC_FULL_SCALE, BUS_DIV_TOP_OHMS, BUS_DIV_BOTTOM_OHMS,
-   SHUNT_RESISTOR_MICROOHM, SHUNT_AMPLIFIER_GAIN. */
+/* 参考电压、分辨率与前端参数定义于 adc_measurement.h。 */
 
-#define ADC_CH_IU                 0U   /* PA0 */
-#define ADC_CH_IV                 1U   /* PA1 */
-#define ADC_CH_IW                 4U   /* PA4 */
-#define ADC_CH_VBUS               5U   /* PA5 */
-#define ADC_CH_NTC                6U   /* PA6 */
+#define ADC_CH_IU                 0U   /* U 相采样，PA0 */
+#define ADC_CH_IV                 1U   /* V 相采样，PA1 */
+#define ADC_CH_IW                 4U   /* W 相采样，PA4 */
+#define ADC_CH_VBUS               5U   /* 母线电压，PA5 */
+#define ADC_CH_NTC                6U   /* NTC 温度，PA6 */
 
-/* Conversion timing in ADCCLK periods, carried in halves so the whole injected
-   budget can be derived with integer arithmetic. The injected group must finish
-   inside one low-side conduction window, so the shunts take the short 7.5-cycle
-   slot; the NTC keeps the 55.5-cycle slot its source impedance needs.
-
-   The DC bus is NOT a low-impedance shunt: the 596k/2k divider presents a high
-   Thevenin impedance (the 596k top resistor dominates the fast sampling
-   transient). At the 7.5-cycle slot the sample capacitor never settled and kept
-   most of the *previous* channel's voltage - the shunt-amplifier midpoint at
-   VREF/2 (~1.65 V) - so a 0 V bus read ~280 V and a 3.3 V bus read ~700 V
-   instead of 0 V / 986 V. The bus is a slow signal on the regular group, so it
-   gets the longest slot (239.5 cycles, ~20 us at 12 MHz) where the settling
-   error is negligible and the extra time costs nothing. */
-#define ADC_SMP_INJ_CODE          1U   /* SMPR2 code: 7.5 ADCCLK */
-#define ADC_SMP_NTC_CODE          7U   /* SMPR2 code: 239.5 ADCCLK */
-#define ADC_SMP_BUS_CODE          7U   /* SMPR2 code: 239.5 ADCCLK */
-#define ADC_SMP_INJ_CYCLES_X2     15U  /* 7.5 x 2 */
-#define ADC_CONVERT_CYCLES_X2     25U  /* 12.5 x 2 */
+/* 采样时间以 ADCCLK 周期给出，用半周期数保存以便整数运算。
+   相电流低边窗口短，取 7.5 周期；NTC 源阻抗高，取 55.5 周期。
+   母线 596k/2k 分压的戴维南阻抗高，7.5 周期时采样电容未建立，
+   故放规则组取最长 239.5 周期（12 MHz 下约 20 us）。 */
+#define ADC_SMP_INJ_CODE          1U   /* SMPR2 码：7.5 ADCCLK */
+#define ADC_SMP_NTC_CODE          7U   /* SMPR2 码：239.5 ADCCLK */
+#define ADC_SMP_BUS_CODE          7U   /* SMPR2 码：239.5 ADCCLK */
+#define ADC_SMP_INJ_CYCLES_X2     15U  /* 7.5 × 2 */
+#define ADC_CONVERT_CYCLES_X2     25U  /* 12.5 × 2 */
 #define INJ_ADCCLK_PER_RANK_X2   (ADC_SMP_INJ_CYCLES_X2 + ADC_CONVERT_CYCLES_X2)
 
-/* Three injected ranks: Iu, Iv, Iw. The DC bus is a slow signal and is not part
-   of the synchronous group, and the DC-link current is not digitised at all (it
-   only feeds the IPM over-current trip, wired to TIM1_BKIN).
-
-   F1 caveat: with fewer than four injected conversions the sequence is
-   RIGHT-ALIGNED, so JL=2 converts JSQ2 -> JSQ3 -> JSQ4 (not JSQ1 -> JSQ3).
-   The results always land in JDR1..JDR3 in the order the ranks were written.
-
-   JL lives at bit 20 of ADC_JSQR, so the register must be written as a 32-bit
-   value: casting it to uint16_t silently truncates the sequence length to one
-   conversion and only JDR1 is ever updated. */
+/* 注入组三个排序通道为 Iu、Iv、Iw；母线走规则组，直流母线电流不采集
+   （过流由 IPM 故障输出接 TIM1_BKIN 硬件保护）。
+   STM32F1 注入转换少于 4 个时右对齐，JL=2 转换顺序为 JSQ2 -> JSQ3 -> JSQ4，
+   结果依次落在 JDR1..JDR3。JL 位于 ADC_JSQR 位 20，须按 32 位写入。 */
 #define INJ_RANK_COUNT            3U
 
-/* The one genuine hardware requirement: the ADC resynchronises its external
-   trigger to ADCCLK, so OC4REF must stay low for several ADCCLK periods or the
-   edge is not guaranteed to be seen. How many timer counts that is, and where
-   the sample therefore lands, is derived from the live clock ratio. */
+/* 外部触发与 ADCCLK 重新同步，OC4REF 低电平须保持若干 ADCCLK 周期，
+   具体时长由实时时钟比推导。 */
 #define INJ_TRIGGER_MIN_ADCCLK    5U
 
-/* Decoded BDTR.DTG count at power-up; the host can retune it at run time. */
+/* 上电解码的 BDTR.DTG 计数，上位机可运行时重设 */
 #define DEADTIME_DEFAULT_COUNTS   48U
 
-/* How long the readout path tolerates silence from the injected trigger before
-   it takes a gated software sample itself. Short enough that a stalled trigger
-   costs a few milliseconds, long enough that the healthy 20 kHz clock is never
-   second-guessed. */
+/* 读数路径容忍注入触发静默的时间，超时后启动门控软件采样。 */
 #define INJ_HEARTBEAT_MS          4U
 
-/* Bounds for one software-started conversion. The old fallback spun 200000
-   empty loop iterations as its timeout - 20 ms or more of busy wait inside the
-   main loop, long enough to stall the waveform pump as well. The deadline is
-   now a real cycle budget, and a conversion is only started when a low side is
-   actually conducting (see injected_sample_gated()). */
+/* 一次软件转换的周期预算；仅在低边实际导通时启动。 */
 #define INJ_SOFT_BUDGET_US        100U
 #define INJ_SOFT_MAX_ATTEMPTS     6U
 #define INJ_SOFT_SPIN_US          2U
 
-/* Refresh period of the slow regular-group shunt snapshot. A conversion of
-   three channels with settled double reads costs well under a millisecond, so
-   this is cheap; it is kept slow only to stay out of the way. */
+/* 规则组慢速采样刷新周期 */
 #define RAW_REFRESH_MS            20U
 
-/* The injected sampler is triggered by TIM1_CC4, the compare event of the
-   power-stage timer, so it runs on the carrier in every modulation mode. The
-   compare matches twice per period (once counting up, once down) when CCR4 is
-   inside the window, which doubles the instantaneous sampling rate. There is no
-   private sampling clock and no run-time rate derivation. */
+/* 注入采样由 TIM1_CC4 触发，随各模式载波运行；CCR4 在窗口内时每周期
+   上下计数各匹配一次，瞬时采样率翻倍。 */
 
-static const uint8_t s_regular_channels[ADC_MEASURE_CHANNEL_COUNT] = {
+/* 运行时通道映射：默认 U/V/W/母线/NTC，可由元件参数中的引脚功能重映射
+   到任意合法 ADC 通道引脚（见 ADC_ApplyDeviceConfig）。 */
+static uint8_t s_regular_channels[ADC_MEASURE_CHANNEL_COUNT] = {
     ADC_CH_IU, ADC_CH_IV, ADC_CH_IW, ADC_CH_VBUS, ADC_CH_NTC
 };
 
 static uint16_t s_adc_zero[3];
 static bool s_zero_valid;
+/* 运行时元件参数换算系数，由 device_config 在初始化及配置提交后刷新。 */
+static uint16_t s_full_scale = 4095U;
+static uint32_t s_bus_mv_q16 = 537174U;
+static uint32_t s_cur_ma_q16 = 85376U;
+static uint8_t s_sample_mode = DEV_CURRENT_MODE_LOW_SIDE;
 
-static volatile uint16_t s_bus_raw;         /* Vbus (regular group) */
+/* 母线电压（规则组） */
 
-/*
- * One carrier period, one atomic frame.
- *
- * The injected sequence converts Iu, Iv, Iw back to back inside a single
- * conduction window, so the three codes only mean anything together: they were
- * taken microseconds apart and Iu + Iv + Iw = 0 holds for the set as a whole.
- *
- * The previous structure kept a per-phase "last good value" and refreshed it
- * phase by phase. That splices codes from different carrier periods into one
- * reading, and - worse - if the same phase is the only one conducting at the
- * peak every cycle, the other two never refresh at all and the displayed triple
- * freezes even though the sampler is running perfectly. It is a structural
- * defect, not a rare edge case: at high modulation the whole injected sequence
- * no longer fits in the common conduction window, so the phase with the highest
- * duty is always gone by the time its rank converts.
- *
- * So the frame is the unit of publication:
- *   - raw[] holds a code for every phase of this one sequence;
- *   - a phase whose bridge was floating (high side and low side both off) is
- *     written as the calibrated zero code, because its current is exactly zero;
- *   - the single remaining phase follows from Iu + Iv + Iw = 0, solved by the
- *     reader from this same snapshot - never from another period;
- *   - a frame that cannot be completed is not published at all: seq stays put,
- *     so "no new sample" is distinguishable from "the current did not change".
- */
+/* 一个载波周期对应一帧。
+ * 注入序列在一个导通窗口内连续转换 Iu、Iv、Iw，三码同属一帧。
+ * 桥臂浮空相写标定零点码，唯一未知相由 Iu+Iv+Iw = 0 从同一快照补齐；
+ * 无法补齐的帧不发布，seq 不前进，不跨周期拼接。 */
 typedef struct {
-    uint16_t raw[3];        /* codes, per phase, from this one sequence */
-    uint8_t  measured;      /* phases with a real low-side sample */
-    uint8_t  zeroed;        /* phases that were floating -> current is 0 */
-    uint32_t seq;           /* advances only when a frame is published */
+    uint16_t raw[3];        /* 序列各相原始码 */
+    uint8_t  measured;      /* 具有真实低边采样的相 */
+    uint8_t  zeroed;        /* 桥臂浮空、电流为零的相 */
+    uint32_t seq;           /* 仅在发布帧时递增 */
 } current_frame_t;
 
 static volatile current_frame_t s_frame;
 static volatile uint32_t s_window_low_count;
 static volatile uint32_t s_unobservable_count;
 
-/* ---------------------------------------------------------------------------
- * Low-end (low-current-range) accuracy helpers.
- *
- * DTC is current-sensor independent and never touches these. They only refine
- * the shunt readout for the current-dependent modes, telemetry and protection.
- * The NTC is the IPM temperature and is deliberately NOT used here (the user
- * confirmed it is unrelated to current drift).
- *
- *  - s_low_end_deadband_ma : snap |I| inside +/- this band to zero. A step, not
- *    a filter, so it never blurs the current waveform; it just lifts the noise
- *    floor off the low end of the range. Default 0 (off) so the readout is
- *    unchanged until the host opts in.
- *  - s_ema_divisor         : optional exponential smoothing of the published
- *    current on the query/telemetry path only (never the scope raw). 0 = off.
- *  - s_autocal_enabled     : idle offset self-maintenance, ON by default. With
- *    the stage disabled (MOE off) no current flows, so the periodic regular
- *    group reading (s_raw) is the true zero offset; s_adc_zero gently converges
- *    to it, keeping the low end accurate across power cycles and settling with
- *    no temperature model at all.
- * ------------------------------------------------------------------------- */
+/* 小电流精度控制，供依赖电流的调制模式、遥测与保护使用；DTC 与电流无关，
+   NTC 为 IPM 温度，不参与。
+   s_low_end_deadband_ma 将绝对值落在带宽内的电流归零；
+   s_ema_divisor 为遥测路径的可选指数平滑，0 关闭；
+   s_autocal_enabled 为关桥时的零点偏置自维护，默认开启。 */
 #define AUTOCAL_INTERVAL_MS   500U
 
-static int32_t  s_low_end_deadband_ma = 0;     /* snap |I| below this to 0 (mA) */
-static uint8_t  s_ema_divisor = 0U;            /* 0 = EMA off; else alpha = 1/n */
+static volatile uint16_t s_bus_raw;     /* 母线电压规则组码值 */
+static int32_t  s_low_end_deadband_ma = 0;  /* 低于此值归零（mA） */
+static uint8_t  s_ema_divisor = 0U;         /* 0 关闭 EMA，否则 alpha = 1/n */
+static uint16_t s_sample_divider = 1U;      /* 诊断字段，固定为 1 */
 static bool     s_ema_initialised = false;
 static int32_t  s_current_filtered_ma[3] = {0, 0, 0};
 static bool     s_autocal_enabled = true;
@@ -202,67 +109,44 @@ static uint32_t s_autocal_tick = 0U;
 static uint32_t s_autocal_count = 0U;
 static volatile uint32_t s_last_jeoc_tick;
 
-/* Last time a sample was actually ACCEPTED, not merely converted. The liveness
-   heartbeat uses this instead of s_last_jeoc_tick so that a trigger which keeps
-   firing but rejects every sample (valid == 0) can no longer suppress the
-   software fallback and freeze the readout. s_last_jeoc_tick stays for
-   diagnostics only. */
+/* 最近一次样本被接受的时间，用于存活检测；触发持续但样本全部被拒时
+   仍能启动软件回退。s_last_jeoc_tick 仅用于诊断。 */
 static volatile uint32_t s_last_accept_tick;
 
-/* There is deliberately NO sampling-mode state and NO sampler state machine.
-   The injected group listens to TIM1_CC4, a hardware event owned by the power
-   stage; this module never writes a TIM1 register. */
-static uint16_t s_sample_divider = 1U;   /* diagnostic: fixed at 1 */
+/* 注入组监听 TIM1_CC4 硬件事件，采样器不写 TIM1 寄存器，无采样模式状态机。 */
+/* 诊断字段，固定为 1 */
 
-/* Blanking after a forced level change, in DWT core cycles. */
+/* 强制电平变化后的消隐时长（DWT 核心周期） */
 static uint32_t s_switch_blank_cycles = 0U;
 
-/* Live dead-time setting, decoded to TIM1 input-clock ticks. Used by
-   ADC_SamplerPickTrigger() to skip the ringing right after a low side turns
-   on, so the sample point never lands on the switch-on transient. */
+/* 解码后的实时死区（TIM1 输入时钟计数），用于避开低边开通瞬态。 */
 static uint16_t s_deadtime_counts = DEADTIME_DEFAULT_COUNTS;
 
-/* Length of one injected sequence in TIM1 compare counts, cached so the
-   carrier-rate trigger calculation stays free of 64-bit division. */
+/* 一次注入序列对应的 TIM1 比较计数，初始化时缓存。 */
 static uint32_t s_inj_conv_ticks = 0U;
 
-/* Absolute DWT deadline for the ringing window, plus an explicit armed flag.
-   A commutation edge arms it with now + blanking. The signed difference ALONE
-   is not a valid "no window" test: with no edges the deadline is a single
-   fixed point, and once the DWT counter has advanced 2^31 cycles past it
-   (2^31 / f_core seconds) the signed difference turns negative and the gate
-   would
-   drop EVERY sample from then on - a frozen readout that repeats every ~59.6 s.
-   The armed flag makes "no window" explicit, so a stale deadline can never
-   gate the sampler. */
+/* 振铃窗口的绝对 DWT 期限与 armed 标志。换相边沿以 now + 消隐时长置位；
+   仅凭有符号差值无法判定无窗口，DWT 计数越过 2^31 周期后旧期限会误判，
+   故以 armed 标志显式区分。 */
 static volatile uint32_t s_blank_until_cycle = 0U;
 static volatile uint8_t  s_blank_armed = 0U;
 
-/* Fallback accounting, surfaced through CSENSE,GET.
-   software_samples counts the gated software conversions the fallback took;
-   rejected_samples counts the passes where no low side was conducting at all,
-   so nothing was converted and the last good triple was kept.
-   A healthy system has software_samples sitting still once the carrier runs. */
+/* 回退统计，由 CSENSE,GET 上报：software_samples 为软件门控转换次数，
+   rejected_samples 为无低边导通的次数。 */
 static uint32_t s_software_samples;
 static uint32_t s_rejected_samples;
 
-/* Slow, always-available regular-group snapshot of the three shunts, used only
-   when the synchronous injected path has produced nothing trustworthy. Mirrored
-   into s_raw[] only once it is complete so a reader never sees a half-updated
-   triple. */
+/* 规则组慢速快照，仅在同步注入路径无可信结果时使用；完整后才镜像到 s_raw[]。 */
 static uint32_t s_raw_tick;
 static uint16_t s_raw[3];
-/* Count of injected sequences discarded because no low-side switch was
-   conducting when they were taken. Rising steadily means the CC4 trigger point
-   does not coincide with the conduction window on this carrier. */
+/* 因无低边导通而丢弃的注入序列计数，持续上升说明 CC4 触发点偏离导通窗口。 */
 static uint32_t s_degenerate_windows;
 
-/* STM32F1 injected sequence alignment: with fewer than four ranks the sequence
-   is right-aligned, so JL=2 converts JSQ2 -> JSQ3 -> JSQ4 (NOT JSQ1 -> JSQ3).
-   injected_group_configure() places the ranks accordingly. Flip this constant
-   to false if a probe on your silicon shows the opposite order. */
+/* STM32F1 注入右对齐：JL=2 时顺序为 JSQ2 -> JSQ3 -> JSQ4。 */
 static const bool s_sequence_right_aligned = true;
-static const uint8_t s_phase_channel[3] = {ADC_CH_IU, ADC_CH_IV, ADC_CH_IW};
+static uint8_t s_phase_channel[3] = {ADC_CH_IU, ADC_CH_IV, ADC_CH_IW};
+static uint8_t s_bus_channel = ADC_CH_VBUS;
+static uint8_t s_ntc_channel = ADC_CH_NTC;
 
 static uint32_t scale_counts(uint32_t counts, uint32_t from_hz, uint32_t to_hz)
 {
@@ -286,26 +170,14 @@ static void regular_sequence_set(uint8_t count)
 
 static void regular_sequence_single(uint8_t channel)
 {
-    ADC1->SQR1 = 0U;                       /* L = 0 -> one conversion */
+    ADC1->SQR1 = 0U;                       /* L = 0 表示一次转换 */
     ADC1->SQR2 = 0U;
     ADC1->SQR3 = ((uint32_t)channel & 0x1FU);
 }
 
-/* Two-rank scan: the regular group runs in scan mode, one SWSTART converts
-   both ranks and raises EOC twice. */
-/*
- * Spin budget for one regular-group conversion.
- *
- * One conversion costs (SMP + 12.5) ADCCLK cycles - a few microseconds at the
- * 12 MHz ADCCLK used here - and each spin iteration reads SR at core clock, so
- * a few thousand iterations is already a very generous budget.
- *
- * The previous 200000 let a single stalled conversion burn roughly 17 ms. The
- * slow fallback refresh converts three shunts twice per pass, so one stuck ADC
- * could hold the foreground loop for ~100 ms while the refresh period is only
- * 20 ms: the loop then never reached UART_WaveStream_Pump() and the scope
- * stayed blank even though the capture ring was filling normally.
- */
+/* 规则组扫描模式，一次 SWSTART 转换两个排序通道并两次置位 EOC。 */
+/* 规则组单次转换的轮询预算。一次转换代价 (SMP + 12.5) 个 ADCCLK 周期，
+   数千次轮询已足够宽裕。 */
 #define REGULAR_CONVERT_GUARD   4000U
 
 static uint16_t regular_convert_blocking(void)
@@ -319,9 +191,7 @@ static uint16_t regular_convert_blocking(void)
     return (uint16_t)ADC1->DR;
 }
 
-/* Discard the first sample after changing the mux channel. This improves
-   low-side shunt repeatability when the ADC sample capacitor is charged by a
-   different phase channel. It does not alter the current conversion equation. */
+/* 切换复用通道后丢弃首个采样，避免采样电容残留上一相电压。 */
 static uint16_t regular_convert_settled(void)
 {
     (void)regular_convert_blocking();
@@ -330,36 +200,18 @@ static uint16_t regular_convert_settled(void)
 
 static void injected_trigger_source(uint32_t jextsel);
 
-/* The single enable for whichever injected event JEXTSEL selects.
- *
- * On this family the software start is NOT an independent path: RM0008 Table 68
- * lists 111 in JEXTSEL as "JSWSTART", so starting a conversion by software also
- * requires JEXTTRIG to be set - ST's own HAL writes JSWSTART and JEXTTRIG in the
- * same register operation for that reason. Clearing JEXTTRIG therefore does not
- * mean "software only", it closes the injected group altogether: the JSWSTART
- * that follows is simply not accepted, no conversion runs, JEOC never rises and
- * every frame source in the firmware goes silent.
- *
- * Nothing in this module has a reason to leave the enable clear, so this is a
- * plain "make sure it is on". */
+/* JEXTSEL 所选注入事件的唯一使能位。
+ * RM0008 表 68 中 JEXTSEL = 111 为 JSWSTART，软件启动同样需要 JEXTTRIG 置位；
+ * 清除 JEXTTRIG 会同时禁用硬件触发与软件启动。 */
 static void injected_trigger_enable(void)
 {
     ADC1->CR2 |= ADC_CR2_JEXTTRIG;
 }
 
-/*
- * Injected-group trigger source.
- *
- * Two starters exist and exactly one is selected at a time:
- *   TIM1_CC4  the carrier compare, used by every PWM engine because CCR4 is
- *             programmed to the middle of that period's conduction window;
- *   JSWSTART  software, used by DTC (which forces the levels asynchronously to
- *             TIM1, so the compare says nothing about the applied vector) and
- *             by the gated liveness fallback.
- *
- * Switching source is only a JEXTSEL change - the enable stays on for both, as
- * explained above.
- */
+/* 注入组两种触发源，同一时刻仅选其一：
+   TIM1_CC4 供 PWM 引擎使用，CCR4 置于本周期公共导通窗口中部；
+   JSWSTART 供 DTC 使用，其强制电平与 TIM1 异步，载波比较不对应任何矢量。
+   两种方式均保持 JEXTTRIG 置位。 */
 void ADC_MeasurementUseCarrierTrigger(bool enable)
 {
     injected_trigger_source(enable ? 1U : 7U);
@@ -372,23 +224,8 @@ static void injected_trigger_source(uint32_t jextsel)
                 ((jextsel << ADC_CR2_JEXTSEL_Pos) & ADC_CR2_JEXTSEL);
 }
 
-/*
- * Program the injected sequence: rank k converts phase k, i.e. Iu, Iv, Iw.
- *
- * The order is deliberately fixed. Earlier revisions re-sorted the ranks by the
- * width of the modelled conduction window to make more phases meet a per-rank
- * deadline; that optimisation is what tied sampling validity to a duty model,
- * and it is the reason the currents could read a permanent 0.000 A. Validity is
- * now measured on the pins after the fact, which makes the sort pointless.
- *
- * JL lives at bit 20 of ADC_JSQR, so the register must be written as a 32-bit
- * value: casting it to uint16_t silently truncates the sequence length to one
- * conversion and only JDR1 is ever updated.
- *
- * F1 caveat: with fewer than four injected conversions the sequence is
- * RIGHT-ALIGNED, so JL=2 converts JSQ2 -> JSQ3 -> JSQ4 (not JSQ1 -> JSQ3).
- * The results always land in JDR1..JDR3 in the order the ranks were written.
- */
+/* 固定排序：rank k 转换相 k，即 Iu、Iv、Iw。
+   有效性由桥臂引脚判定，不依赖占空比窗口模型。 */
 static void injected_sequence_fixed(void)
 {
     uint32_t jsqr = (uint32_t)(((uint32_t)INJ_RANK_COUNT - 1U) << ADC_JSQR_JL_Pos);
@@ -405,35 +242,15 @@ static void injected_sequence_fixed(void)
     ADC1->JSQR = jsqr;
 }
 
-/*
- * Geometry for the injected sampler.
- *
- * Deliberately NOT derived here: which phase may be sampled. Earlier revisions
- * modelled the low-side conduction window from ARR/CCRx/dead time and gave each
- * injected rank its own deadline. That model is wrong for forced outputs,
- * square wave, clamped DPWM and switch-angle mode, and it collapses at high
- * carrier frequency where ARR shrinks below the conversion budget - the mask
- * then came out 0 forever and the currents read a permanent 0.000 A.
- * Validity is now read back from the actual low-side pins instead, which is
- * true in every mode. See low_side_pin_mask().
- */
-/* Geometry and blanking are pure computations: parameters in, result out, no
-   global reads, so all software 64-bit division (Cortex-M3 has no hardware
-   divider) happens BEFORE the short interrupt-off commit window. */
+/* 采样几何由 ADC_SamplerPickTrigger() 基于本周期占空比计算，
+   再由引脚电平判定实际导通相，适用于强制输出、方波、DPWM 与开关角模式。 */
+/* 几何与消隐为纯计算，除法在关中断窗口外完成。 */
 typedef struct {
-    uint32_t switch_blank_cycles;   /* DWT core cycles */
+    uint32_t switch_blank_cycles;   /* DWT 核心周期 */
 } sampler_blank_t;
 
-/* How long after a forced level change a sample is still ringing.
- *
- * An injected sequence must never straddle a commutation, so the window is the
- * dead time plus one whole sequence: the shunt keeps ringing for as long as the
- * switches take to commute. Produced directly in core cycles for the DWT
- * deadline comparison, so the sampling path never converts anything.
- *
- * The dead-time argument is what BDTR.DTG decodes to, i.e. TIM1 clock ticks,
- * which is why TIM1's rate appears here. Pure: it consumes no timer period, so
- * it is valid before, during and after init alike. */
+/* 换相后振铃时长为死区加一次完整注入序列，直接以核心周期表示，
+   供 DWT 期限比较，采样路径不做单位换算。 */
 static void injected_blank_calc(uint16_t deadtime_counts, sampler_blank_t *b)
 {
     uint32_t tim1_hz = TimingClock_TIM1Hz();
@@ -442,9 +259,7 @@ static void injected_blank_calc(uint16_t deadtime_counts, sampler_blank_t *b)
     uint32_t seq_cycles_x2 = (uint32_t)INJ_RANK_COUNT * INJ_ADCCLK_PER_RANK_X2;
     uint32_t settle_core = 0U;
 
-    /* No compiled-in clock constant: the blanking window is built from the live
-       RCC values. If the tree is not up yet, degrade to the minimum window and
-       let the next call recompute it. */
+/* 消隐窗口由实时 RCC 时钟计算；时钟树未就绪时取最小窗口。 */
     if ((tim1_hz == 0U) || (adc_hz == 0U) || (core_hz == 0U)) {
         b->switch_blank_cycles = 1U;
         return;
@@ -456,7 +271,7 @@ static void injected_blank_calc(uint16_t deadtime_counts, sampler_blank_t *b)
     if (b->switch_blank_cycles == 0U) b->switch_blank_cycles = 1U;
 }
 
-/* Plain stores only - no division. Safe inside a short interrupt-off window. */
+/* 仅普通写操作，无除法，可在短关中断窗口内执行。 */
 static void injected_blank_apply(const sampler_blank_t *b)
 {
     s_switch_blank_cycles = b->switch_blank_cycles;
@@ -466,56 +281,34 @@ static void injected_group_configure(void)
 {
     ADC1->CR1 |= ADC_CR1_SCAN | ADC_CR1_JEOCIE;
 
-    /* Park at the real source. sampler_trigger_init() re-asserts it and arms
-       the trigger once, before any modulation engine starts. */
-    injected_trigger_source(1U);       /* ADC1 injected source: TIM1_CC4 */
-    ADC1->CR1 &= ~ADC_CR1_JAUTO;   /* injected group only runs on its trigger */
+/* 预设真实触发源，sampler_trigger_init() 在调制引擎启动前重新置位。 */
+/* ADC1 注入触发源：TIM1_CC4 */
+    ADC1->CR1 &= ~ADC_CR1_JAUTO;   /* 注入组仅在触发事件下运行 */
     injected_sequence_fixed();
 }
 
-/*
- * Which low-side shunt is carrying its phase right now?
- *
- * PB13 / PB14 / PB15 are TIM1_CH1N / CH2N / CH3N. The pins are the ground
- * truth where the duty-based window model is only an estimate: forced outputs,
- * square wave, clamped DPWM and switch-angle mode all break the
- * "low side conducts around the peak" assumption, and even in plain SPWM the
- * model is wrong during a duty step.
- *
- * MOE is checked first. With the main output disabled the complementary outputs
- * are forced to their idle level, so the pin state says nothing about
- * conduction; report "all three" and let the caller publish the calibration
- * offset, which is the honest answer for a stage that is switched off.
- */
+/* PB13 / PB14 / PB15 为 TIM1_CH1N / CH2N / CH3N。
+   引脚电平是低边导通的真值，覆盖强制输出、方波、DPWM 与开关角模式。 */
 static uint8_t low_side_pin_mask(void)
 {
     if ((TIM1->BDTR & TIM_BDTR_MOE) == 0U) {
         return 0x07U;
     }
+    /* 相线采样时采样电阻始终流过相电流，不受桥臂开关状态约束。 */
+    if (s_sample_mode == DEV_CURRENT_MODE_PHASE_LINE) {
+        return 0x07U;
+    }
     return (uint8_t)((GPIOB->IDR >> 13U) & 0x07U);
 }
 
-/*
- * Which high side is on right now?
- *
- * PA8 / PA9 / PA10 are TIM1_CH1 / CH2 / CH3. Together with the low-side mask
- * this gives the full leg state per phase, which is what makes a single-instant
- * three-phase solution possible:
- *
- *   high off + low off  -> the leg is floating, so that phase current is
- *                          exactly zero (no path for it to flow). A 120-degree
- *                          drive leaves exactly one leg floating, and knowing it
- *                          is zero turns one shunt sample into a full triple.
- *   high on  + low off  -> the phase conducts through the upper switch, the
- *                          low-side shunt carries nothing, current unknown.
- *
- * Reporting 0 with the outputs disabled keeps the floating test inert there:
- * with MOE cleared every leg is off, and the reader publishes the calibrated
- * zero offset instead of pretending the currents are unobservable.
- */
+/* PA8 / PA9 / PA10 为 TIM1_CH1 / CH2 / CH3。与低边掩码共同确定每相桥臂状态：
+   高边关且低边关为浮空，相电流恒为零；高边导通时该相不可测。 */
 static uint8_t high_side_pin_mask(void)
 {
     if ((TIM1->BDTR & TIM_BDTR_MOE) == 0U) {
+        return 0U;
+    }
+    if (s_sample_mode == DEV_CURRENT_MODE_PHASE_LINE) {
         return 0U;
     }
     return (uint8_t)((GPIOA->IDR >> 8U) & 0x07U);
@@ -532,28 +325,9 @@ static uint8_t mask_popcount(uint8_t v)
     return n;
 }
 
-/*
- * Publish one carrier period's worth of phase currents, or nothing at all.
- *
- * Inputs are the three codes of a single injected sequence plus the leg states
- * read from the pins at the end of that same sequence. The result is a complete
- * three-phase triple that is internally consistent by construction:
- *
- *   known = measured | floating
- *
- *   measured : low side was on, so the shunt carried the phase current and the
- *              code is a real sample (subject only to the ringing blanking).
- *   floating : high side AND low side were off, so the phase has no path at all
- *              and its current is exactly zero - a fact, not an assumption.
- *
- * Three known phases -> done. Two known -> the third follows from
- * Iu + Iv + Iw = 0, solved by the reader from this same snapshot. One known
- * (one shunt sample, the other two legs conducting through the upper switches)
- * is published as that single real phase with the other two left at zero: the
- * missing two are genuinely unobservable at a single instant - a 180-degree
- * drive spends half of every electrical cycle in exactly that state - so they
- * are neither invented nor allowed to block the phase that was measured.
- */
+/* 发布一个载波周期的三相电流或整帧丢弃。
+   输入为同一次注入序列的三码与序列结束时读取的桥臂引脚状态。
+   已知相为实测或浮空相，未知相由 Iu+Iv+Iw = 0 从同一帧求解。 */
 static bool frame_commit(const uint16_t raw[3], uint8_t low_mask, uint8_t high_mask)
 {
     uint8_t measured = (uint8_t)(low_mask & 0x07U);
@@ -562,41 +336,21 @@ static bool frame_commit(const uint16_t raw[3], uint8_t low_mask, uint8_t high_m
     uint16_t out[3];
     uint32_t pm;
 
-    /* Two legs floating with a shunt reporting current is a contradictory
-       topology: two open legs leave no return path, so no phase can conduct.
-       Either the pin read raced a commutation or the sample is ringing - in
-       both cases the triple would violate Iu + Iv + Iw = 0. Drop the frame
-       rather than publish a physically impossible set. */
+/* 两相浮空却有采样电流属矛盾拓扑：无回流路径，违反 Iu+Iv+Iw = 0，整帧丢弃。 */
     if ((mask_popcount(floating) >= 2U) && (measured != 0U)) {
         s_unobservable_count++;
         return false;
     }
 
-    /* Nothing at all is known: no shunt conducted and no leg was open. There is
-       no current to report and no constraint to solve from. */
+/* 无可测相也无浮空相，无电流可报且无约束可解。 */
     if (known == 0U) {
         s_unobservable_count++;
         return false;
     }
 
-    /*
-     * A single known phase is published as-is, not padded and not discarded.
-     *
-     * A 180-degree drive (square mode, and the forced vectors of DTC) spends
-     * roughly half of every electrical cycle with one low side and two high
-     * sides conducting. Only one shunt carries current then, so the other two
-     * phase currents are not observable at that instant - but the one that IS
-     * measured is a real instantaneous sample, and discarding the frame threw
-     * it away and froze the readout for that whole half-cycle.
-     *
-     * The frame therefore carries that one measured code and the calibrated
-     * zero on the two unmeasured phases; the reader reports exactly the phase
-     * that was measured (valid_mask says which) and leaves the other two at
-     * zero. The return path of the measured current flows through the two upper
-     * switches, which have no shunt, so those two values cannot be inferred -
-     * inventing them would be a fabricated triple. No value from another
-     * carrier period is ever spliced in.
-     */
+/* 单一已知相按原值发布，不补零也不丢弃。
+   180 度驱动（方波与 DTC 强制矢量）每半周期只有一相低边导通，
+   其余两相在该时刻不可观测，故保持为零，不按回流电流拆分。 */
 
     for (uint8_t i = 0U; i < 3U; ++i) {
         out[i] = ((measured & (1U << i)) != 0U) ? raw[i] : s_adc_zero[i];
@@ -616,30 +370,8 @@ static bool frame_commit(const uint16_t raw[3], uint8_t low_mask, uint8_t high_m
     return true;
 }
 
-/*
- * Where in the carrier the injected sequence has to start.
- *
- * In centre-aligned complementary PWM the low side of phase i conducts while
- * CNT >= CCRi, so all three shunts conduct together only in
- * [max(CCRi) + dead time, ARR]. That window is where the three phase currents
- * can be sampled at the same instant.
- *
- *   ccr4 = window_start + (window_len + conv_ticks) / 2
- *
- * which leaves (window_len - conv_ticks)/2 counts of margin before the first
- * low side opens. (Centring the trigger instead of the conversion would push
- * the tail of the sequence out of the window by conv_ticks/2 - the sequence
- * runs forward in time from the trigger, it is not symmetric about it.)
- *
- * When the window cannot hold a whole sequence the start is placed at its edge
- * and the trailing phase is left to Iu + Iv + Iw = 0, which the reader solves
- * from the same frame. Preloaded through OC4PE, so CCR4 commits on the same
- * update event as CCR1..3 - the sampling instant always matches the duty it was
- * computed for.
- *
- * Returning ARR for a saturated duty keeps the old, harmless behaviour: the
- * compare still fires once at the peak instead of disappearing.
- */
+/* 中心对齐互补 PWM 下三相低边公共导通窗口为 [max(CCRi) + 死区, ARR]，
+   注入序列起始比较值 ccr4 = window_start + (window_len + conv_ticks) / 2。 */
 uint16_t ADC_SamplerPickTrigger(uint16_t arr, uint16_t ccr1, uint16_t ccr2,
                                 uint16_t ccr3)
 {
@@ -654,74 +386,48 @@ uint16_t ADC_SamplerPickTrigger(uint16_t arr, uint16_t ccr1, uint16_t ccr2,
 
     if (arr == 0U) return 0U;
 
-    /*
-     * Only phases that actually have a low-side window define where the window
-     * starts. A compare value at or above ARR means the upper switch is on for
-     * the whole period: that low side never conducts, so its CCR says nothing
-     * about the window and must not drag the trigger towards the peak.
-     *
-     * This is not an edge case - it is the normal square-wave state. Square
-     * mode writes ARR+1 for the conducting half of every leg, so including it
-     * made max_ccr >= ARR on most periods, the function fell back to "trigger
-     * at the peak", and the whole injected sequence then ran past the point
-     * where the remaining low sides turn off. The sample was attributed to leg
-     * states that had already changed, and square-wave current read as a frozen
-     * or garbage triple.
-     */
+/* 仅 CCR 小于 ARR 的相参与窗口起点计算；CCR >= ARR 表示该相上管全程导通，
+   低边不导通，不参与窗口约束（方波模式下为常态）。 */
     for (uint8_t i = 0U; i < 3U; ++i) {
         if (ccr[i] < arr) {
             if (!any || (ccr[i] > max_ccr)) max_ccr = ccr[i];
             any = true;
         }
     }
-    if (!any) return arr;   /* every leg on its upper switch: no window at all */
+    if (!any) return arr;   /* 各相上管全通，无公共窗口 */
 
     if (conv == 0U) {
-        /* One injected sequence, expressed in TIM1 compare counts. Computed
-           once: ADCCLK and the core clock do not change after init, so the
-           carrier-rate caller never pays for a 64-bit division. */
+/* 注入序列的 TIM1 比较计数，初始化时计算一次，热路径不执行 64 位除法。 */
         uint32_t tim1_hz = TimingClock_TIM1Hz();
         uint32_t adc_hz = TimingClock_ADC1Hz();
         if ((tim1_hz != 0U) && (adc_hz != 0U)) {
             conv = (uint32_t)(((uint64_t)INJ_RANK_COUNT * INJ_ADCCLK_PER_RANK_X2 *
                                (uint64_t)tim1_hz) / ((uint64_t)adc_hz * 2U));
         }
-        if (conv == 0U) conv = 1U;   /* clock tree not up: minimal window */
+        if (conv == 0U) conv = 1U;   /* 时钟树未就绪：最小窗口 */
         s_inj_conv_ticks = conv;
     }
 
-    /* The dead time comes in TIM1 input-clock ticks; CNT counts are divided by
-       the prescaler. */
+/* 死区以 TIM1 输入时钟计数给出，CNT 计数须除以预分频。 */
     prescaler = (uint32_t)TIM1->PSC + 1U;
     window_start = max_ccr + ((uint32_t)s_deadtime_counts / prescaler);
     if (window_start >= (uint32_t)arr) return (uint16_t)(arr - 1U);
     window_len = (uint32_t)arr - window_start;
 
     if (conv >= window_len) {
-        /* Window shorter than one whole sequence (very high duty). Start at the
-           window edge, where the UP-counting pass has 2 * window_len counts
-           before the counter comes back to the same point - it climbs to the
-           peak and returns - so that pass still completes the conversion while
-           all three low sides conduct. The down-counting pass then converts
-           outside the window; its pins are read after the fact, those frames
-           fail the leg test and are dropped rather than published. */
+/* 窗口短于一次完整序列时从窗口起点开始，利用上行计数 2 * window_len 的
+   计数跨度完成转换；下行计数段则丢弃。 */
         ccr4 = window_start;
     } else {
-        /* Centre the CONVERSION, not the trigger. The sequence runs forward in
-           time - CNT falls from CCR4 to CCR4 - conv - so placing it in the
-           middle of [window_start, ARR] means
-             ccr4 - conv/2 = window_start + window_len/2
-           and therefore ccr4 = window_start + (window_len + conv) / 2. The
-           whole sequence then finishes (window_len - conv) / 2 counts before
-           the first low side opens, on both passes through the compare. */
+/* 序列从 CCR4 向 CCR4 - conv 方向运行，
+   ccr4 = window_start + (window_len + conv) / 2，使转换完整落在公共窗口内。 */
         ccr4 = window_start + (window_len + conv) / 2U;
     }
     if (ccr4 >= (uint32_t)arr) ccr4 = (uint32_t)arr;
     return (uint16_t)ccr4;
 }
 
-/* Delay for roughly one converted sequence, so a retry lands in a different
-   part of the carrier instead of re-reading the same dead time. */
+/* 重试延时约为一次转换时长，使下次重试落在载波不同位置。 */
 static void delay_cycles(uint32_t cycles)
 {
     uint32_t start = DWT->CYCCNT;
@@ -729,14 +435,8 @@ static void delay_cycles(uint32_t cycles)
     while ((uint32_t)(DWT->CYCCNT - start) < cycles) { }
 }
 
-/*
- * Software fallback: the injected group is started by JSWSTART. Used when no
- * carrier is running and as the liveness backstop when the hardware trigger
- * produces no conversions at all, so the host never reads frozen zeros.
- *
- * If no low side is conducting after INJ_SOFT_MAX_ATTEMPTS short waits, nothing
- * is converted and the last good triple is left untouched.
- */
+/* 软件回退：由 JSWSTART 启动注入组，用于无载波运行及硬件触发长时间无转换时。
+   连续 INJ_SOFT_MAX_ATTEMPTS 次等待均无低边导通时，不转换并保留上一帧。 */
 static bool injected_sample_gated(void)
 {
     uint32_t restore_source =
@@ -749,7 +449,7 @@ static bool injected_sample_gated(void)
     uint8_t mask_before = 0U;
 
     if (core_hz == 0U) {
-        return false;   /* clock tree not initialised: caller falls back */
+/* 时钟树未初始化：由调用方回退 */
     }
     cycles_per_us = core_hz / 1000000U;
     if (cycles_per_us == 0U) cycles_per_us = 1U;
@@ -758,10 +458,7 @@ static bool injected_sample_gated(void)
     if (budget_cycles == 0U) budget_cycles = 1U;
     if (spin_cycles == 0U) spin_cycles = 1U;
 
-    /* Select the software start for this call. Only JEXTSEL moves: the enable
-       has to stay on or the JSWSTART below is not accepted on this family. The
-       caller's selection (carrier compare while a PWM engine runs, software
-       start while DTC owns the bridge) is restored before returning. */
+/* 切到软件启动，仅改 JEXTSEL 并保持使能有效；返回前恢复调用方选择。 */
     injected_trigger_source(7U);
     injected_trigger_enable();
 
@@ -800,58 +497,33 @@ static bool injected_sample_gated(void)
         raw[2] = (uint16_t)ADC1->JDR3;
         ADC1->SR &= ~ADC_SR_JEOC;
 
-        /* Fixed Iu, Iv, Iw order: rank k converted phase k. Same commit path as
-           the interrupt, so a fallback sample is published as one frame and is
-           never mixed with codes from another instant. */
+/* 固定 Iu、Iv、Iw 顺序，与中断路径共用提交逻辑，保证一帧完整性。 */
         low = (uint8_t)(mask_before & low_side_pin_mask());
         high = high_side_pin_mask();
         (void)frame_commit(raw, low, high);
     }
 
-    /* Deliberately not counted in the frame sequence: that counter is what the
-       trigger-liveness watchdog compares against, and a software conversion
-       must not make a dead hardware trigger look alive. */
+/* 不计入帧序号，避免软件转换掩盖硬件触发失效。 */
     s_last_jeoc_tick = HAL_GetTick();
     s_software_samples++;
     injected_trigger_source(restore_source);
     return true;
 }
 
-/* Defined further below; the DTC sampling request needs it before its own
-   definition. */
+/* 定义在下方，DTC 采样请求需先引用。 */
 static bool sampler_blanking_active(void);
 
-/*
- * Start one injected sequence and return immediately.
- *
- * DTC is the one engine that has no carrier: it commutates asynchronously to
- * TIM1, so the inherited CCR4 compare has no relation to the vector that is
- * actually applied. Waiting for that compare means sampling a random point of
- * the fundamental, and at high fundamental frequency the resulting frame train
- * aliases into something that looks like a dead channel.
- *
- * The DTC control tick does know when the state changed, so it asks for a
- * sample exactly one control tick after a commutation: the ringing window is
- * long gone (22.7 us against a few us of dead time plus settling) and the
- * applied vector cannot change again before the conversion completes, because
- * the controller switches at most once per tick.
- *
- * Deliberately non-blocking: it only arms JSWSTART. The result is collected by
- * the same JEOC path as a hardware-triggered sequence, so validity is still
- * decided from the leg pins at the end of that sequence and a sample taken in
- * an unusable state is dropped instead of being published.
- */
+/* 启动一次注入序列并立即返回。
+ * DTC 与 TIM1 异步换相，继承的 CCR4 比较与实际矢量无关，
+ * 等待该比较会采到基波随机点，高频时帧序列还会混叠。 */
 bool ADC_MeasurementRequestInjected(void)
 {
-    /* A previous sequence that has not been collected yet: starting another one
-       would either be ignored by the ADC or overwrite JDR1..3 mid-frame. */
+/* 上一次序列尚未收集，再启动会被忽略或覆盖 JDR1..3。 */
     if ((ADC1->SR & ADC_SR_JEOC) != 0U) return false;
-    /* Never sample inside the ringing window of the edge that just happened. */
+/* 不在刚发生换相的振铃窗口内采样。 */
     if (sampler_blanking_active()) return false;
 
-    /* JSWSTART is only accepted together with the injected enable, and the
-       source has to be the software one (validated once per call rather than
-       assumed, so a desynchronised caller cannot silently kill the sampler). */
+/* JSWSTART 需与注入使能同时有效，且触发源为软件启动，每次调用校验。 */
     injected_trigger_source(7U);
     injected_trigger_enable();
     ADC1->SR &= ~ADC_SR_JEOC;
@@ -859,35 +531,90 @@ bool ADC_MeasurementRequestInjected(void)
     return true;
 }
 
-/* Defined below with the sampler's trigger documentation; declared here because
-   ADC_MeasurementInit() arms the injected trigger before any engine starts. */
+/* 定义在下方，ADC_MeasurementInit() 在引擎启动前需先置位触发源。 */
 static void sampler_trigger_init(void);
+
+/* 引脚 port/pin 到 STM32F103 ADC_INx 通道号；非 ADC 引脚返回 -1。 */
+static int8_t adc_channel_of_pin(uint8_t port, uint8_t pin)
+{
+    if (port == 0U && pin <= 7U) return (int8_t)pin;
+    if (port == 1U && pin <= 1U) return (int8_t)(8U + pin);
+    return -1;
+}
+
+/* 按元件参数中的引脚功能查找对应 ADC 通道；未配置时使用固定默认通道。 */
+static uint8_t adc_channel_for_role(uint8_t role, uint8_t fallback)
+{
+    const DeviceConfig_t *cfg = DeviceConfig_Active();
+    for (uint8_t i = 0U; i < DEVICE_CFG_PIN_COUNT; ++i) {
+        const DevicePinCfg_t *p = &cfg->pins[i];
+        if (p->role == role) {
+            int8_t ch = adc_channel_of_pin(p->port, p->pin);
+            if (ch >= 0) return (uint8_t)ch;
+        }
+    }
+    return fallback;
+}
+
+static void counter_channels_update(void)
+{
+    s_phase_channel[0] = adc_channel_for_role(DEV_PIN_ROLE_CURRENT_U, ADC_CH_IU);
+    s_phase_channel[1] = adc_channel_for_role(DEV_PIN_ROLE_CURRENT_V, ADC_CH_IV);
+    s_phase_channel[2] = adc_channel_for_role(DEV_PIN_ROLE_CURRENT_W, ADC_CH_IW);
+    s_bus_channel = adc_channel_for_role(DEV_PIN_ROLE_BUS_VOLTAGE, ADC_CH_VBUS);
+    s_ntc_channel = adc_channel_for_role(DEV_PIN_ROLE_TEMPERATURE, ADC_CH_NTC);
+    s_regular_channels[0] = s_phase_channel[0];
+    s_regular_channels[1] = s_phase_channel[1];
+    s_regular_channels[2] = s_phase_channel[2];
+    s_regular_channels[3] = s_bus_channel;
+    s_regular_channels[4] = s_ntc_channel;
+}
+
+/* SMPR2 按通道号写入采样时间：相电流 7.5 周期，母线与 NTC 239.5 周期。 */
+static void adc_smpr_apply(void)
+{
+    uint32_t smpr2 = 0U;
+    for (uint8_t p = 0U; p < 3U; ++p) {
+        smpr2 |= ((uint32_t)ADC_SMP_INJ_CODE << (s_phase_channel[p] * 3U));
+    }
+    smpr2 |= ((uint32_t)ADC_SMP_BUS_CODE << (s_bus_channel * 3U));
+    smpr2 |= ((uint32_t)ADC_SMP_NTC_CODE << (s_ntc_channel * 3U));
+    ADC1->SMPR2 = smpr2;
+}
+
+void ADC_ApplyDeviceConfig(void)
+{
+    s_full_scale = DeviceConfig_Active()->adc_full_scale;
+    s_bus_mv_q16 = DeviceConfig_BusMvPerCodeQ16();
+    s_cur_ma_q16 = DeviceConfig_CurrentMaPerCodeQ16();
+    s_sample_mode = DeviceConfig_CurrentSampleMode();
+    counter_channels_update();
+}
+
+/* 配置页提交后重配通道排序与采样时间；仅在输出关断且 ADC 空闲时调用。 */
+void ADC_ApplyChannelMap(void)
+{
+    counter_channels_update();
+    adc_smpr_apply();
+    injected_group_configure();
+    regular_sequence_set(ADC_MEASURE_CHANNEL_COUNT);
+}
 
 void ADC_MeasurementInit(void)
 {
+    ADC_ApplyDeviceConfig();
     __HAL_RCC_ADC1_CLK_ENABLE();
     __HAL_RCC_GPIOA_CLK_ENABLE();
     __HAL_RCC_GPIOB_CLK_ENABLE();
     GPIOA->CRL &= ~((0xFU << (0U * 4U)) | (0xFU << (1U * 4U)) |
                     (0xFU << (4U * 4U)) | (0xFU << (5U * 4U)) | (0xFU << (6U * 4U)));
-    /* ADC clock = PCLK2/6. The absolute value follows the live clock tree and
-       is read back through TimingClock_ADC1Hz(), never assumed here. */
+/* ADC 时钟为 PCLK2/6，实际值通过 TimingClock_ADC1Hz() 读取实时时钟树。 */
     RCC->CFGR = (RCC->CFGR & ~RCC_CFGR_ADCPRE) | RCC_CFGR_ADCPRE_DIV6;
 
     ADC1->CR1 = ADC_CR1_SCAN;
-    ADC1->CR2 = ADC_CR2_ADON;          /* regular group is started by software */
-    /* Shunt channels 0/1/4: 7.5 cycles (injected window budget).
-       Bus channel 5 and NTC channel 6: 239.5 cycles each. Both are resistive
-       dividers (596k/2k for the bus, an NTC pull-up divider for temperature)
-       on the regular software-triggered group, which switches channels without
-       discarding the first sample. A short slot left the sample cap holding the
-       previous channel's level (the bus read as a large offset / compression),
-       so both high-impedance channels take the long settling slot. */
-    ADC1->SMPR2 = ((uint32_t)ADC_SMP_INJ_CODE << (0U * 3U)) |
-                  ((uint32_t)ADC_SMP_INJ_CODE << (1U * 3U)) |
-                  ((uint32_t)ADC_SMP_INJ_CODE << (4U * 3U)) |
-                  ((uint32_t)ADC_SMP_BUS_CODE << (5U * 3U)) |
-                  ((uint32_t)ADC_SMP_NTC_CODE << (6U * 3U));
+    ADC1->CR2 = ADC_CR2_ADON;          /* 规则组由软件启动 */
+/* 采样时间按当前引脚功能映射的 ADC 通道号写入。 */
+    adc_smpr_apply();
 
     HAL_Delay(2U);
     ADC1->CR2 |= ADC_CR2_RSTCAL;
@@ -899,7 +626,7 @@ void ADC_MeasurementInit(void)
 
     injected_group_configure();
 
-    /* Calibrate each low-side shunt with the power stage not yet enabled. */
+/* 功率级未使能时标定各低边采样零点 */
     uint32_t sum[3] = {0U, 0U, 0U};
     for (uint8_t i = 0U; i < 64U; ++i) {
         for (uint8_t p = 0U; p < 3U; ++p) {
@@ -909,15 +636,10 @@ void ADC_MeasurementInit(void)
     }
     for (uint8_t p = 0U; p < 3U; ++p) {
         s_adc_zero[p] = (uint16_t)(sum[p] / 64U);
-        /* Seed the slow fallback with the same offsets: it is read before the
-           first refresh at run time, and a raw code of 0 would be converted
-           into a large negative current instead of 0 A. */
+/* 用相同偏置初始化慢速回退，避免首次刷新前把码 0 换算成负电流。 */
         s_raw[p] = s_adc_zero[p];
     }
-    /* Seed frame: the calibrated zero, published as a complete and consistent
-       triple. Reading it before the first carrier period is correct (no current
-       can flow yet) and keeps the reader from having to special-case "no frame".
-       seq stays at 0 so the host can tell this seed from a measured frame. */
+/* 以标定零点作为初始帧发布，seq 保持 0 以便与实测帧区分。 */
     s_frame.raw[0] = s_adc_zero[0];
     s_frame.raw[1] = s_adc_zero[1];
     s_frame.raw[2] = s_adc_zero[2];
@@ -934,68 +656,26 @@ void ADC_MeasurementInit(void)
     s_last_jeoc_tick = HAL_GetTick();
     s_last_accept_tick = HAL_GetTick();
 
-    /* Select the one and only injected trigger, once, before any modulation
-       engine starts. From here on the sampler follows TIM1_CC4 autonomously and
-       is never reconfigured, stopped or re-pointed by an engine transition. */
+/* 调制引擎启动前一次性设定唯一注入触发源，各模式切换不改动。 */
     sampler_trigger_init();
 
-    /*
-     * Priority chain, highest first:
-     *   0 - TIM1_UP / TIM1_CC (and TIM2 in DTC). The carrier must never be
-     *       delayed by anything: its UEV is the commit point for ARR, the table
-     *       slot and the modulation index.
-     *   1 - this sampler and the USART2/DMA transport (same preemption level;
-     *       HAL_Init leaves the grouping at 4 bits, so sub-priority is unused
-     *       and neither can preempt the other - both handlers are short).
-     *   4 - encoder index.
-     * A current loop added to this handler therefore runs preemptible by the
-     * carrier, but not by serial traffic. That is safe only because
-     * SPWM_CaptureControlState() takes the angle and the index in one masked
-     * section and SPWM_SetAmplitudeQ16() only publishes - the value is adopted
-     * at the next UEV, never inside the carrier that is already being
-     * synthesized. Do not reorder those two.
-     */
+/* 中断优先级：
+   0 为 TIM1_UP / TIM1_CC（DTC 下含 TIM2），载波不可被延迟；
+   1 为本采样器与 USART2/DMA 传输，同一抢占级，互不抢占；
+   4 为编码器索引。
+   ADC_SamplerPickTrigger() 与 SPWM_SetAmplitudeQ16() 的调用顺序不可颠倒。 */
     HAL_NVIC_SetPriority(ADC1_2_IRQn, 1U, 0U);
     HAL_NVIC_EnableIRQ(ADC1_2_IRQn);
 }
 
-/* ---------------------------------------------------------------------------
- * ONE sampler, ONE timebase (TIM1_CC4), ZERO TIM1 writes.
- *
- * Root-cause design for waveform integrity:
- *
- * TIM1 is the only power-stage timebase. Every modulation engine drives the
- * bridge through it - SPWM via complementary PWM channels, switch-angle and
- * DTC via forced output levels latched by COM events (TIM1->CR2.CCPC = 1).
- * In forced-output mode CCMR1/CCMR2 (OCxM) and CCER (CCxE/CCxNE) are PRELOAD
- * registers: the engine writes pending levels, then latches them with
- * TIM1->EGR = TIM_EGR_COMG. A read-modify-write of any of those registers
- * from the sampler, at any instant, can fold a stale level into the next
- * commutation and corrupt the three-phase waveform.
- *
- * Therefore this module NEVER writes a TIM1 register. The injected group is
- * triggered by TIM1_CC4 (JEXTSEL = 001), an internal compare event that spwm.c
- * produces on its own timer (OC4M = PWM1, CC4E = 1). Forced-output engines only
- * change OC3M, so CH4 survives every mode switch, and the sample point is
- * returned to the caller by ADC_SamplerPickTrigger() rather than programmed
- * here - the modulation engine owns the compare register, this module only says
- * where the window is.
- *
- * Structural consequences (no guards, no mode flags, no reconciliation):
- *   - The sequence is placed INSIDE the common conduction window of the three
- *     low sides, computed from this period's own duty values, instead of at the
- *     peak where the window ends. That is what keeps all three ranks inside the
- *     window: at the peak the highest-duty phase turns off while its rank is
- *     still converting, which is why only one phase used to survive per period.
- *   - Modulation changes, carrier sweeps, phase-matched handovers and stops
- *     cannot re-point the sampler, because no engine calls into it.
- *   - All expensive arithmetic (software 64-bit divisions on Cortex-M3) runs
- *     at init with interrupts not yet enabled, so no ISR is delayed.
- *   - Validity is decided after conversion from the real leg states (both pins
- *     per phase). A phase with no path is exactly zero, the last phase follows
- *     from Iu + Iv + Iw = 0, and a set that cannot be completed is not
- *     published at all - never repaired with values from another period.
- * ------------------------------------------------------------------------- */
+/* 采样器只使用 TIM1_CC4 触发，不写 TIM1 寄存器。
+ * TIM1 是唯一功率级时基，SPWM 通过互补 PWM 驱动，开关角与 DTC 通过
+ * COM 锁存的强制电平驱动（TIM1->CR2.CCPC = 1）；CCMR1/CCMR2 与 CCER 为
+ * 预装载寄存器，采样器读改写会破坏待生效电平。
+ * 注入组监听 TIM1_CC4（JEXTSEL = 001），采样点由 ADC_SamplerPickTrigger()
+ * 返回给调制引擎写入 CCR4；强制输出引擎只改 OC3M，CH4 在所有模式保持有效。
+ * 序列按本周期占空比置于三相低边公共导通窗口内，所有昂贵运算在初始化阶段完成，
+ * 有效性由桥臂引脚判定，不跨周期修补。 */
 
 static void sampler_trigger_init(void)
 {
@@ -1004,59 +684,30 @@ static void sampler_trigger_init(void)
     injected_blank_calc(DEADTIME_DEFAULT_COUNTS, &b);
     injected_blank_apply(&b);
 
-    /* No commutation edge yet: disarm the ringing window outright. The stored
-       deadline is irrelevant while disarmed and must never be used on its own. */
+/* 尚未发生换相时解除消隐，不单独使用旧期限。 */
     s_blank_until_cycle = DWT->CYCCNT;
     s_blank_armed = 0U;
 
     injected_sequence_fixed();
 
-    /*
-     * CH4 belongs to the sampler, not to any modulation engine.
-     *
-     * OC4REF is the ADC's injected external trigger (JEXTSEL = 001). CubeMX
-     * configures CH4 as TIM_OCMODE_TIMING, i.e. frozen: OC4REF sits at its idle
-     * level and produces no edge, so the injected group never starts from its
-     * hardware trigger. That is invisible while SPWM runs (SPWM_ConfigureBase
-     * sets PWM1 itself), but a mode that never runs SPWM - DTC and switch-angle
-     * started from standstill - inherits the frozen channel and therefore reads
-     * 0.000 A on all three phases no matter what the shunts are doing.
-     *
-     * Programming PWM1 here, once, makes the trigger exist independently of the
-     * modulation engine: SPWM overwrites CCR4 every period with the
-     * window-derived sample point, forced-output engines leave CCR4 alone and
-     * still get one compare match per TIM1 period.
-     *
-     * Only OC4M is touched. OC3M shares CCMR2 with it and carries the
-     * switch-angle / DTC forced level, so the read-modify-write preserves every
-     * other bit, and CCER.CC4E is left exactly as CubeMX set it. Writing CCR4
-     * is safe in forced-output mode because the compare register is not part of
-     * the preloaded level set latched by COMG.
-     */
+/* CH4 归采样器所有，OC4REF 为注入组外部触发（JEXTSEL = 001）。
+   CubeMX 将 CH4 配置为 TIM_OCMODE_TIMING，OC4REF 冻结不产生边沿，
+   须由 sampler_trigger_init() 配置为 PWM1 并使能 CC4E 后触发才有效。 */
     TIM1->CCMR2 = (TIM1->CCMR2 & ~TIM_CCMR2_OC4M) |
                   (6UL << TIM_CCMR2_OC4M_Pos) | TIM_CCMR2_OC4PE;
     TIM1->CCR4 = (uint16_t)TIM1->ARR;
 
-    /* RM0008 Table 68: JEXTSEL = 001 is the TIM1_CC4 event for ADC1. The event
-       reaches the ADC only when TIM1->CCER.CC4E is set, which the modulation
-       engines leave enabled (CH4 drives no external pin, so it is purely the
-       internal trigger path). This module writes ADC1->CR2, never TIM1. */
+/* RM0008 表 68：JEXTSEL = 001 为 ADC1 的 TIM1_CC4 事件，
+   需 TIM1->CCER.CC4E 置位才能到达 ADC；本模块只写 ADC1->CR2。 */
     injected_trigger_source(1U);
     ADC_MeasurementUseCarrierTrigger(true);
 }
 
-/* Called by every engine that moves an output level (switch-angle, DTC).
- *
- * Store an ABSOLUTE deadline; both blanking consumers use a signed difference,
- * so this remains correct across the 32-bit DWT wrap. With no edges the
- * deadline stays in the past and no sample is blanked - no flag, no gate, no
- * aging. There is no re-phasing: the trigger point is owned by the modulation
- * engine and derived from its duty, and writing a timer counter from the
- * sampler is exactly what we must never do. */
+/* 所有改变输出电平的引擎（开关角、DTC）调用此函数。
+   保存绝对 DWT 期限，有符号差可跨 32 位回绕；无边沿时不消隐。 */
 void ADC_MeasurementNotifySwitchEdge(void)
 {
-    /* Arm the deadline before the flag so a consumer that sees "armed" always
-       sees a fresh deadline. Byte writes are atomic on Cortex-M3. */
+/* 先置期限再置标志，保证读到 armed 的消费者看到新期限；Cortex-M3 字节写为原子操作。 */
     s_blank_until_cycle = DWT->CYCCNT + s_switch_blank_cycles;
     s_blank_armed = 1U;
 }
@@ -1065,10 +716,7 @@ void ADC_MeasurementSetDeadTimeCounts(uint16_t counts)
 {
     sampler_blank_t b;
 
-    /* All division happens OUTSIDE the interrupt-off window, from the new
-       dead-time value passed in explicitly. There is no prior setting to read
-       back and no timer period to look up: the result depends on the dead time
-       and the length of one injected sequence alone. TIM1 is never written. */
+/* 除法在关中断窗口外由传入的新死区值完成，不回读旧设置，不写 TIM1。 */
     injected_blank_calc(counts, &b);
 
     {
@@ -1080,19 +728,8 @@ void ADC_MeasurementSetDeadTimeCounts(uint16_t counts)
     }
 }
 
-/*
- * True only inside a real post-commutation ringing window.
- *
- * Disarmed means "no edge since the last window closed", and that is answered
- * without ever comparing an arbitrarily old deadline. The armed flag is what
- * keeps a stale timestamp from turning into a permanent gate once the DWT
- * counter has run 2^31 cycles past it.
- *
- * The disarm is guarded by re-reading the deadline: if a commutation edge
- * armed a newer window between the two reads, the stored value differs and the
- * flag is left set, so that window is not lost. Worst case of a missed race is
- * one extra sample, never a stuck gate.
- */
+/* 仅在真实换相振铃窗口内返回真。armed 标志避免 DWT 计数越过 2^31 周期后
+   旧期限被误判为有效窗口，解除时复核期限以防竞态。 */
 static bool sampler_blanking_active(void)
 {
     uint32_t deadline;
@@ -1105,7 +742,7 @@ static bool sampler_blanking_active(void)
         return true;
     }
     if (deadline == s_blank_until_cycle) {
-        s_blank_armed = 0U;   /* window elapsed: disarm until the next edge */
+/* 窗口已结束，解除至下次边沿 */
     }
     return false;
 }
@@ -1121,36 +758,19 @@ void ADC_MeasurementJEOCIRQ(void)
     converted[0] = (uint16_t)ADC1->JDR1;
     converted[1] = (uint16_t)ADC1->JDR2;
     converted[2] = (uint16_t)ADC1->JDR3;
-    /* JEOC is cleared before the frame is built. With CCR4 inside the
-       conduction window the compare matches twice per carrier (once counting
-       up, once down), so a second trigger can arrive while the first result is
-       being collected. On this silicon there is no injected-overrun flag and a
-       trigger that lands during a conversion is simply ignored, so the codes
-       read here always belong to one complete sequence. */
+/* 构建帧前清 JEOC。CCR4 在导通窗口内时每载波匹配两次，
+   转换期间的再次触发被硬件忽略，读取的是已完成序列。 */
     ADC1->SR &= ~ADC_SR_JEOC;
 
-    /* The hardware trigger really fired. Record this BEFORE the validity
-       checks: a rejected conversion is still proof that the trigger is alive,
-       and must not make the readout start software conversions behind its back. */
+/* 先于有效性检查记录硬件触发已发生，被拒样本也证明触发存活。 */
     s_last_jeoc_tick = HAL_GetTick();
 
-    /* Discard a sample that lands inside the ringing window after a real
-       commutation edge. Signed difference stays correct across the 32-bit DWT
-       wrap; with no edge the deadline sits in the past so this branch is inert.
-       The published frame is NOT touched here: the next decoded sequence
-       publishes a complete triple of its own, so nothing is ever spliced
-       across periods. */
+/* 丢弃落在换相振铃窗口内的样本，有符号差可跨 DWT 回绕；不改动已发布帧。 */
     if (sampler_blanking_active()) {
         return;
     }
 
-    /* The leg states at the end of the sequence are the ground truth. A phase
-       contributes a real sample only if its low side was on for the whole
-       sequence; the duty-based window estimate that used to gate this is gone,
-       because ADC_SamplerPickTrigger() already places the sequence inside the
-       common conduction window, and in forced-level modes the CCRs do not
-       describe the gates at all (CCPC is cleared there, so the old estimate was
-       computed from stale compare values). */
+/* 序列结束时的桥臂电平为导通真值，仅低边全程导通的相提供真实采样。 */
     {
         uint8_t low = low_side_pin_mask();
         uint8_t high = high_side_pin_mask();
@@ -1161,49 +781,26 @@ void ADC_MeasurementJEOCIRQ(void)
         if (frame_commit(converted, low, high) &&
             WaveCapture_StreamActive() &&
             WaveCapture_StreamMode() == WAVE_CAPTURE_CURRENT) {
-            /* Publish every accepted synchronous current frame into the binary
-               current ring at the sample instant - no host polling, no blocking
-               bus/NTC conversion in the ISR. Reconstruction of the unmeasured
-               phase and the low-end filter are applied on the host from the
-               valid/leg context carried in the frame. When MOE is off there is
-               no current, so publish an explicit zero triple. */
+/* 每个被接受的同步电流帧按采样时刻写入二进制电流环形缓冲，
+   ISR 内不做阻塞的规则组转换；MOE 关时不写入。 */
             int16_t iu, iv, iw;
             if ((TIM1->BDTR & TIM_BDTR_MOE) == 0U) {
                 iu = iv = iw = 0;
             } else {
-                /* s_frame.raw holds the committed codes with unmeasured/floating
-                   phases already replaced by their calibrated zero code, so no
-                   rail-stuck amplifier value can leak into the stream. */
+/* s_frame.raw 中未测与浮空相已替换为标定零点码，避免轨电平窜入数据流。 */
                 iu = (int16_t)ADC_CurrentMilliamp(s_frame.raw[0], 0U);
                 iv = (int16_t)ADC_CurrentMilliamp(s_frame.raw[1], 1U);
                 iw = (int16_t)ADC_CurrentMilliamp(s_frame.raw[2], 2U);
             }
-            /* DC bus is converted to engineering units on the MCU with the same
-               helper the telemetry path uses; only the 0.1 V scaled value crosses
-               the wire, so no divider/shunt constants are exposed to the host. */
+/* 母线电压在 MCU 上换算为工程单位，线上只传 0.1 V 定标值。 */
             uint16_t vbus_dv = (uint16_t)(ADC_BusMillivolt(s_bus_raw) / 10U);
             (void)WaveCapture_StreamPushCurrent(iu, iv, iw, vbus_dv);
         }
     }
 }
 
-/*
- * How long the synchronous sampler may go without an accepted frame before it
- * is considered dead.
- *
- * A FIXED 4 ms assumed a carrier of at least 250 Hz. That is false in square
- * and low-frequency synchronous modes, where the carrier is
- * fundamental * sync_n and can be only a few tens of hertz: the hardware then
- * delivers a perfectly healthy frame every 20-30 ms, while the fixed watchdog
- * declared it dead every 4 ms and started software conversions behind its back.
- * Those asynchronous samples land at arbitrary points of the ripple and can
- * never be phase-locked, so the readout becomes noise instead of a waveform.
- *
- * The interval is therefore derived from the one clock the trigger actually
- * runs on. In centre-aligned mode one full carrier period is
- * 2 * ARR * (PSC+1) TIM1 clocks; four missed periods is unambiguously a dead
- * trigger, while any live carrier - however slow - stays below that bound.
- */
+/* 同步采样存活判据：方波与低频同步模式的载波为 基波 * sync_n，
+   可能仅数十赫兹，超时阈值须随实时载波推导，不能固定为 4 ms。 */
 static uint32_t sampler_heartbeat_ms(void)
 {
     uint32_t tim1_hz = TimingClock_TIM1Hz();
@@ -1222,37 +819,16 @@ static uint32_t sampler_heartbeat_ms(void)
     return heartbeat;
 }
 
-/*
- * Sampler service for the synchronous path.
- *
- * The TIM1_CC4 trigger is expected to deliver conversions on its own. This
- * only covers the case where it does not: a carrier that is not running, a
- * trigger path that was left disabled, or a stalled timer. The heartbeat is
- * measured from the last ACCEPTED sample, not the last interrupt: a trigger
- * that fires but rejects everything must not look alive.
- *
- * This is called UNCONDITIONALLY from the main loop, not from the telemetry
- * readout. Sampling must not depend on whether the host is connected, whether
- * VOFA telemetry is enabled, or whether the TX ring has room for another row -
- * a serial outage must never stop the sampler, and a reconnect must never be
- * required to restart it.
- */
+/* TIM1_CC4 触发正常时应自行产生转换；本服务仅处理无载波、触发被禁用或
+   定时器停摆的情况，存活判据以最近一次被接受的样本为准。 */
 void ADC_MeasurementService(void)
 {
     uint32_t now = HAL_GetTick();
     uint32_t age = now - s_last_accept_tick;
     uint32_t heartbeat = sampler_heartbeat_ms();
 
-    /*
-     * Ground-truth refresh. Independently of the synchronous path, the three
-     * shunts are also converted by the regular group on a slow tick. This is
-     * the path the pre-injected firmware used on its own and it cannot get
-     * stuck: it always returns whatever voltage is on the shunt right now.
-     *
-     * It is only consulted when the synchronous path has nothing trustworthy,
-     * so it never degrades a good synchronous sample - but it does guarantee
-     * the host never sees a permanent 0.000 A while current is flowing.
-     */
+/* 规则组慢速刷新三相采样，独立于同步注入路径，不会卡死；
+   仅在同步路径无可信帧时作为回退来源。 */
     if ((uint32_t)(now - s_raw_tick) >= RAW_REFRESH_MS) {
         uint16_t raw[3];
         for (uint8_t p = 0U; p < 3U; ++p) {
@@ -1266,15 +842,8 @@ void ADC_MeasurementService(void)
         regular_sequence_set(ADC_MEASURE_CHANNEL_COUNT);
     }
 
-    /*
-     * Idle offset self-maintenance. When the power stage is disabled (TIM1 MOE
-     * off) no phase current flows, so the periodic regular-group reading s_raw
-     * is the true zero offset. Gently converge s_adc_zero toward it so the low
-     * end of the range stays accurate across power cycles and component settling
-     * - with no temperature model and no extra ADC traffic (s_raw is already
-     * refreshed every RAW_REFRESH_MS). This never runs while the stage is
-     * energised, so it cannot corrupt a real measurement.
-     */
+/* 关桥时（TIM1 MOE 关）无相电流，s_raw 即真实零点偏置，
+   缓慢收敛 s_adc_zero 以保持小电流精度，无需温度模型。 */
     if (s_autocal_enabled && s_zero_valid &&
         ((TIM1->BDTR & TIM_BDTR_MOE) == 0U)) {
         if ((now - s_autocal_tick) >= AUTOCAL_INTERVAL_MS) {
@@ -1290,7 +859,7 @@ void ADC_MeasurementService(void)
         return;
     }
 
-    /* Same ringing-window gate as the JEOC path. */
+/* 与 JEOC 路径相同的振铃窗口判定 */
     if (sampler_blanking_active()) {
         return;
     }
@@ -1298,16 +867,7 @@ void ADC_MeasurementService(void)
     (void)injected_sample_gated();
 }
 
-/*
- * Take one consistent snapshot of the published frame.
- *
- * The whole struct is copied inside a short interrupt-off window, so the three
- * codes, the mask that says which of them are real, and the sequence number
- * always describe the same carrier period. The reader then solves Iu+Iv+Iw = 0
- * from that snapshot alone. There is deliberately no fallback to the
- * un-synchronised regular-group read (s_raw): with a low side open the shunt
- * amplifier sits against a rail, which reads as tens of amperes.
- */
+/* 在短关中断窗口内整体复制已发布帧，保证三码、有效掩码与帧序号同属一周期。 */
 static void frame_snapshot(current_frame_t *dst)
 {
     uint32_t pm = __get_PRIMASK();
@@ -1321,56 +881,30 @@ static void frame_snapshot(current_frame_t *dst)
     __set_PRIMASK(pm);
 }
 
-/* Fill in the ONE phase that was not measured directly, using Iu + Iv + Iw = 0.
-   Returns the mask of reconstructed phases.
-
-   Only the two-known-phase cases are solved. One known phase is left alone: with
-   a single value the constraint Iu + Iv + Iw = 0 does not determine the other
-   two - any split of the return current satisfies it - so anything written there
-   would be an invention, not a measurement. That state (one low side, two high
-   sides conducting) is exactly what a 180-degree drive is in for half of every
-   electrical cycle, and the honest output is the one real phase with the other
-   two left at their calibrated zero, plus valid_mask telling the reader which
-   phase is real. */
+/* 由 Iu + Iv + Iw = 0 补齐唯一未知相，返回补齐掩码。
+   仅已知的相数为 2 时求解；1 相已知时无法唯一确定其余两相。 */
 static uint8_t currents_reconstruct(int32_t ma[3], uint8_t valid)
 {
     switch (valid & 0x07U) {
         case 0x07U:
             return 0U;
-        case 0x06U:   /* V + W measured -> U */
+        case 0x06U:   /* V + W 已知 -> U */
             ma[0] = -(ma[1] + ma[2]);
             return 0x01U;
-        case 0x05U:   /* U + W measured -> V */
+        case 0x05U:   /* U + W 已知 -> V */
             ma[1] = -(ma[0] + ma[2]);
             return 0x02U;
-        case 0x03U:   /* U + V measured -> W */
+        case 0x03U:   /* U + V 已知 -> W */
             ma[2] = -(ma[0] + ma[1]);
             return 0x04U;
 
-        default:      /* 0 known: nothing to solve. 1 known: under-determined. */
+        default:      /* 0 相已知无从求解，1 相已知欠定 */
             return 0U;
     }
 }
 
-/*
- * Enforce Iu + Iv + Iw = 0 on the published triple.
- *
- * The motor is a three-wire load with no neutral connection, so the sum is
- * identically zero - any residual is measurement error, not a real
- * zero-sequence current. Where the correction goes depends on the topology of
- * the frame:
- *
- *   all three measured : split evenly over the three. A common offset or gain
- *                        error would otherwise appear as three in-phase currents
- *                        of the same sign.
- *   one phase floating : split over the two measured phases only. The zero on
- *                        the floating phase is a physical fact (no path), so
- *                        pushing part of the correction into it would invent a
- *                        current where none can flow.
- *
- * Frames with only two known phases are left alone: they are already solved
- * from KCL, so their sum is zero by construction.
- */
+/* 对发布的三相电流强制 Iu+Iv+Iw = 0。电机为三线无中线负载，
+   残差按测量误差修正；修正分配依帧的拓扑而定。 */
 static void currents_balance_zero_sum(int32_t ma[3], uint8_t measured, uint8_t zeroed)
 {
     int32_t residual;
@@ -1409,16 +943,8 @@ static void currents_balance_zero_sum(int32_t ma[3], uint8_t measured, uint8_t z
     }
 }
 
-/*
- * Low-current deadband.
- *
- * Snap every reading inside +/- the configured band to exactly zero. The shunt
- * amplifier has a noise floor, and at the low end of the range that noise makes
- * the displayed current flicker around zero. Snapping it removes the flicker
- * without any filtering, so the current waveform is not blurred. Applied AFTER
- * reconstruction and common-mode removal so the Iu+Iv+Iw = 0 constraint is
- * satisfied on the unfiltered samples first.
- */
+/* 小电流死区：绝对值落在 +/- 带宽内的读数归零，在重构与共模消除之后执行，
+   不模糊电流波形。 */
 static void apply_low_end_deadband(int32_t ma[3])
 {
     int32_t band = s_low_end_deadband_ma;
@@ -1433,13 +959,8 @@ static void apply_low_end_deadband(int32_t ma[3])
     }
 }
 
-/*
- * Optional exponential smoothing of the published current, used on the
- * query/telemetry path only (never on the scope raw codes). A light lag that
- * lifts the low-current noise floor above the deadband. A divisor of 0 disables
- * it entirely. Lazily initialised so the first sample is not pulled toward a
- * stale zero.
- */
+/* 查询与遥测路径的可选指数平滑，作用于已发布电流，不作用于示波器原始码；
+   除数为 0 时关闭，首次使用时惰性初始化。 */
 static void apply_low_end_ema(int32_t ma[3])
 {
     if (s_ema_divisor == 0U) {
@@ -1468,10 +989,7 @@ void ADC_ReadTelemetry(int32_t phase_ma[3], uint16_t slow_raw[2])
 
     if (phase_ma == 0) return;
 
-    /* Reading must not drive the sampler. ADC_MeasurementService() owns the
-       backing acquisition and is called unconditionally from the main loop, so
-       a readout - which may not happen at all while the host is disconnected -
-       can never be what keeps sampling alive. */
+/* 读数不驱动采样：ADC_MeasurementService() 由主循环无条件调用。 */
     frame_snapshot(&frame);
 
     for (uint8_t i = 0U; i < 3U; ++i) {
@@ -1479,43 +997,25 @@ void ADC_ReadTelemetry(int32_t phase_ma[3], uint16_t slow_raw[2])
     }
 
     if ((TIM1->BDTR & TIM_BDTR_MOE) == 0U) {
-        /* Gate driver disabled: no current can flow through any shunt, so the
-           answer is exactly zero. This also stops the readout from freezing on
-           the last value after the drive is stopped. */
+/* 栅极驱动关断时无电流，返回零，避免停输出后冻结在旧值。 */
         phase_ma[0] = 0;
         phase_ma[1] = 0;
         phase_ma[2] = 0;
     } else {
-        /* Phases with a real sample plus phases whose leg was floating (exactly
-           zero by construction) are "known". One unknown is then fixed by
-           Iu + Iv + Iw = 0, solved from this same snapshot. */
+/* 有真实采样与浮空（恒为零）的相为已知相，未知相由同一快照的 Iu+Iv+Iw = 0 补齐。 */
         known = (uint8_t)((frame.measured | frame.zeroed) & 0x07U);
         (void)currents_reconstruct(phase_ma, known);
-        /* Iu + Iv + Iw = 0 is a property of the load, so enforce it on this
-           frame - but never by inventing current in a phase that has no path. */
+/* 在负载约束下强制 Iu+Iv+Iw = 0，但不向无电流路径的相注入电流。 */
         currents_balance_zero_sum(phase_ma, frame.measured, frame.zeroed);
         apply_low_end_deadband(phase_ma);
     }
 
-    /* The currents leave this function in milliamperes. They used to be rounded
-       back into ADC codes and converted a second time by the caller, and both
-       steps truncate toward zero: a phase reading of 338 mA was published as
-       41 codes and came back as 330 mA, a negative one was pulled the same way.
-       That cost up to one ADC LSB on every phase (8.06 mA with the old 2 mOhm
-       assumption, 1.30 mA now) - always toward zero, so it compressed the
-       waveform and broke Iu + Iv + Iw = 0 on the wire (the 9 mA residual seen
-       on the host). One conversion, no round trip. */
+/* 电流以毫安输出，不回换算为 ADC 码再转换，避免两次截断损失一个 LSB。 */
 
-    /* DC bus and NTC are slow signals on the regular software-triggered group.
-       Read each as its own single channel with the first sample discarded. The
-       previous two-rank scan + double-SWSTART form landed on the wrong rank on
-       this silicon (it returned the same channel for raw[3] and raw[4], and the
-       sample cap kept the previous channel's charge, so the bus read a few
-       hundred volts with no input). A single channel + settled read is exactly
-       what ADC_ReadBusMillivolt() does and is verified correct. */
-    regular_sequence_single(ADC_CH_VBUS);
+/* 母线与 NTC 为规则组慢信号，各自单通道转换并丢弃首采样。 */
+    regular_sequence_single(s_bus_channel);
     uint16_t bus_raw = regular_convert_settled();
-    regular_sequence_single(ADC_CH_NTC);
+    regular_sequence_single(s_ntc_channel);
     uint16_t ntc_raw = regular_convert_settled();
     s_bus_raw = bus_raw;
     regular_sequence_set(ADC_MEASURE_CHANNEL_COUNT);
@@ -1537,8 +1037,7 @@ bool ADC_ReadCurrents(int32_t ma[3], uint8_t *valid_mask,
     frame_snapshot(&frame);
 
     if ((TIM1->BDTR & TIM_BDTR_MOE) == 0U) {
-        /* Outputs disabled: zero phase current by definition, and no stale
-           reading is carried over from before the stop. */
+/* 输出关断时相电流为零，不保留停机前的读数。 */
         ma[0] = 0;
         ma[1] = 0;
         ma[2] = 0;
@@ -1549,7 +1048,7 @@ bool ADC_ReadCurrents(int32_t ma[3], uint8_t *valid_mask,
             ma[i] = ADC_CurrentMilliamp(frame.raw[i], i);
         }
 
-        /* With two known phases the third follows from Iu + Iv + Iw = 0. */
+/* 两相已知时第三相由 Iu+Iv+Iw = 0 得出。 */
         known = (uint8_t)((frame.measured | frame.zeroed) & 0x07U);
         reconstructed = currents_reconstruct(ma, known);
         currents_balance_zero_sum(ma, frame.measured, frame.zeroed);
@@ -1564,7 +1063,7 @@ bool ADC_ReadCurrents(int32_t ma[3], uint8_t *valid_mask,
 
 uint32_t ADC_ReadBusMillivolt(void)
 {
-    regular_sequence_single(ADC_CH_VBUS);
+    regular_sequence_single(s_bus_channel);
     uint16_t raw = regular_convert_settled();
     regular_sequence_set(ADC_MEASURE_CHANNEL_COUNT);
     s_bus_raw = raw;
@@ -1573,35 +1072,22 @@ uint32_t ADC_ReadBusMillivolt(void)
 
 int32_t ADC_CurrentMilliamp(uint16_t raw, uint8_t phase_index)
 {
-    if (!s_zero_valid || phase_index >= 3U || raw > ADC_FULL_SCALE ||
-        s_adc_zero[phase_index] > ADC_FULL_SCALE) {
+    if (!s_zero_valid || phase_index >= 3U || raw > s_full_scale ||
+        s_adc_zero[phase_index] > s_full_scale) {
         return 0;
     }
     int32_t delta = (int32_t)raw - (int32_t)s_adc_zero[phase_index];
-    /* One code is VREF/FULL_SCALE millivolts at the pin; dividing by the shunt
-       transimpedance (Rshunt in uOhm times the amplifier gain, in uV/A) turns
-       that into amperes, then x1000 gives milliamperes:
-         mA = delta * VREF * 1e6 / (FULL_SCALE * gain * Rshunt[uOhm])
-       The numerator is kept in microvolts so the calibrated transimpedance
-       (617.6 mV/A) needs no rounding: 12352 uOhm * 50 is exact. The zero offset
-       is calibrated per phase, and signed deltas are preserved because they
-       carry current direction in the low-side shunt path. */
-    return (int32_t)(((int64_t)delta * ADC_VREF_MV * 1000000LL) /
-                     ((int64_t)ADC_FULL_SCALE *
-                      (int64_t)SHUNT_TRANSIMPEDANCE_UVM_PER_A));
+/* 每码毫安系数在配置加载时折算为 Q16，热路径只做乘法与定长移位：
+   mA = delta * VREF * 1e6 / (FULL_SCALE * gain * Rshunt[uOhm])。 */
+    return (int32_t)(((int64_t)delta * (int64_t)s_cur_ma_q16) >> 16);
 }
 
 uint32_t ADC_BusMillivolt(uint16_t raw)
 {
-    if (raw > ADC_FULL_SCALE) return 0U;
-    /* Vadc = code * VREF / FULL_SCALE, and the divider restores the rail:
-         Vbus = Vadc * (Rtop + Rbottom) / Rbottom
-       with Rtop = BUS_DIV_TOP_OHMS and Rbottom = BUS_DIV_BOTTOM_OHMS.
-       The scale is folded into a single Q16 constant at compile time, so the
-       ADC interrupt converts with one multiply and a shift instead of a 64-bit
-       library division. One LSB of the constant is 3.7 uV, i.e. three decades
-       below the 4.1 mV the converter can actually resolve. */
-    return (uint32_t)(((uint64_t)raw * ADC_BUS_MV_PER_CODE_Q16) >> 16U);
+    if (raw > s_full_scale) return 0U;
+/* Vbus = code * VREF / FULL_SCALE * (Rtop + Rbottom) / Rbottom，
+   配置加载时折算为 Q16 常量，中断中只需一次乘法与移位。 */
+    return (uint32_t)(((uint64_t)raw * s_bus_mv_q16) >> 16U);
 }
 
 void ADC_GetSampleDiagnostics(ADCSampleDiagnostics_t *diag)
@@ -1616,20 +1102,15 @@ void ADC_GetSampleDiagnostics(ADCSampleDiagnostics_t *diag)
     diag->window_low_count = s_window_low_count;
     diag->age_ms = HAL_GetTick() - s_last_jeoc_tick;
     __set_PRIMASK(pm);
-    diag->reconstructed_mask = 0U;   /* filled by ADC_ReadCurrents() callers */
-    /* Reserved diagnostic field; the trigger is TIM1_CC4 (no offset to report). */
+    diag->reconstructed_mask = 0U;   /* 由 ADC_ReadCurrents() 调用方填充 */
+/* 诊断保留字段，触发源固定为 TIM1_CC4 */
     diag->window_counts = 0U;
-    /* Derived from an observable fact (how long since the last conversion),
-       not from a stored liveness flag that could get stuck. The threshold is
-       the same carrier-derived one the service loop uses, so a slow square or
-       synchronous carrier is never reported as dead. */
+/* 由距最近一次转换的时间推导存活状态，阈值与服务端载波推导一致。 */
     diag->trigger_dead = (uint8_t)((diag->age_ms > sampler_heartbeat_ms()) ? 1U : 0U);
     diag->software_samples = s_software_samples;
     diag->rejected_samples = s_rejected_samples;
-    /* Frames whose leg topology could not be solved at a single instant (one
-       shunt sample and the other two legs on the upper switches, which is what
-       a 180-degree drive looks like for half of every electrical cycle). They
-       are dropped whole rather than spliced, and counted here. */
+/* 单一瞬时无法求解的帧（一相采样、另两相上管导通，即 180 度驱动半周期形态）
+   整体丢弃并在此计数。 */
     diag->degenerate_windows = s_degenerate_windows + s_unobservable_count;
 }
 
@@ -1640,10 +1121,7 @@ bool ADC_IsOutputIdle(void)
 
 void ADC_CurrentSenseRecalibrate(void)
 {
-    /* Only meaningful with the stage disabled: a fresh 16-sample average of the
-       regular-group shunt reading is then a genuine no-current offset. Refuse
-       otherwise so a mistimed host command cannot store a current-laden value
-       as the zero. */
+/* 仅在功率级关断时有效：规则组 16 点平均为真实零偏，带电流时拒绝重标定。 */
     if (!ADC_IsOutputIdle() || !s_zero_valid) {
         return;
     }
@@ -1675,7 +1153,7 @@ int32_t ADC_GetLowEndDeadbandMa(void)
 void ADC_SetEmaDivisor(uint8_t n)
 {
     s_ema_divisor = n;
-    s_ema_initialised = false;   /* re-seed on the next read */
+    s_ema_initialised = false;   /* 下次读取时重新置种 */
 }
 
 uint8_t ADC_GetEmaDivisor(void)

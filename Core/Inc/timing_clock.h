@@ -5,17 +5,14 @@
 #include <stdint.h>
 #include <limits.h>
 
-/*
- * Runtime clock derivation shared by PWM generation, capture and time guards.
- * Core clock originates from CMSIS SystemCoreClock in system_stm32f1xx.c;
- * TIM1's input clock is PCLK2, doubled whenever the APB2 prescaler is not 1.
- */
+/* PWM 生成、捕获与时间保护共用的运行时时钟推导。
+   内核时钟取自 SystemCoreClock，TIM1 输入时钟为 PCLK2（APB2 分频非 1 时加倍）。 */
 static inline uint32_t TimingClock_CoreHz(void)
 {
     return (SystemCoreClock != 0U) ? SystemCoreClock : HAL_RCC_GetSysClockFreq();
 }
 
-/* Runtime DWT/core-cycle quantization for event timestamps; no duplicate clock constant. */
+/* 事件时间戳按运行时 DWT 核心周期量化，不重复定义时钟常量。 */
 static inline uint32_t TimingClock_CoreCyclesPerUs(void)
 {
     uint32_t core_hz = TimingClock_CoreHz();
@@ -55,9 +52,7 @@ static inline uint32_t TimingClock_TIM3Hz(void)
     return TimingClock_APBTimerHz(HAL_RCC_GetPCLK1Freq(), clocks.APB1CLKDivider);
 }
 
-/* ADC1/2 clock: PCLK2 divided by the ADCPRE field this firmware programs
-   (00 -> /2, 01 -> /4, 10 -> /6, 11 -> /8). Read back from RCC so the injected
-   sampling budget never depends on a hard-coded clock constant. */
+/* ADC1/2 时钟为 PCLK2 按 ADCPRE 分频（00 -> /2，01 -> /4，10 -> /6，11 -> /8），从 RCC 读回。 */
 static inline uint32_t TimingClock_ADC1Hz(void)
 {
     uint32_t pclk2 = HAL_RCC_GetPCLK2Freq();
@@ -67,7 +62,7 @@ static inline uint32_t TimingClock_ADC1Hz(void)
     return pclk2 / div;
 }
 
-/* Return the runtime prescaler that gives a microsecond-sized counter tick. */
+/* 返回使计数器每 tick 约为 1 微秒的运行时预分频值。 */
 static inline uint16_t TimingClock_PrescalerForUsTicks(uint32_t timer_hz)
 {
     uint32_t counts_per_us = (timer_hz + 500000U) / 1000000U;
@@ -88,10 +83,8 @@ static inline uint32_t TimingClock_CoreCyclesToUs(uint32_t cycles)
     return (uint32_t)(((uint64_t)cycles * 1000000ULL) / core_hz);
 }
 
-/* Advance an electrical phase by elapsed DWT cycles at a frequency expressed
- * in 0.1-Hz units. This keeps phase handovers independent of a hard-coded CPU
- * clock constant. Only the low Q32 turn is added to the existing phase.
- */
+/* 按经过的 DWT 周期与 0.1 Hz 单位频率推进电角度，
+   相位交接不依赖固定 CPU 时钟常量，仅在原相位上累加 Q32 一圈内的增量。 */
 static inline uint32_t TimingClock_PhaseAdvanceQ32(uint32_t elapsed_core_cycles,
                                                     uint16_t frequency_x10)
 {
