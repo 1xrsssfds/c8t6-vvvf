@@ -416,7 +416,7 @@ class UpperComputer(tk.Tk):
         self.notebook = ttk.Notebook(self._content)
         self.notebook.pack(fill="both", expand=True, padx=3, pady=2)
         # 切到请求高度更大的标签（如「固件与开关角表」）时重新计算画布尺寸，
-        # 否则表格与进度条被锁在旧标签高度里，表现为该区域一大片空白。
+        # 否则表格与进度条沿用上一个标签的高度，表现为该区域一大片空白。
         self.notebook.bind("<<NotebookTabChanged>>",
                            lambda _event: self._fit_content_to_viewport())
         self.strategy_page = ttk.Frame(self.notebook, padding=4)
@@ -716,7 +716,7 @@ class UpperComputer(tk.Tk):
                                    width=5, textvariable=self.vofa_interval_var,
                                    command=self.on_vofa_interval_changed)
         interval_box.pack(side="left", padx=1, pady=1)
-        # Spinbox 命令仅在箭头按钮触发；键入值需显式提交，否则速率静默停留在旧值。
+        # Spinbox 命令仅在箭头按钮触发；键入值需显式提交，否则速率保持键入前的数值。
         interval_box.bind("<Return>", lambda _event: self.on_vofa_interval_changed())
         interval_box.bind("<FocusOut>", lambda _event: self.on_vofa_interval_changed())
         ttk.Button(segment_frame, text="实时波形与速度", command=self.open_waveform_window).pack(side="left", padx=2, pady=1)
@@ -1227,7 +1227,7 @@ class UpperComputer(tk.Tk):
                 "fault": self._send_one_unlocked("FAULT,INFO", timeout=0.30, log_io=False),
             }
             # 命令通道静默（设备无应答）时，ENC 与 FAULT 查询同时失败：
-            # 面板会长期停在旧快照。以单命令补查 FAULT,INFO 做兜底，
+            # 面板中的故障信息可能过时。以单命令补查 FAULT,INFO 做兜底，
             # 只要设备在任一时隙应答就能刷新保护状态。
             if not replies.get("fault") and not replies.get("enc"):
                 replies["fault"] = self._send_one_unlocked(
@@ -1310,7 +1310,7 @@ class UpperComputer(tk.Tk):
             parsed = enc(enc_reply)
             if parsed is not None:
                 self._encoder_status = parsed
-                # 设备上报的 PPR 是唯一真值：运行中回填，避免界面停留在旧值。
+                # 设备上报的 PPR 是唯一真值：运行中回填，避免界面显示过时数值。
                 try:
                     ppr = int(parsed[3])
                     if ppr > 0:
@@ -1323,7 +1323,7 @@ class UpperComputer(tk.Tk):
             if parsed is not None:
                 prev = self._fault_status
                 # 事件行可能携带更新计数（轮询应答在途时故障已发生），
-                # 计数回退的旧快照不得覆盖新快照。
+                # 计数回退的过期快照不得覆盖较新快照。
                 if prev is None or parsed[2] >= prev[2]:
                     self._fault_status = parsed
                     self._fault_status_elapsed_ms = None
@@ -1384,7 +1384,7 @@ class UpperComputer(tk.Tk):
 
         事件行自带计数/电平/最近故障 tick，直接刷新面板快照，不依赖
         轮询往返；随后排一次轮询补全完整快照。事件行与轮询应答在
-        _apply_protection_replies 中以计数新旧裁决，避免旧快照回退。
+        _apply_protection_replies 中以计数新旧裁决，避免过期快照覆盖较新状态。
         """
         if line == "FAULT,BKIN" or line.startswith("FAULT,DETAIL,"):
             fields = (line or "").split(",")
@@ -2369,7 +2369,7 @@ class UpperComputer(tk.Tk):
         try:
             _, applied = self._vofa_send(True)
             if applied is None:
-                self.log(f"[WARN] 固件未回送遥测周期（旧固件仅支持默认速率），已请求 {interval} ms。")
+                self.log(f"[WARN] 固件未回送遥测周期（仅支持默认速率的固件），已请求 {interval} ms。")
             else:
                 self.log(f"[INFO] VOFA+ 遥测周期已设为 {applied} ms。")
         except Exception as exc:
@@ -2802,7 +2802,7 @@ class UpperComputer(tk.Tk):
         def _runner():
             try:
                 box["value"] = callback(*args)
-            except Exception as exc:  # 回传异常给调用线程再按原逻辑处理
+            except Exception as exc:  # 回传异常给调用线程，由调用线程按既有流程处理
                 box["error"] = exc
             finally:
                 done.set()
@@ -3383,7 +3383,7 @@ class UpperComputer(tk.Tk):
                 return "圆形磁链"
             if edges_text == "6":
                 return "六边形磁链"
-            # 其余（18/AUTO/旧高边数/无效值）按十八边形显示。
+            # 其余（18/AUTO/其他高边数/无效值）按十八边形显示。
             return "十八边形磁链"
         return "十八边形磁链"
 
@@ -3449,7 +3449,7 @@ class UpperComputer(tk.Tk):
         return True
 
     def _fetch_catalog_pages(self, kind: str):
-        """分页读取 STRATEGY,<kind>,<total>,<start>,<sent>,...；旧固件回退单帧格式。"""
+        """分页读取 STRATEGY,<kind>,<total>,<start>,<sent>,...；不支持分页的固件回退单帧格式。"""
         width = 3 if kind == "CATALOG" else 1
         total = None
         collected = []
@@ -4318,7 +4318,7 @@ class UpperComputer(tk.Tk):
         self._mark_link_disconnected(f"链路心跳连续 {streak} 次失败：{detail}")
 
     def _link_probe_worker(self, epoch: int):
-        # 探测可能因链路卡死被换代重建；旧代次的迟到结果（含异常）一律丢弃，
+        # 探测可能因链路卡死被换代重建；过期代次的迟到结果（含异常）一律丢弃，
         # 避免在链路已恢复或重建后污染新一轮的失败计数。
         try:
             if self._serial_transaction_active():
@@ -4844,7 +4844,7 @@ class UpperComputer(tk.Tk):
         threading.Thread(target=_probe, daemon=True, name="bridge-probe").start()
 
     def _start_android_bridge_connect(self, host):
-        """桥接探测通过后拆除旧链路并发起连接。"""
+        """桥接探测通过后拆除当前链路并发起连接。"""
         if self.ser is not None:
             self._close_link_keep_state()
         self._user_disconnected = False
@@ -5569,14 +5569,14 @@ class UpperComputer(tk.Tk):
         ar, atr = self._read_parameter_group("A", ac, atc)
         dr, dtr = self._read_parameter_group("D", dc, dtc)
         # DTC 全局高级参数与调制策略一并读回，避免单独点面板的读取按钮。
-        # 旧固件可能不识别 DTCADV，读失败只丢这一组、不中断整次读参数。
+        # 部分固件可能不识别 DTCADV，读失败只丢这一组、不中断整次读参数。
         dtc_adv = None
         try:
             resp = self.send_one("DTCADV,GET", timeout=2.0)
             if resp and resp.startswith("DTCADV,"):
                 parts = resp.split(",")[1:]
                 need = len(DTC_ADV_SPECS)
-                # 旧固件只返回 15 项；缺失的 17 对环宽曲线节点按默认值补齐。
+                # 部分固件只返回 15 项；缺失的 17 对环宽曲线节点按默认值补齐。
                 if len(parts) >= 15:
                     vals = [int(v) for v in parts[:need]]
                     while len(vals) < need:
