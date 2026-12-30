@@ -1,6 +1,6 @@
 # C8T6 VVVF 三相异步电机变频器
 
-基于 STM32F103C8T6 的三相 VVVF 变频器工程，由固件、8 KB 串口 bootloader、Windows PC 上位机与 Android 客户端四部分组成。固件实现异步/同步 SPWM、不连续 PWM（DPWM）、开关角调制（SHEPWM/CHMPWM/EPWM/中间60度CPWM）、级联（CASCADE）、直接转矩控制（DTC）与方波；bootloader 常驻 Flash 首部，提供双向喂狗启动保护与串口固件升级；内嵌的默认开关角表与默认调制策略由固件上电自行放入各自 Flash 分区。上位机与客户端通过串口完成控制、参数编辑、实时监视、波形采集与固件升级。
+基于 STM32F103C8T6 的三相 VVVF 变频器工程，由固件、8 KB 串口 bootloader、Windows PC 上位机与 Android 客户端四部分组成。固件实现异步/同步 SPWM、不连续 PWM（DPWM）、选择性谐波消除（SHEPWM）、电流谐波最小化（CHMPWM）、折角调制（EPWM）、中间60度调制（CPWM）、级联（CASCADE）、直接转矩控制（DTC）与方波；bootloader 常驻 Flash 首部，提供双向喂狗启动保护与串口固件升级；内嵌的默认开关角表与默认调制策略由固件上电自行放入各自 Flash 分区。上位机与客户端通过串口完成控制、参数编辑、实时监视、波形采集与固件升级。
 
 ## 功能
 
