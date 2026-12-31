@@ -63,9 +63,10 @@ typedef enum
 
 #define MODIFIY_SWITCHANGLE_AUTO_BANK UINT16_MAX
 /* 策略表容量按 STM32F103C8T6 的 20 KiB SRAM 预算设定。
-   每项容量占用三份 SRAM（加速表、减速表、串口暂存）：
-     16 x (136 B 参数 + 120 B 暂存) = 4096 B
-      8 x ( 60 B 级联 +  48 B 暂存) =  864 B
+   参数表每个频段占三份 SRAM（加速表、减速表、串口暂存）：
+     16 x (68 B 打包 + 68 B 暂存) = 2176 B
+      8 x (60 B 级联 + 48 B 暂存) =  864 B
+   打包记录尺寸见 ModifiyPackedParameter_t 的静态断言。
    调整时需同步修改 PC/protocol_utils.py 与 AndroidApp C8Protocol.kt 的 MAX_DEVICE_*。 */
 #define MODIFIY_PARAMETER_CAPACITY 16U
 #define MODIFIY_CASCADE_TIER_CAPACITY 8U
@@ -97,13 +98,9 @@ typedef enum
 /* 0.05 ms */
 /* 65.535 s */
 /* 100 ms */
-/* DTC 参数校验频率上限，与 dtc.h 的 DTC_MAX_FREQUENCY_X10 一致：
-   44.1 kHz 控制拍下 18 边折线每边 6 tick，上限 44100/(18*6) = 408 Hz，
-   超过后退化为 6 边六边形（每半周期 3 个脉冲）。 */
 #define MODIFIY_RANDOM_INTERVAL_MIN_US    50U        /* 0.05 ms */
 #define MODIFIY_RANDOM_INTERVAL_MAX_US    65535000U  /* 65.535 s */
 #define MODIFIY_RANDOM_INTERVAL_DEFAULT_US 100000U   /* 100 ms */
-#define MODIFIY_DTC_MAX_FREQUENCY_HZ_X10 4000UL
 
 /* 可运行时读取或更新的策略参数。
  * 频率与载波频率单位为 Hz，调制比与斜率指数使用无量纲小数。
@@ -201,32 +198,17 @@ typedef struct
     uint8_t control; /* 位 0-2 模式，位 3-6 波形，位 7 比例模式 */
     uint8_t flags;   /* 位 0 自动载波，位 1 随机载波，位 2 HFI 使能，
                         位 3 谐波比例，位 4 幅度比例 */
-    uint32_t dtc_loop_width_us_x1000;
-/* 9 个线协议保留 uint32 列用于自适应参数，每列打包两个 uint16。
-   记录保持 108 B，geometry_version 偏移不变。
-   dtc_ref_words[0..4] 依次为 (CURVE_Y1/Y2, MPOW_Y1/Y2, CURVE_EXP/MPOW_A,
-   MPOW_X1/X2, DELAY/LOWPASS)，[5] 为 (UPDATES, geometry mode)。 */
-    uint32_t dtc_flux_track_limit_milli_x10;
-    uint32_t dtc_ref_words[6];
-    uint32_t dtc_reserved[2];
-    uint8_t dtc_source;
-    uint8_t dtc_delay_mode;       /* 延迟模式原始值 */
-    uint8_t dtc_flags;            /* DTC_CFG_* 选项位 */
-    uint8_t dtc_geometry_version; /* 占用原对齐字节 */
-    uint16_t dtc_fold_angle_mdeg;
-    uint16_t dtc_flux_radius_norm_x1000;
+    /* DTC/DSC 参数：仅 HTML 的 5 项，紧凑排列，无填充字节。 */
+    uint16_t dtc_band_hz;       /* 目标开关频率 ×0.1 Hz */
+    uint16_t dtc_classic_mod;   /* 1=经典调制比模式 0=V/f 自动 */
+    uint16_t dtc_jitter_x1000;
+    uint8_t  dtc_model;         /* 0 宽滞环 1 紧滞环 */
+    uint8_t  dtc_edges;         /* 6 / 18 磁链状态数 */
 } ModifiyPackedParameter_t;
 
-#define DTC_PACK16(lo, hi)   ((uint32_t)(uint16_t)(lo) | ((uint32_t)(uint16_t)(hi) << 16U))
-#define DTC_UNPACK16_LO(v)   ((uint16_t)(v))
-#define DTC_UNPACK16_HI(v)   ((uint16_t)((v) >> 16U))
-
 #if defined(__STDC_VERSION__) && (__STDC_VERSION__ >= 201112L)
-_Static_assert(sizeof(ModifiyPackedParameter_t) == 108U,
+_Static_assert(sizeof(ModifiyPackedParameter_t) == 68U,
                "Packed parameter size must remain stable for SRAM/flash compatibility");
-_Static_assert(offsetof(ModifiyPackedParameter_t, dtc_geometry_version) + 1U ==
-               offsetof(ModifiyPackedParameter_t, dtc_fold_angle_mdeg),
-               "DTC geometry version must occupy the former alignment byte");
 #endif
 
 typedef struct

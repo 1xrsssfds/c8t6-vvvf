@@ -15,14 +15,6 @@
 #include <stdint.h>
 #include <limits.h>
 
-/* 字 i 低半字为 ref[lo[i]]，高半字为 ref[hi[i]]；字 5 存更新率与几何模式。 */
-static const uint8_t dtc_pair_lo[5] = {
-    DTC_P_CURVE_Y1, DTC_P_MPOW_Y1, DTC_P_CURVE_EXP,
-    DTC_P_MPOW_X1, DTC_P_DELAY_MS};
-static const uint8_t dtc_pair_hi[5] = {
-    DTC_P_CURVE_Y2, DTC_P_MPOW_Y2, DTC_P_MPOW_A,
-    DTC_P_MPOW_X2, DTC_P_LOWPASS_MS};
-
 enum
 {
     MODIFIY_DEFAULT_PARAMETER_COUNT = 8U,
@@ -235,7 +227,7 @@ uint32_t Modifiy_FixedPowQ16(uint32_t t_q16, uint32_t exponent_x1000)
     log2_t_q16 = (k << 16) + p - MODIFIY_LOG2_ONE_Q16;
 
 /* y = exponent * log2(t) 为 Q12；x/16000 用 Q32 定点倒数乘移位实现
-   （268436 ≈ 2^32/16000），避免在 DTC 44.1 kHz ISR 中触发 64 位软件除法。 */
+   （268436 ≈ 2^32/16000），避免在 DTC 20 kHz ISR 中触发 64 位软件除法。 */
     {
         int64_t prod = (int64_t)exponent_x1000 * (int64_t)log2_t_q16;
         y_q12 = (prod * 268436LL + (1LL << 31)) >> 32;
@@ -506,31 +498,12 @@ static bool Modifiy_IsValidParameter(const ModifiyParameter_t *parameter)
         parameter->switchangle_bank != MODIFIY_SWITCHANGLE_AUTO_BANK &&
         parameter->switchangle_bank >= SWITCHANGLE_TOTAL + SwitchAngle_DynamicBankCount()) return false;
     if (parameter->mode == MOD_DTC &&
-        (parameter->freq_end_x10 > MODIFIY_DTC_MAX_FREQUENCY_HZ_X10 ||
-         parameter->modulation_ratio_start_scaled +
-             parameter->modulation_ratio_compensation_scaled < 0L ||
-         parameter->modulation_ratio_start_scaled +
-             parameter->modulation_ratio_compensation_scaled > 2000000L ||
-         parameter->modulation_ratio_end_scaled +
-             parameter->modulation_ratio_compensation_scaled < 0L ||
-         parameter->modulation_ratio_end_scaled +
-             parameter->modulation_ratio_compensation_scaled > 2000000L ||
-         parameter->dtc.loop_width_us_x1000 == 0U ||
-         parameter->dtc.loop_width_us_x1000 > 100000000U ||
-         parameter->dtc.flux_track_limit_milli_x10 == 0U ||
-         parameter->dtc.flux_track_limit_milli_x10 > 100000000UL ||
-         parameter->dtc.source > DTC_LOOP_SOURCE_MODULATION ||
-         parameter->dtc.delay_mode > DTC_DELAY_BOTH ||
-         parameter->dtc.geometry_mode > DTC_GEOM_MODE_MAX ||
-         parameter->dtc.delay_ms > 600U ||
-         parameter->dtc.lowpass_ms > 600U ||
-         parameter->dtc.updates_per_second == 0U ||
-         parameter->dtc.updates_per_second > 100U ||
-         parameter->dtc.mpow_x2_x1000 <= parameter->dtc.mpow_x1_x1000 ||
-         parameter->dtc.fold_angle_mdeg < 1000U ||
-         parameter->dtc.fold_angle_mdeg > 20000U ||
-         parameter->dtc.flux_radius_norm_x1000 < 1U ||
-         parameter->dtc.flux_radius_norm_x1000 > 4000U)) return false;
+        (parameter->dtc.model > DTC_MODEL_TIGHT ||
+         (parameter->dtc.edges != DTC_EDGES_6 && parameter->dtc.edges != DTC_EDGES_18) ||
+         parameter->dtc.band_hz < DTC_BAND_HZ_X10_MIN ||
+         parameter->dtc.band_hz > DTC_BAND_HZ_X10_MAX ||
+         parameter->dtc.classic_mod > 1U ||
+         parameter->dtc.jitter_x1000 > 1600U)) return false;
     return true;
 }
 
@@ -576,7 +549,7 @@ bool Modifiy_EncodePackedParameter(const ModifiyParameter_t *source, ModifiyPack
     ModifiyParameter_t normalized;
     if (source == NULL || packed == NULL) return false;
     normalized = *source;
-    if (normalized.mode == MOD_DTC && normalized.dtc.loop_width_us_x1000 == 0U) {
+    if (normalized.mode == MOD_DTC && normalized.dtc.band_hz == 0U) {
         DTCConfig_t defaults; DTC_GetDefaultConfig(&defaults);
         normalized.dtc = defaults;
     }
@@ -636,22 +609,11 @@ bool Modifiy_EncodePackedParameter(const ModifiyParameter_t *source, ModifiyPack
         (source->hfi_harmonic_proportional ? 0x08U : 0U) |
         (source->hfi_amplitude_proportional ? 0x10U : 0U) |
         square_flags);
-/* REF 自适应列存于原保留线协议槽位，每 uint32 列打包两个 uint16。 */
-    packed->dtc_loop_width_us_x1000 = source->dtc.loop_width_us_x1000;
-    packed->dtc_flux_track_limit_milli_x10 = source->dtc.flux_track_limit_milli_x10;
-    for (uint8_t i = 0U; i < 5U; ++i) {
-        packed->dtc_ref_words[i] = DTC_PACK16(source->dtc.ref[dtc_pair_lo[i]],
-                                              source->dtc.ref[dtc_pair_hi[i]]);
-    }
-    packed->dtc_ref_words[5] = DTC_PACK16(source->dtc.ref[DTC_P_UPDATES],
-                                          source->dtc.geometry_mode);
-    packed->dtc_source = (uint8_t)source->dtc.source;
-    packed->dtc_delay_mode = source->dtc.delay_mode;
-    packed->dtc_flags = source->dtc.flags;
-    packed->dtc_fold_angle_mdeg = source->dtc.fold_angle_mdeg;
-    packed->dtc_geometry_version = DTC_GEOM_VALID(source->dtc.geometry_version) ?
-        source->dtc.geometry_version : DTC_GEOM_CODE(1U);
-    packed->dtc_flux_radius_norm_x1000 = source->dtc.flux_radius_norm_x1000;
+    packed->dtc_band_hz = source->dtc.band_hz;
+    packed->dtc_classic_mod = source->dtc.classic_mod;
+    packed->dtc_jitter_x1000 = source->dtc.jitter_x1000;
+    packed->dtc_model = source->dtc.model;
+    packed->dtc_edges = source->dtc.edges;
     return true;
 }
 
@@ -704,44 +666,12 @@ static bool Modifiy_DecodePackedParameter(const ModifiyPackedParameter_t *packed
             parameter->sync_carrier_ratio = (uint16_t)MODIFIY_SQUARE_SIXSTEP_PULSES_PER_STEP;
         }
     }
-    {
-        DTCConfig_t defaults; DTC_GetDefaultConfig(&defaults);
-        parameter->dtc = defaults;
-    }
-    if (packed->dtc_loop_width_us_x1000 != 0U)
-        parameter->dtc.loop_width_us_x1000 = packed->dtc_loop_width_us_x1000;
-    if (packed->dtc_flux_track_limit_milli_x10 != 0U)
-        parameter->dtc.flux_track_limit_milli_x10 = packed->dtc_flux_track_limit_milli_x10;
-    for (uint8_t i = 0U; i < 5U; ++i) {
-        uint32_t word = packed->dtc_ref_words[i];
-        if (word != 0U) {
-            parameter->dtc.ref[dtc_pair_lo[i]] = DTC_UNPACK16_LO(word);
-            parameter->dtc.ref[dtc_pair_hi[i]] = DTC_UNPACK16_HI(word);
-        }
-    }
-    if (packed->dtc_ref_words[5] != 0U) {
-        parameter->dtc.ref[DTC_P_UPDATES] =
-            DTC_UNPACK16_LO(packed->dtc_ref_words[5]);
-        parameter->dtc.geometry_mode = (uint8_t)
-            DTC_UNPACK16_HI(packed->dtc_ref_words[5]);
-    }
-    parameter->dtc.source = packed->dtc_source;
-    parameter->dtc.delay_mode = packed->dtc_delay_mode;
-    parameter->dtc.flags = packed->dtc_flags;
-    parameter->dtc.geometry_version = DTC_GEOM_VALID(packed->dtc_geometry_version) ?
-        packed->dtc_geometry_version : DTC_GEOM_CODE(1U);
-    parameter->dtc.fold_angle_mdeg = packed->dtc_fold_angle_mdeg != 0U ?
-        packed->dtc_fold_angle_mdeg : DTC_FOLD_MDEG;
-    if ((packed->dtc_geometry_version & DTC_GEOM_VERSION_MASK) ==
-        DTC_GEOM_VERSION_VALUE) {
-        parameter->dtc.flux_radius_norm_x1000 =
-            packed->dtc_flux_radius_norm_x1000 != 0U ?
-            packed->dtc_flux_radius_norm_x1000 : 1000U;
-    } else {
-        uint16_t old_radius = packed->dtc_flux_radius_norm_x1000;
-        parameter->dtc.flux_radius_norm_x1000 = old_radius != 0U ?
-            (uint16_t)(((uint32_t)old_radius * 1000U + 400U) / 800U) : 1000U;
-    }
+    parameter->dtc.band_hz = packed->dtc_band_hz;
+    parameter->dtc.classic_mod = (packed->dtc_classic_mod != 0U) ? 1U : 0U;
+    parameter->dtc.jitter_x1000 = packed->dtc_jitter_x1000;
+    parameter->dtc.model = packed->dtc_model;
+    parameter->dtc.edges = (packed->dtc_edges == DTC_EDGES_6) ?
+        DTC_EDGES_6 : DTC_EDGES_18;
     return Modifiy_IsValidParameter(parameter) && Modifiy_IsEnabled(parameter);
 }
 
@@ -1393,9 +1323,6 @@ uint32_t Modifiy_Select(uint32_t freq_x10)
     s_config.hfi_harmonic_proportional = selected_hfi_harmonic_proportional;
     s_config.hfi_amplitude_proportional = selected_hfi_amplitude_proportional;
     s_config.dtc = parameter->dtc;
-/* 将 DTC 幂律环宽曲线归一化到当前频段 */
-    s_config.dtc.curve_f_start_x10 = (uint16_t)parameter->freq_start_x10;
-    s_config.dtc.curve_f_end_x10 = (uint16_t)parameter->freq_end_x10;
 /* 0 表示无上限，上位机可将该字段留零 */
     s_config.modulation_ratio_limit_scaled =
         (parameter->modulation_ratio_limit_scaled > 0L) ?

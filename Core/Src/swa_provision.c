@@ -128,7 +128,8 @@ static bool swa_prov_relocate_user(uint32_t page, uint32_t compact_hi,
             uint32_t e_first, e_end;
 
             swa_prov_read_entry(i, &e);
-            if (e.size == 0U || swa_prov_name_in_embedded(e.name)) continue;
+            if (e.size == 0U || swa_prov_name_in_embedded(e.name) ||
+                strncmp(e.name, old->name, SWA_NAME_LEN) == 0) continue;
             e_first = e.addr & ~(page - 1U);
             e_end = swa_prov_align_up(e.addr + e.size, page);
             if (swa_prov_pages_hit(c_first, c_end, e_first, e_end)) {
@@ -150,9 +151,17 @@ static bool swa_prov_relocate_user(uint32_t page, uint32_t compact_hi,
         }
     }
     for (uint32_t off = 0U; off < old->size; off += 4U) {
-        uint32_t word = *(const volatile uint32_t *)(old->addr + off);
+        uint32_t remain = old->size - off;
+        uint32_t word = 0xFFFFFFFFUL;
         uint32_t dst = cand + off;
 
+        if (remain >= 4U) {
+            word = *(const volatile uint32_t *)(old->addr + off);
+        } else {
+            for (uint32_t k = 0U; k < remain; ++k) {
+                ((uint8_t *)&word)[k] = *(const volatile uint8_t *)(old->addr + off + k);
+            }
+        }
         if (!FlashProgram_WriteHalfword(dst, (uint16_t)word) ||
             !FlashProgram_WriteHalfword(dst + 2U, (uint16_t)(word >> 16))) {
             return false;
@@ -164,9 +173,10 @@ static bool swa_prov_relocate_user(uint32_t page, uint32_t compact_hi,
     return true;
 }
 
-/* 按页事务提交：擦除一页后写入该页内所有内嵌表的片段，再逐表回读校验。 */
+/* 按页事务提交：擦除一页后写入该页内所有 present 内嵌表的片段，再逐表回读校验。
+ * present 为 0 的内嵌表已被用户删除，不写入也不校验，其地址保持擦除态。 */
 static bool swa_prov_commit(uint32_t page, uint32_t first, uint32_t last,
-                            const uint32_t *addrs)
+                            const uint32_t *addrs, const uint8_t *present)
 {
     for (uint32_t p = first; p < last; p += page) {
         uint32_t p_end = p + page;
@@ -180,13 +190,14 @@ static bool swa_prov_commit(uint32_t page, uint32_t first, uint32_t last,
             uint32_t lo = (a > p) ? a : p;
             uint32_t hi = (end < p_end) ? end : p_end;
 
-            if (hi > lo &&
-                !swa_prov_write_blob(lo, t->blob + (lo - a), hi - lo)) {
+            if (!present[i] || hi <= lo) continue;
+            if (!swa_prov_write_blob(lo, t->blob + (lo - a), hi - lo)) {
                 return false;
             }
         }
     }
     for (uint16_t i = 0U; i < embedded_swa_table_count; ++i) {
+        if (!present[i]) continue;
         if (SwaCatalog_TableCrc32(addrs[i], embedded_swa_tables[i].size) !=
             embedded_swa_tables[i].crc32) {
             return false;
@@ -236,12 +247,17 @@ bool SwaProvision_Run(void)
     SwaCatHeader_t *old_hdr = &scratch->old_hdr;
     SwaCatEntry_t *entries = scratch->entries;
     uint32_t *addrs = scratch->addrs;
-    bool old_valid, unchanged = true;
+    uint8_t present[SWA_CAT_MAX];
+    bool old_valid, unchanged = true, fw_updated;
     uint16_t old_count, count = 0U;
 
     if (!swa_prov_meta_repair()) return false;
     if (embedded_swa_table_count == 0U ||
         embedded_swa_table_count > SWA_CAT_MAX) return false;
+    memset(present, 0, sizeof(present));
+    /* 仅在固件刚更新（串口更新或 SWD 烧录后的 meta 修复）时整理内嵌表布局；
+       日常上电只校验并沿用现有目录，不主动搬移或重建。 */
+    fw_updated = BootMeta_FwUpdatedPending();
 
     lo = BootMeta_TableLimit();
     hi = BootMeta_DataEnd();
@@ -255,26 +271,41 @@ bool SwaProvision_Run(void)
 
     for (uint16_t i = 0U; i < embedded_swa_table_count; ++i) {
         const EmbeddedSwaTable_t *t = &embedded_swa_tables[i];
-        SwaCatEntry_t entry;
-        bool found = false;
+        SwaCatEntry_t entry, cur;
+        bool listed = false;
+        bool valid = false;
 
         memset(&entry, 0, sizeof(entry));
+        memset(&cur, 0, sizeof(cur));
         if (old_valid) {
             for (uint16_t e = 0U; e < old_count; ++e) {
-                SwaCatEntry_t cur;
-                swa_prov_read_entry(e, &cur);
-                if (strncmp(cur.name, t->name, SWA_NAME_LEN) != 0) continue;
+                SwaCatEntry_t item;
+                swa_prov_read_entry(e, &item);
+                if (strncmp(item.name, t->name, SWA_NAME_LEN) != 0) continue;
+                cur = item;
+                listed = true;
                 if (cur.addr == addrs[i] && cur.size == t->size &&
                     cur.crc32 == t->crc32 &&
                     SwaCatalog_TableCrc32(cur.addr, cur.size) == cur.crc32) {
                     entry = cur;
-                    found = true;
+                    valid = true;
                 }
                 break;
             }
+            if (!listed && !fw_updated) {
+                /* 目录有效但缺少该内嵌表且非固件更新：视为用户已手动删除，
+                   保持删除状态不供给；固件更新时落入下方按规划地址重建。 */
+                continue;
+            }
         }
-        if (!found) {
-            /* 目录缺失或表项失效：按规划地址重建该内嵌表的目录条目。 */
+        if (!valid && old_valid && !fw_updated) {
+            /* 非固件更新：目录中已有同名内嵌表时保持其现有地址与数据，
+               不主动搬移或重建，碎片按原样保留。 */
+            entries[count++] = cur;
+            continue;
+        }
+        if (!valid) {
+            /* 首次供给（目录无效）或固件更新后按规划地址重建同名内嵌表。 */
             entry.addr = addrs[i];
             entry.size = t->size;
             entry.crc32 = t->crc32;
@@ -283,6 +314,7 @@ bool SwaProvision_Run(void)
             strncpy(entry.name, t->name, SWA_NAME_LEN - 1U);
             unchanged = false;
         }
+        present[i] = 1U;
         entries[count++] = entry;
     }
 
@@ -291,28 +323,35 @@ bool SwaProvision_Run(void)
 
         swa_prov_read_entry(e, &cur);
         if (swa_prov_name_in_embedded(cur.name) || cur.name[0] == '\0') continue;
-        if (cur.size < SWA_TBL_HEADER_SIZE || (cur.size & 3U) != 0U ||
+        if (cur.size < SWA_TBL_HEADER_SIZE ||
             (cur.addr & 3U) != 0U ||
             cur.addr < lo || cur.addr > hi || cur.size > hi - cur.addr) continue;
         if (!SwaCatalog_TableHeaderValid(cur.addr, cur.size, hi - cur.addr,
                                          &scratch->hdr)) continue;
         if (strncmp(scratch->hdr.name, cur.name, SWA_NAME_LEN) != 0) continue;
-        if (SwaCatalog_TableCrc32(cur.addr, cur.size) != cur.crc32) continue;
+        if (SwaCatalog_TableCrc32(cur.addr,
+                                  SWA_TBL_HEADER_SIZE + scratch->hdr.data_size) !=
+            cur.crc32) continue;
         if (swa_prov_pages_hit(cur.addr & ~(page - 1U),
                                swa_prov_align_up(cur.addr + cur.size, page),
                                first, last)) {
-            if (!swa_prov_relocate_user(page, last, hi, &cur, old_count,
-                                        entries, count, &entries[count])) {
-                return false;
+            /* 内嵌表无需重建时紧凑区不会擦写，共享页的用户表保持原位；
+               只有需要重写紧凑区页时才把同页用户表搬到区外。 */
+            if (!unchanged) {
+                if (!swa_prov_relocate_user(page, last, hi, &cur, old_count,
+                                            entries, count, &entries[count])) {
+                    return false;
+                }
+            } else {
+                entries[count] = cur;
             }
-            unchanged = false;
         } else {
             entries[count] = cur;
         }
         count++;
     }
 
-    if (!unchanged && !swa_prov_commit(page, first, last, addrs)) return false;
+    if (!unchanged && !swa_prov_commit(page, first, last, addrs, present)) return false;
 
     program_size = swa_prov_align_up(swa_prov_fw_size(), page);
     if (old_valid && old_hdr->count == count &&

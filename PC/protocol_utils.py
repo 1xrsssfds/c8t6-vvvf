@@ -215,7 +215,6 @@ class VescStreamParser:
 WAVE_STREAM_MAGIC = b"\xA5\x5A"
 WAVE_STREAM_TYPE_PWM = 1
 WAVE_STREAM_TYPE_EVENT = 2
-WAVE_STREAM_TYPE_DTC_COMPACT = 3
 WAVE_STREAM_TYPE_CURRENT = 4
 WAVE_STREAM_TYPE_RESET = 0x7F
 
@@ -252,19 +251,6 @@ def decode_wave_stream_frame(buffer: bytes | bytearray, offset: int = 0):
         payload_length = count * 5
     elif frame_type == WAVE_STREAM_TYPE_EVENT and 1 <= count <= 64:
         payload_length = count * 2
-    elif frame_type == WAVE_STREAM_TYPE_DTC_COMPACT and 1 <= count <= 64:
-        # DTC 紧凑记录：通常为 1 字节，5 位增量字段中的 31 转义为
-        # 后续 uint16 增量；时间单位 8 us。
-        cursor = offset + 8
-        for _ in range(count):
-            if cursor >= len(buffer):
-                return None, None
-            delta_code = (buffer[cursor] >> 3) & 0x1F
-            record_length = 3 if delta_code == 31 else 1
-            if cursor + record_length > len(buffer):
-                return None, None
-            cursor += record_length
-        payload_length = cursor - (offset + 8)
     elif frame_type == WAVE_STREAM_TYPE_CURRENT and 1 <= count <= 16:
         # 二进制电流记录每条 8 字节：Iu/Iv/Iw（int16 小端，mA）与母线电压
         # （uint16 小端，0.1 V）；工程值由 MCU 换算，上位机仅做 mA→A 与
@@ -440,6 +426,15 @@ CSV_DISPLAY_TO_NAME: dict[str, str] = {}
 CSV_NAME_TO_DISPLAY: dict[str, str] = {}
 CSV_FLASH_TAG = ""
 CSV_PENDING_TAG = " [未写入]"
+# 本次会话内从设备目录中消失的动态表名：用于策略编辑器保留已删除表的引用，
+# 不自动把策略改写为其它表。
+REMOVED_DYNAMIC_TABLES: set[str] = set()
+
+
+def is_removed_dynamic_table(name) -> bool:
+    """名称是否为本次会话内被删除的设备动态表。"""
+    text = str(name or "").strip().upper()
+    return bool(text) and text in REMOVED_DYNAMIC_TABLES
 
 
 def computed_bank_name(bank_id: int) -> str | None:
@@ -579,6 +574,12 @@ def set_flash_table_catalog(flash_names) -> None:
     global _LOCAL_CSV_DISPLAY_CACHE
     _LOCAL_CSV_DISPLAY_CACHE = None  # 设备表变化时清除本地 CSV 缓存
     names = [str(name).strip() for name in flash_names or [] if str(name).strip()]
+    upper_names = {name.upper() for name in names}
+    for old in list(CSV_BANK_NAMES):
+        if old.upper() not in upper_names:
+            REMOVED_DYNAMIC_TABLES.add(old.upper())
+    REMOVED_DYNAMIC_TABLES.intersection_update(
+        removed for removed in REMOVED_DYNAMIC_TABLES if removed not in upper_names)
     for display in list(CSV_DISPLAY_TO_NAME):
         ALT_BANK_TO_ID.pop(display, None)
     for bank_id in list(ALT_BANK_FROM_ID):
@@ -603,42 +604,16 @@ def set_csv_bank_catalog(csv_names, flash_names) -> None:
     set_flash_table_catalog(flash_names if flash_names is not None else csv_names)
 
 
-# DTC 磁链轨迹：对外开放六边形/十八边形/圆形，内核保留 12c+6 通用构造
-DTC_EDGES_AUTO = 0
-DTC_EDGES_CIRCLE = 1          # 圆形轨迹的线协议边数编码（不属于 12c+6 族）
-DTC_EDGES_CHOICES = (6, 18, DTC_EDGES_CIRCLE)
-DTC_FIRMWARE_MAX_EDGES = 66   # 固件内部构造上限，不对外开放
-
-# 上位机字段值：数字为边数，"圆"/"CIRCLE" 为圆形轨迹。
-DTC_EDGE_TEXT_CIRCLE = "圆"
-
-
-def dtc_edges_valid(edges: int) -> bool:
-    return edges == DTC_EDGES_CIRCLE or edges == 6 or \
-        (edges > 6 and (edges - 6) % 12 == 0)
-
-
-def dtc_shape_encode(edges, ratio_limit_1f: bool) -> int:
-    """DTCGEONORM 第 4 字段：shape = edges*2 + (1/f 开关 ? 1 : 0)。"""
-    text = str(edges).strip().upper()
-    if text in ("圆", "圆形", "CIRCLE"):
-        e = DTC_EDGES_CIRCLE
-    else:
-        e = 0 if text in ("", "AUTO", "0") else int(text)
-    if e and not dtc_edges_valid(e):
-        raise ValueError("DTC 轨迹无效")
-    return e * 2 + (1 if ratio_limit_1f else 0)
-
-
-def dtc_shape_decode(shape: int) -> tuple[int, bool]:
-    """返回 (edges, ratio_limit_1f)；edges=0 为线协议保留字段，不作自适应选择。"""
-    s = int(shape)
-    return s >> 1, bool(s & 1)
-
-
-def dtc_edges_text(edges: int) -> str:
-    """线协议边数编码 → 上位机字段文本。"""
-    return DTC_EDGE_TEXT_CIRCLE if edges == DTC_EDGES_CIRCLE else str(edges)
+# DTC 参数（DSC 核心）：仅 HTML 暴露的 5 项。目标开关频率 0.1～5000 Hz
+# （线协议按 0.1 Hz 标度，上限受 20 kHz 控制拍与 100 µs 最小驻留约束，约为
+# 5 kHz 开关周期极限）；原 V/f 满调制基频选项替换为经典调制比模式选项。
+DTC_MODEL_LABELS = ["宽滞环", "紧滞环"]
+DTC_EDGES_CHOICES = (18, 6)
+DTC_BAND_HZ_RANGE = (0.1, 5000.0)
+DTC_BAND_HZ_X10_RANGE = (1, 50000)
+DTC_CLASSIC_MOD_LABELS = ["V/f 自动", "经典调制比"]
+DTC_CLASSIC_MOD_CHOICES = (0, 1)
+DTC_JITTER_RANGE = (0.0, 1.6)
 
 
 def swa_angles_per_quadrant(bank_id: int) -> int:

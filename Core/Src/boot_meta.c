@@ -136,7 +136,9 @@ bool BootMeta_WriteFirmware(uint32_t fw_size, uint32_t fw_crc32, uint32_t versio
     meta.fw_size = fw_size;
     meta.fw_crc32 = fw_crc32;
     meta.version = version;
-    meta.reserved = 0U;
+    /* 固件记录写入即表示固件刚更新（串口更新或 SWD 烧录后的修复），
+       App 首次启动据此执行一次性布局整理。 */
+    meta.reserved = BOOT_META_FLAG_FW_UPDATED;
     /* 固件尺寸变化时旧策略区可能已与固件重叠，记录一并清除。 */
     {
         uint32_t end = BootMeta_AppBase() +
@@ -164,6 +166,27 @@ bool BootMeta_WriteStrategy(uint32_t addr, uint32_t size, uint32_t crc32)
     meta.strategy_addr = (size != 0U) ? addr : 0U;
     meta.strategy_size = size;
     meta.strategy_crc32 = crc32;
+    return BootMeta_Write(&meta);
+}
+
+bool BootMeta_FwUpdatedPending(void)
+{
+    const BootMeta_t *meta = boot_meta_raw();
+
+    return boot_meta_crc_ok(meta) && meta->reserved == BOOT_META_FLAG_FW_UPDATED;
+}
+
+bool BootMeta_ClearFwUpdated(void)
+{
+    BootMeta_t meta;
+
+    /* 二值标志：reserved 非 0（含旧固件遗留的魔数）一律清零回写。 */
+    if (!boot_meta_crc_ok(boot_meta_raw()) ||
+        boot_meta_raw()->reserved == 0U) {
+        return true;
+    }
+    BootMeta_Read(&meta);
+    meta.reserved = 0U;
     return BootMeta_Write(&meta);
 }
 

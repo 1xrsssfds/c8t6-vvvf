@@ -9,10 +9,10 @@
 - 八种工作模式：异步调制（ASYNC）、同步调制（SYNC）、方波（SQUARE）、SHEPWM、CHMPWM、折角调制（EP）、中间60°调制（CP）、级联（CASCADE）、磁链滞环（DTC）。异步与同步共用同一波形表，区别仅在相位步进；同步调制按每周期脉冲数整步推进。六步方波的频率口径为：异步斩波以斩波频率为准，同步斩波以脉冲数乘基波频率为准。
 - 九种参考波形：SPWM、DPWM0、DPWM1、DPWM2、DPWM_MIN、DPWM_MAX、DPWM3、THI_SINE、THI_TRIANGLE。DPWM 族由零序分量门控实现 0°/90°/180°/270° 钳位，THI_SINE 采用 `sin(θ)+sin(3θ)/6` 三次谐波注入。
 - 开关角调制由应用侧计算型 CP/EP 策略与 Flash 动态开关角表共同构成。固件内置 11 个计算型策略（ID 0–10，CP15/13/11/9/7/5/3、EP9/7/5/3），动态表 ID 自 11 起按目录顺序分配；内嵌四张默认开关角表（`L2Chm9Alt1`、`L2Chm7Alt1`、`L2Chm5Alt1`、`L2Chm3Alt1`，共 8132 B）由固件上电自行放入开关角表区，目录持久化于系统页。目录通过 `STRATEGY,CATALOG`、`STRATEGY,DYNAMIC` 与 `STRATEGY,START,<CATALOG|DYNAMIC>,<start>,<want>` 分页查询。
-- 计算型策略与默认策略可固化为 Flash 策略镜像（单槽 1024 B，镜像 896 B，含 32 字节头与 CRC32），`MOD,FLASH,INFO/GET/SAVE/ERASE` 完成查询、回读、固化与擦除；输出运行中拒绝写入，需先停机。
-- DTC 采用 6 个非零电压矢量与磁链滞环，控制拍 44.1 kHz；多边形磁链轨迹为 `N = 12c + 6` 族，c = 0…5 对应 6/18/30/42/54/66 边，并支持圆形轨迹（线协议边数编码 1），轨迹按策略固定选择。DTC 高级参数共 49 项（`DTCADV`）：可变节点环宽—频率曲线（1–17 节点，按频率排序后三次 Hermite 插值）、音调曲线 `f_sw(f)`、环宽平滑、环宽低通、采样保持、频率曲线、调制比幂函数、预热环宽与 1/f 环宽钳位。
-- 参数分组事务协议：`PARAM,BEGIN` → `PARAM,SEG` / `PARAM,CASCADE` → `PARAM,GROUP,COMMIT` → `PARAM,COMMIT`，支持 `ABORT` 回退；参数打包记录为 108 B。事务期间 PWM 暂停并保留当前基波频率，提交或中止后以该频率恢复输出。
-- 三相电流、母线电压与 NTC 温度遥测；二进制波形流支持 PWM、开关角事件、DTC 压缩轨迹、电流波形与复位帧；VOFA+ FireWater 格式遥测行按周期输出，周期可设 1–1000 ms（默认 10 ms）。
+- 计算型策略与默认策略可固化为 Flash 策略镜像（单槽 1024 B，镜像含 16 字节头），`MOD,FLASH,INFO/GET/SAVE/ERASE` 完成查询、回读、固化与擦除；输出运行中拒绝写入，需先停机。
+- DTC 采用 DSC 滞环算法（18 态削角六边形 / 6 态六边形磁链状态机 + 滞环零矢量调制），控制拍 20 kHz，纯整数定点核心内联在 `Core/Src/dtc.c`（不保留旧 DTC 兼容层）。每个策略频段的 DTC 参数仅保留 HTML 暴露的 5 项，以固定 5 列 `DTCFG` 下发并固化：滞环模型 `model`（宽/紧）、磁链状态数 `edges`（18/6）、目标开关频率 `band`（250～750 Hz）、V/f 满调制基频 `base_freq`（48～85 Hz）、滞环抖动强度 `jitter`（0～1.6）；默认 TN28（宽滞环、18 态、500 Hz、68 Hz、1.0）。宽滞环闭环的 400～800 Hz 守旧带按 HTML 配方固化在固件内，静音门限、软启动与 V/f 偏置亦为内部常量，不向上位机暴露。
+- 参数分组事务协议：`PARAM,BEGIN` → `PARAM,SEG` / `PARAM,CASCADE` → `PARAM,GROUP,COMMIT` → `PARAM,COMMIT`，支持 `ABORT` 回退；参数打包记录为 68 B，不含填充字节。事务期间 PWM 暂停并保留当前基波频率，提交或中止后以该频率恢复输出。
+- 三相电流、母线电压与 NTC 温度遥测；二进制波形流支持 PWM、开关角事件、三相电流波形与复位帧（DTC 波形复用开关角事件帧与 Q32 相位标记）；VOFA+ FireWater 格式遥测行按周期输出，周期可设 1–1000 ms（默认 10 ms）。
 - TIM1 互补输出，死区由 `BDTR.DTG` 硬件插入；BKIN 低有效硬件保护，IPM 故障锁存与消抖，母线放电可程控（`BUS,DISCHARGE`）；TIM4 正交编码器测速与 PPR 配置（`ENC`）。
 - 下桥采样电阻三相电流采样由 TIM1_CH4（CCR4）触发 ADC1 注入组连续转换，采样起点按本周期三相占空比在有效导通窗口内选取；支持采样模式选择、死区补偿、EMA 滤波、自动校准与在线诊断（`CSENSE`）。
 - 元件参数（`CFG`）：ADC 参考与满量程、母线分压电阻、采样电阻与增益、采样模式、NTC 热敏参数与拓扑、35 个引脚的电气模式/上下拉/电平/外设功能/应用角色与标签，共 964 B，保存于 Flash 系统页的 cfg 页；`CFG,GET/BEGIN/DATA/FINISH/ABORT` 完成事务写入与校验，运行中拒绝擦写。
@@ -57,7 +57,7 @@
 | --- | --- |
 | [载波模式调制波形生成原理](theory/01_载波模式调制波形生成原理.md) | 规则采样、正弦半表、九种参考波的零序注入、随机载波与 HFI；TIM1 中心对齐计数与比较匹配输出，采样由 CCR4 触发 |
 | [开关角模式调制波形生成原理](theory/02_开关角模式调制波形生成原理.md) | SHEPWM/CHMPWM 求解、定点拟合、CP/EP 计算型策略、TIM2 事件调度与无扰动交接；门极由开关角边沿表翻转，采样走软件择机 |
-| [DTC 直接转矩控制](theory/03_DTC直接转矩控制.md) | 电压矢量、六/十八/圆形磁链轨迹、磁链积分与滞环判决、每拍执行分支；TIM3 判决写强制电平，采样由软件触发 |
+| [DTC 直接转矩控制](theory/03_DTC直接转矩控制.md) | DSC 算法（18/6 态磁链状态机、滞环零矢量、带宽闭环）、`DTCConfig_t` 5 列 DTCFG、相位与交接；TIM3 20 kHz 判决写强制电平，采样由软件触发 |
 
 ## 目录结构
 
@@ -100,7 +100,7 @@
 | `spwm.h` | 载波模式波形发生器接口（SPWM、异步/同步、方波） |
 | `app_switchangle.h` | 开关角引擎接口与边沿表结构 |
 | `poly_model.h` | 调制比 Q16 映射、定点系数类型与开关角表镜像格式定义 |
-| `dtc.h` | DTC 滞环控制器接口与高级参数索引 |
+| `dtc.h` | DTC 引擎接口、`DTCConfig_t` 参数结构与 DSC 核心结构/常量 |
 | `modifiy.h` | 调制策略与频段参数配置的类型、常量与默认行 |
 | `modifiy_flash.h` | 策略镜像 Flash 存储接口（INFO/GET/SAVE/ERASE） |
 | `boot_meta.h` | bootloader 与 App 共用的 meta 页格式、系统页偏移与分区计算 |
@@ -129,7 +129,7 @@
 | `spwm.c` | 载波模式：正弦半表、九种零序注入、规则采样、随机载波、HFI、CCR 写入 |
 | `app_switchangle.c` | 开关角模式：SHE/CHM 查表与 CP/EP 计算、边沿表调度、无扰动交接 |
 | `poly_model.c` | 计算型策略的调制比映射常量 `poly_model_m_min_q`/`poly_model_m_max_q` |
-| `dtc.c` | DTC：电压矢量、磁链轨迹、滞环判决与高级参数曲线，经 TIM3 写强制电平 |
+| `dtc.c` | DTC：DSC 核心（18/6 态磁链状态机、扇区迭代、滞环零矢量与 40 ms 开关频率闭环，纯整数定点）、命令解析、TIM3 中断与 TIM1 强制电平、相位交接与采样 |
 | `modifiy.c` | 调制策略与频段参数表的存储、默认行展开、运行时读写 |
 | `modifiy_flash.c` | 策略镜像的 Flash 单槽读写、CRC 校验与容量检查 |
 | `boot_meta.c` | meta 页读取/写入/核正与 Flash 分区边界推导 |
@@ -158,8 +158,7 @@
 | `poly_model_generator.py` | 开关角 CSV 拟合、`poly_model.c/.h` 生成与表镜像构造 |
 | `embedded_swa_tables_gen.py` | 由指定 CSV 生成 `Core/Src/embedded_swa_tables.c` |
 | `current_waveform_window.py` | 三相电流与母线电压示波窗口 |
-| `dtc_advanced_panel.py` | DTC 高级参数与环宽—频率曲线面板 |
-| `dtc_geometry.py` | 磁链多边形/圆形几何生成与 `POLYGON_K` 计算 |
+| `dtc_geometry.py` | DSC 磁链边界轨迹生成（`dsc_entry` 入口分区同构：18 态十八边形 / 6 态正六边形） |
 | `interaction_widgets.py` | 操作手柄与实时 U-V 波形窗口 |
 | `speed_model.py` | 电机—齿轮箱—车轮速度模型 |
 | `square_wave_model.py` | 上位机侧六步方波换相与斩波模型 |
@@ -176,12 +175,12 @@
 | --- | --- |
 | `MainActivity.kt` | 主界面、蓝牙/USB/桥接连接管理、命令收发与交互调度 |
 | `C8Protocol.kt` | 帧格式、CRC、遥测换算与电压比显示 |
-| `StrategyModels.kt` | 策略表模型、参数编解码与 DTC 参数 |
+| `StrategyModels.kt` | 策略表模型、参数编解码与 DTC 5 列 DTCFG 参数 |
 | `PolyModelCatalog.kt` | 解析 assets 中只读的 `poly_model.c/.h` 并合并 `STRATEGY,CATALOG` 目录 |
 | `SignalViews.kt` | PWM/事件/电流/DTC 波形绘制 |
 | `CabViews.kt` | 手柄与仪表控件 |
-| `FluxGeometry.kt` | 磁链多边形与圆形几何计算 |
-| `DtcCurveView.kt`、`StrategyCurveView.kt` | DTC 曲线与策略曲线绘制 |
+| `FluxGeometry.kt` | DSC 磁链边界计算与策略页边界预览控件（`dsc_entry` 同构） |
+| `StrategyCurveView.kt` | 策略曲线绘制 |
 | `ReverseBridgeServer.kt` | 网络反向桥接服务（手机监听 TCP，供 PC 经手机链路通信） |
 
 ## 构建固件
@@ -354,7 +353,6 @@ python PC/upper_computer.py
 
 - **加减速分段策略**：加速策略与减速策略独立或相同；频段增删、频率范围、调制模式、载波模式/频率/指数、参考波形、调制比模式与起终值、随机载波、HFI、CASCADE 级联子策略、动态开关角模型选择（模型清单来自工程 `poly_model.c/.h` 与固件目录）；每个策略段显示实时预览。
 - **策略曲线**：按当前策略表绘制频率—调制比—模式曲线。
-- **DTC 高级参数**：可变节点（1–17）环宽—频率曲线在图上二维拖动或精确输入，同步显示音调曲线 `f_sw(f)`，松开或确认即经 `DTCADV` 下发 49 项参数；节点数为 1 即恒定环宽。
 - **固件与开关角表**：0x51 协议在线升级固件（含 `PROGRESS` 断电续传、页进度与校验）、开关角表写入/擦除/同步（默认四表一键同步）、Flash 占用条（bootloader、APP、策略与参数、开关角表、系统页、剩余空间）与每张表地址/字节数、策略目录与动态表清单。
 - **元件参数**：ADC 参考与满量程、母线分压电阻、采样电阻/增益/采样模式、NTC 参数与拓扑、35 个引脚属性与应用角色（采样通道可重映射到任意 ADC 引脚），经 `CFG,BEGIN/DATA/FINISH` 事务写入 cfg 页并即时应用。
 - **手柄级位 / 加速度**：16 个手柄位置，每级频率变化率与等效加速度双向换算；滑行挡调制比下降/恢复斜坡速率。
@@ -382,10 +380,10 @@ gradle --no-daemon :app:testDebugUnitTest --offline --console=plain
 
 - 运行控制：16 级牵引/制动手柄、基波频率设定、停止输出、方向设置/查询、GAIN 滑条与输入实时下发；实时状态显示频率、电压百分比、模式/参考波形/载波、三相电流、母线电压、温度、方向与估算速度。
 - 车辆参数：极数、转差率、主动/从动齿轮齿数、车轮直径；每级频率变化率与等效加速度双向换算；滑行挡调制比斜坡。
-- 调制策略：加速 A / 减速 D 独立或相同；频段增删与频率范围；ASYNC、SYNC、CHM、SQUARE、CASCADE 模式参数；固定/变化载波、参考波形、固定/自动调制比曲线、限幅与补偿、随机载波、HFI；动态开关角模型清单由 assets 中只读的 `poly_model.c/.h` 解析并与固件目录合并；读取固件参数、本机配置保存/恢复、完整 `PARAM` 事务写入与曲线预览。
+- 调制策略：加速 A / 减速 D 独立或相同；频段增删与频率范围；ASYNC、SYNC、CHM、DTC、SQUARE、CASCADE 模式参数；DTC 频段编辑 5 列 DTCFG（滞环模型、磁链状态数 18/6、目标开关频率、满调制基频、抖动强度）；固定/变化载波、参考波形、固定/自动调制比曲线、限幅与补偿、随机载波、HFI；动态开关角模型清单由 assets 中只读的 `poly_model.c/.h` 解析并与固件目录合并；读取固件参数、本机配置保存/恢复、完整 `PARAM` 事务写入与曲线预览。
 - 实时 U-V 波形：接收 CRC16 校验的二进制 PWM/事件帧并重建 U-V 线电压，相位标记锁定显示窗口，0–100 ms 窗口，触发窗口保屏、断口与丢帧标注，CSV 导出（含 `duty_w_x255` 列）。
 - 三相电流与母线：Iu、Iv、Iw、Vdc 四通道滚动曲线，遥测周期与时间窗可设，自动/手动量程，CSV 导出。
-- DTC 与磁链：磁链轨迹显示与 CSV 导出；DTC 几何预览（六边形、十八边形、圆形，`FOLD` 与半径联动，显示 `POLYGON_K`，可叠加固件 18 边几何对照）；DTC 边数按设置固定下发（6、18、圆形编码 1）。
+- DTC 与磁链：磁链轨迹显示与 CSV 导出；DSC 磁链边界预览（18 态削角十八边形 / 6 态正六边形，与固件 `dsc_entry()` 入口分区同构，策略页与 DTC 频段内同步显示）；DTC 频段 5 列 DTCFG 完整编辑、校验与往返编解码。
 - 硬件与遥测：TIM1 死区读写、VOFA+ FireWater 格式 UDP 转发（IP/端口/周期可设）、波特率选择/切换（切换后按固件试运行窗口校验，失败自动回退）、HELLO 握手、自动重连、重试设置、通信日志与策略目录查询。
 
 ## 通信协议
@@ -406,13 +404,12 @@ gradle --no-daemon :app:testDebugUnitTest --offline --console=plain
 | `FAULT` | 故障读取、`INFO` 详情、`DEBOUNCE` 消抖与 `CLEAR` 清除；事件行 `FAULT,BKIN`、`FAULT,DETAIL`、`FAULT,RELEASED` |
 | `ENC`、`BUS`、`DIR`、`STOP` | 编码器信息/PPR/复位、母线放电、方向设置与安全停机 |
 | `STATE`、`CAPTURE`、`VOFA` | 状态查询、波形捕获（`STREAM,START[,window]`/`STREAM,STOP`）与 VOFA 输出（`VOFA,<0\|1>[,<ms>]`、`VOFA,GET`） |
-| `DTCADV` | DTC 高级参数 49 项读写与复位 |
 | `CFG` | 元件参数：`GET INFO/ADC/CUR/NTC/PINS/PIN,<idx>` 与 `BEGIN`/`DATA`/`FINISH`/`ABORT` 事务 |
 | `FLASH` | `LAYOUT` 汇总固件、策略、表区占用与每张表项；`TABLE,<idx>` 单表信息 |
 | `BOOT` | `BOOT,UPDATE` 进入 bootloader 升级模式 |
 | Terminal 别名 | `rpm <值>`、`duty <值>`、`brake` |
 
-波形流以 `0xA5 0x5A` 为帧头，类型码 1 为 PWM、2 为开关角事件、3 为 DTC 压缩轨迹、4 为电流、0x7F 为流复位；VOFA 遥测每周期输出一行数值遥测（基波频率、调制比、模式、参考波形、载波参数、Iu/Iv/Iw、母线电压、转速等字段）。串口升级命令组使用 `0x51`（应答 `0x81`），子命令与流程见「功能」与「启动保护流程」。完整命令字段与载荷格式见 `Core/Src/main.c` 的 `UART_HandleCommand()`、`Core/Src/usart2_io.c` 与 `PC/protocol_utils.py`。
+波形流以 `0xA5 0x5A` 为帧头，类型码 1 为 PWM、2 为开关角事件、4 为电流、0x7F 为流复位（DTC 波形复用开关角事件帧配合 Q32 相位标记，不设独立类型码）；VOFA 遥测每周期输出一行数值遥测（基波频率、调制比、模式、参考波形、载波参数、Iu/Iv/Iw、母线电压、转速等字段）。串口升级命令组使用 `0x51`（应答 `0x81`），子命令与流程见「功能」与「启动保护流程」。完整命令字段与载荷格式见 `Core/Src/main.c` 的 `UART_HandleCommand()`、`Core/Src/usart2_io.c` 与 `PC/protocol_utils.py`。
 
 ## 第三方组件许可
 

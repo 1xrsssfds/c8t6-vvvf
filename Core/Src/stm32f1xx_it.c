@@ -288,7 +288,7 @@ void TIM2_IRQHandler(void)
 }
 
 /**
-  * @brief TIM3 global interrupt - DTC control loop (44.1 kHz).
+  * @brief TIM3 global interrupt - DTC control loop (20 kHz).
   * @note TIM3 owns the DTC tick exclusively; TIM2 stays with switch-angle.
   */
 void TIM3_IRQHandler(void)
@@ -307,9 +307,10 @@ void TIM3_IRQHandler(void)
       /* Service phase on EVERY DTC tick, even when no bridge edge occurs.
          This inserts the MCU's exact electrical-phase marker once per turn and
          records any real gate transition in the same 16-bit EVENT stream. The
-         ISR only appends to SRAM; USART2 transmission remains foreground-only. */
-      uint8_t state_mask = (uint8_t)((GPIOA->IDR >> 8U) & 0x07U);
-      WaveCapture_PhaseService(DTC_GetPhaseQ32(), state_mask, DWT->CYCCNT);
+         ISR only appends to SRAM; USART2 transmission remains foreground-only.
+         DTC gate state is taken from the DSC decision (not GPIOA->IDR), which
+         can lag the 20 kHz tick because TIM1 outputs are COM-latched. */
+      WaveCapture_PhaseService(DTC_GetPhaseQ32(), DTC_GetSwitchState(), DWT->CYCCNT);
     }
     return;
   }

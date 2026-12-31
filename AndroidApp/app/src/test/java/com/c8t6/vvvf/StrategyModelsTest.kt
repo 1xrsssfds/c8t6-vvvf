@@ -16,7 +16,6 @@ class StrategyModelsTest {
         close(ratioLimitDefault("ASYNC", 7), THI_TRIANGLE_GAIN)
         close(ratioLimitDefault("ASYNC", 8), 1.0)          // DPWM3
         close(ratioLimitDefault("CHM"), 4.0 / kotlin.math.PI)
-        close(ratioLimitDefault("DTC"), 1.2)
         close(ratioLimitDefault("SQUARE"), 1.0)
     }
 
@@ -108,26 +107,82 @@ class StrategyModelsTest {
     }
 
     @Test
-    fun dtcCurvesFollowFirmwareShapeFormula() {
-        close(dtcFrequencyLoopWidthUs(0.0, 1.0, 3.0, 1.0, 3.0, 1.0), 1.0)
-        close(dtcFrequencyLoopWidthUs(2.0, 1.0, 3.0, 1.0, 3.0, 1.0), 2.0)
-        close(dtcFrequencyLoopWidthUs(3.0, 1.0, 3.0, 1.0, 3.0, 1.0), 3.0)
-        close(dtcFrequencyLoopWidthUs(5.0, 1.0, 3.0, 1.0, 3.0, 1.0), 3.0)  // 上限钳位
+    fun dtcProtocolRoundTripsFiveColumnConfig() {
+        val seg = StrategySegment(mode = "DTC", frequencyStartHz = 0.0, frequencyEndHz = 100.0)
+        val line = seg.toProtocolLine("ASEG", 0, emptyList())
+        val fields = line.split(',')
+        val dtcIndex = fields.indexOf("DTCFG")
+        assertTrue(dtcIndex > 0)
+        assertEquals(
+            listOf("DTCFG", "0", "18", "5000", "0", "1000"),
+            fields.subList(dtcIndex, dtcIndex + 6)
+        )
+        val parsed = StrategySegment.parseProtocolLine(line, emptyList())
+        assertEquals(0, parsed.dtcModel)
+        assertEquals(18, parsed.dtcEdges)
+        close(parsed.dtcBandHz, 500.0)
+        assertEquals(0, parsed.dtcClassicMod)
+        close(parsed.dtcJitter, 1.0)
+        assertEquals(line, parsed.toProtocolLine("ASEG", 0, emptyList()))
 
-        close(dtcRatioGain(0.0, 0.0, 1.2, 1.0, 1.0, 2.0), 1.0)
-        close(dtcRatioGain(1.2, 0.0, 1.2, 1.0, 1.0, 2.0), 2.0)
-        close(dtcRatioGain(2.0, 0.0, 1.2, 1.0, 1.0, 2.0), 2.0)
+        val custom = seg.copy(
+            dtcModel = DTC_MODEL_TIGHT, dtcEdges = DTC_EDGES_6,
+            dtcBandHz = 750.0, dtcClassicMod = DTC_CLASSIC_MOD_CLASSIC, dtcJitter = 0.25
+        )
+        val customLine = custom.toProtocolLine("ASEG", 0, emptyList())
+        // 经典调制比模式的行在 DTCFG 后附加调制比块（默认 AUTO 曲线）。
+        assertTrue(customLine.substringAfter("DTCFG").contains(",AUTO,"))
+        assertEquals(customLine, StrategySegment.parseProtocolLine(customLine, emptyList())
+            .toProtocolLine("ASEG", 0, emptyList()))
+
+        // 旧版固件行：第 3 列整数 Hz、第 4 列满调制基频×10，按 V/f 自动兼容。
+        val legacy = StrategySegment.parseProtocolLine(
+            "ASEG,0,DTC,0,1000,DTCFG,0,18,500,680,1000", emptyList())
+        close(legacy.dtcBandHz, 500.0)
+        assertEquals(DTC_CLASSIC_MOD_AUTO, legacy.dtcClassicMod)
     }
 
     @Test
-    fun dtcBandLimitMatches44100HzClockBudget() {
+    fun dtcRangeValidationRejectsInvalidParameters() {
+        fun fails(segment: StrategySegment): Boolean =
+            segment.copy(mode = "DTC", frequencyStartHz = 0.0, frequencyEndHz = 100.0)
+                .runCatching { toProtocolLine("ASEG", 0, emptyList()) }.isFailure
+        val base = StrategySegment()
+        assertTrue(fails(base.copy(dtcModel = 2)))
+        assertTrue(fails(base.copy(dtcEdges = 12)))
+        assertTrue(fails(base.copy(dtcBandHz = 0.0)))
+        assertTrue(fails(base.copy(dtcBandHz = 5000.1)))
+        assertTrue(fails(base.copy(dtcClassicMod = 2)))
+        assertTrue(fails(base.copy(dtcJitter = 1.8)))
+        // 放宽后的边界值可用：0.1 Hz 与 5000.0 Hz。
+        assertTrue(!fails(base.copy(dtcBandHz = 0.1)))
+        assertTrue(!fails(base.copy(dtcBandHz = 5000.0)))
+    }
+
+    @Test
+    fun dscBoundaryTrajectoryMatchesFirmwareEntryPartition() {
+        val v18 = DscGeometry.buildTrajectory(DTC_EDGES_18)
+        assertEquals(18, v18.size)
+        val range18 = DscGeometry.radiusRange(DTC_EDGES_18)
+        close(range18.first, 0.9584, 1e-3)
+        close(range18.second, 1.0680, 1e-3)
+
+        val v6 = DscGeometry.buildTrajectory(DTC_EDGES_6)
+        assertEquals(6, v6.size)
+        val range6 = DscGeometry.radiusRange(DTC_EDGES_6)
+        close(range6.first, 1.0, 1e-4)
+        close(range6.second, 2.0 / kotlin.math.sqrt(3.0), 1e-4)
+    }
+
+    @Test
+    fun dtcFrequencyLimitFollowsGlobalFundamentalLimit() {
         val seg = StrategySegment(mode = "DTC", frequencyStartHz = 0.0,
-            frequencyEndHz = DTC_MAX_FUNDAMENTAL_HZ)
+            frequencyEndHz = 20_000.0)
         assertTrue(seg.runCatching {
             toProtocolLine("ASEG", 0, emptyList())
         }.isSuccess)
         val tooHigh = StrategySegment(mode = "DTC", frequencyStartHz = 0.0,
-            frequencyEndHz = DTC_MAX_FUNDAMENTAL_HZ + 1.0)
+            frequencyEndHz = 20_000.1)
         assertTrue(tooHigh.runCatching {
             toProtocolLine("ASEG", 0, emptyList())
         }.isFailure)

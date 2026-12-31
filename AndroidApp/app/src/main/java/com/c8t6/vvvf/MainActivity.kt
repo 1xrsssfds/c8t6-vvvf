@@ -144,6 +144,7 @@ class MainActivity : Activity() {
     private var scopeStatusText: TextView? = null
     private var strategyCurveView: StrategyCurveView? = null
     private var strategyCarrierCurveView: StrategyCurveView? = null
+    private var strategyGeometryRefresh: ((List<StrategySegment>) -> Unit)? = null
     private var tractionLever: TractionLeverView? = null
     private var gainLever: GainLeverView? = null
     private var gainValueText: TextView? = null
@@ -369,7 +370,7 @@ class MainActivity : Activity() {
         scopeFrequencyText = null; scopeStrategyText = null; scopeVoltageText = null
         scopeStatusText = null
         tractionLever = null; directionLever = null; paramsHost = null
-        gainLever = null; gainValueText = null; strategyCarrierCurveView = null
+        gainLever = null; gainValueText = null; strategyCarrierCurveView = null; strategyGeometryRefresh = null
         driveNotchText = null; driveNotchZoneText = null
         driveFrequencyText = null; driveStrategyText = null; driveVoltageText = null; driveElectricalText = null
         val page = when (index) {
@@ -594,14 +595,10 @@ class MainActivity : Activity() {
         return page
     }
 
-    // DTC 磁链轨迹标签，与 PC 上位机 describe_mode_id 的 DTC 分支一致。
+    // DTC 磁链边界标签，与 PC 上位机 _dtc_flux_type_label 一致：6 态 / 18 态。
     private fun dtcFluxTypeLabel(segment: StrategySegment?): String {
-        val seg = segment ?: return "十八边形磁链"
-        return when (seg.dtcEdges) {
-            DTC_EDGES_CIRCLE -> "圆形磁链"
-            6 -> "六边形磁链"
-            else -> "十八边形磁链"
-        }
+        val seg = segment ?: return "18 态磁链"
+        return if (seg.dtcEdges == DTC_EDGES_6) "6 态磁链" else "18 态磁链"
     }
 
     private fun modeDisplayName(mode: String,
@@ -1033,72 +1030,32 @@ class MainActivity : Activity() {
         strategyCarrierCurveView = carrierCurve
         page.addView(carrierCurve, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp(240)))
 
-        // 磁链轨迹预览：六边形/十八边形与固件 dtc.c::build_geometry() 同构，圆形与 build_circle_geometry() 同构。
-        // 线协议只下发 FOLD + 半径 + shape，顶点表由 MCU 重建。
-        page.addView(section("磁链轨迹几何预览（六边形/十八边形/圆形）"))
-        page.addView(label("磁链轨迹只开放六边形(6)/十八边形(18)/圆形(圆)，全频率按设置轨迹重建，不做自动切换。"
-            + "FOLD 控制折角，POLYGON_K = 1 − FOLD/60°；无量纲基准半径 R 只改变轨迹尺度。"
-            + "固件按 DTCGEONORM 的 FOLD + shape 用定点整数重建几何表并进入 DTC 滞环 ISR，"
-            + "预览与固件同构。圆形轨迹由固件 SVPWM 矢量合成，按 30 等分参考圆进入滞环，FOLD 不参与。", 12f), matchWrap())
-        val shapeSpinner = spinner(FluxShape.values().map { it.label })
-        shapeSpinner.setSelection(FluxShape.FOLDED18.ordinal)
-        page.addView(shapeSpinner, matchWrap())
-        val followSettings = CheckBox(this).apply {
-            text = "跟随当前 DTC 频段的边数设置"
-            isChecked = true
-        }
-        page.addView(followSettings, matchWrap())
-        val geometryRow = hrow()
-        val foldPreview = edit("FOLD °（1～20）", "10.0", numericInput())
-        val radiusPreview = edit("基准半径 R（0.001～4.000）", "1.0", numericInput())
-        geometryRow.addView(foldPreview, LinearLayout.LayoutParams(0, dp(48), 1f))
-        geometryRow.addView(radiusPreview, LinearLayout.LayoutParams(0, dp(48), 1f))
-        page.addView(geometryRow, matchWrap())
-        val firmwareOverlay = CheckBox(this).apply { text = "叠加固件 18 边几何对照（虚线）" }
-        page.addView(firmwareOverlay, matchWrap())
+        // DSC 磁链边界预览：18 态削角十八边形 / 6 态正六边形，与固件 dsc_entry() 入口分区同构。
+        page.addView(section("DSC 磁链边界预览（18 态/6 态）"))
+        page.addView(label("DSC 核心按磁链矢量落在哪条边界上决定开关状态：18 态为 6 重对称削角十八边形（半径 0.9584～1.0680），"
+            + "6 态为正六边形（半径 1.0000～1.1547）。边界形状由 DTC 频段的“磁链状态数”决定，预览随当前加速策略刷新。", 12f), matchWrap())
         val geometryHint = label("", 11.5f)
         page.addView(geometryHint, matchWrap())
         val geometryPreview = FluxGeometryPreviewView(this)
         page.addView(geometryPreview, LinearLayout.LayoutParams(
             LinearLayout.LayoutParams.MATCH_PARENT, dp(220)))
 
-        fun refreshGeometryPreview() {
-            val fold = foldPreview.text.toString().toDoubleOrNull()?.coerceIn(1.0, 20.0) ?: 10.0
-            val radius = radiusPreview.text.toString().toDoubleOrNull()?.coerceIn(0.001, 4.0) ?: 1.0
-            val shape = FluxShape.values().getOrNull(shapeSpinner.selectedItemPosition) ?: FluxShape.FOLDED18
-            val dtc = accelSegments.firstOrNull { it.mode == "DTC" }
-            val follow = followSettings.isChecked && dtc != null
-            geometryPreview.followEdges = follow
-            if (follow) {
-                val edges = dtc?.dtcEdges ?: 18
-                geometryPreview.edges = edges
-                geometryPreview.edgesLabel = if (edges == DTC_EDGES_CIRCLE) "圆形(固件)" else "${edges}边(固件)"
-            }
-            geometryPreview.shape = shape
-            geometryPreview.foldDeg = fold
-            geometryPreview.radius = radius
-            geometryPreview.showFirmwareReference = firmwareOverlay.isChecked
-            val followNote = if (follow) " 当前跟随 DTC 频段设置（${geometryPreview.edgesLabel}）。"
-            else " 当前为手动选择的对比形状。"
-            geometryHint.text = "POLYGON_K = %.6f（K = 1 − FOLD/60°）；FOLD 有效范围 1～20°。%s运行中修改几何参数后需停止并重新启动 DTC 才生效。".format(
-                Locale.US, FluxGeometry.polygonK(fold), followNote)
-        }
-        val geometryWatcher = object : TextWatcher {
-            override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) = Unit
-            override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) = Unit
-            override fun afterTextChanged(s: Editable?) { refreshGeometryPreview() }
-        }
-        foldPreview.addTextChangedListener(geometryWatcher)
-        radiusPreview.addTextChangedListener(geometryWatcher)
-        shapeSpinner.onItemSelectedListener = object : android.widget.AdapterView.OnItemSelectedListener {
-            override fun onNothingSelected(parent: android.widget.AdapterView<*>?) = Unit
-            override fun onItemSelected(parent: android.widget.AdapterView<*>?, view: View?, position: Int, id: Long) {
-                refreshGeometryPreview()
+        fun refreshGeometryPreview(segments: List<StrategySegment>) {
+            val dtc = segments.firstOrNull { it.mode == "DTC" }
+            val edges = dtc?.dtcEdges ?: DTC_EDGES_18
+            geometryPreview.edges = edges
+            geometryPreview.edgesLabel = dtcFluxTypeLabel(dtc)
+            geometryHint.text = if (dtc == null) {
+                "当前加速策略没有 DTC 频段，预览默认显示 18 态边界。"
+            } else {
+                "当前加速策略 DTC 频段：${dtcFluxTypeLabel(dtc)}（${edges} 顶点），滞环模型 ${dtcModelLabel(dtc.dtcModel)}，" +
+                    "目标开关频率 ${"%.1f".format(Locale.US, dtc.dtcBandHz)} Hz，" +
+                    "调制比模式 ${dtcClassicModLabel(dtc.dtcClassicMod)}，" +
+                    "抖动 ${"%.2f".format(Locale.US, dtc.dtcJitter)}。"
             }
         }
-        firmwareOverlay.setOnCheckedChangeListener { _, _ -> refreshGeometryPreview() }
-        followSettings.setOnCheckedChangeListener { _, _ -> refreshGeometryPreview() }
-        refreshGeometryPreview()
+        strategyGeometryRefresh = { segments -> refreshGeometryPreview(segments) }
+        refreshGeometryPreview(accelSegments)
 
         page.addView(section("频段参数（完整字段）"))
         strategyEditorContainer = vbox()
@@ -1187,6 +1144,7 @@ class MainActivity : Activity() {
             curve.segments = models; curve.banks = chmBanks; curve.title = title
             curve.series = StrategySeries.CARRIER
         }
+        strategyGeometryRefresh?.invoke(models)
     }
 
     private inner class SegmentForm(val index: Int, val model: StrategySegment) {
@@ -1227,37 +1185,14 @@ class MainActivity : Activity() {
         private val hfiAmplitude = edit("HFI 幅度 (0～2)", model.hfiAmplitude.toString(), numericInput())
         private val hfiHarmonic = CheckBox(this@MainActivity).apply { text = "HFI 谐波阶次模式"; isChecked = model.hfiHarmonic }
         private val hfiAmpProp = CheckBox(this@MainActivity).apply { text = "HFI 幅度按比例变化"; isChecked = model.hfiAmplitudeProportional }
-        private val dtcSource = spinner(listOf("MODULATION", "FIXED_LOOP_WIDTH_MICROSECONDS"))
-        private val dtcWidth = edit("DTC 环宽 μs", model.dtcLoopWidthMicroseconds.toString(), numericInput())
-        private val dtcSmooth = CheckBox(this@MainActivity).apply { text = "DTC 环宽平滑"; isChecked = model.dtcLoopWidthSmoothingEnabled }
-        private val dtcLowPass = CheckBox(this@MainActivity).apply { text = "DTC 环宽低通"; isChecked = model.dtcLoopWidthLowPassEnabled }
-        private val dtcSampleHold = CheckBox(this@MainActivity).apply { text = "DTC 采样保持"; isChecked = model.dtcLoopWidthSampleHoldEnabled }
-        private val dtcDelayMode = spinner(listOf("OFF", "FREQUENCY", "MODULATION", "BOTH"))
-        private val dtcDelaySeconds = edit("DTC 延迟时间 s", model.dtcLoopWidthDelaySeconds.toString(), numericInput())
-        private val dtcLowPassSeconds = edit("DTC 环宽低通时间 s", model.dtcLoopWidthLowPassSeconds.toString(), numericInput())
-        private val dtcUpdates = edit("DTC 环宽调度刷新 Hz（1～100）", model.dtcLoopWidthUpdatesPerSecond.toString(), InputType.TYPE_CLASS_NUMBER)
-        private val dtcGeometryMode = spinner(DTC_GEOMETRY_MODE_LABELS)
-        private val dtcCurve = CheckBox(this@MainActivity).apply { text = "启用 DTC 频率曲线"; isChecked = model.useDtcLoopWidthCurve }
-        private val dtcCurveY1 = edit("DTC 频率曲线 Y1", model.dtcLoopWidthCurveY1.toString(), numericInput())
-        private val dtcCurveY2 = edit("DTC 频率曲线 Y2", model.dtcLoopWidthCurveY2.toString(), numericInput())
-        private val dtcCurveExp = edit("DTC 频率曲线指数", model.dtcLoopWidthCurveExponent.toString(), numericInput())
-        private val dtcMPow = CheckBox(this@MainActivity).apply { text = "启用 DTC 调制比幂函数"; isChecked = model.useDTCLoopWidthMPow }
-        private val dtcMPowA = edit("DTC MPow A", model.dtcLoopWidthMPowA.toString(), numericInput())
-        private val dtcMPowX1 = edit("DTC MPow X1", model.dtcLoopWidthMPowX1.toString(), numericInput())
-        private val dtcMPowX2 = edit("DTC MPow X2", model.dtcLoopWidthMPowX2.toString(), numericInput())
-        private val dtcMPowY1 = edit("DTC MPow Y1", model.dtcLoopWidthMPowY1.toString(), numericInput())
-        private val dtcMPowY2 = edit("DTC MPow Y2", model.dtcLoopWidthMPowY2.toString(), numericInput())
-        private val dtcPrewarm = CheckBox(this@MainActivity).apply { text = "DTC 预热环宽"; isChecked = model.dtcPrewarmEnabled }
-        private val dtcCurvePreview = DtcCurveView(this@MainActivity)
-        private val dtcFoldAngle = edit("DTC 内折折角 FOLD °（1～20）", model.dtcFoldAngleDeg.toString(), numericInput())
-        private val dtcFluxRadius = edit("DTC 无量纲轨迹基准半径 R（默认1.0 n.u.）", model.dtcFluxRadiusNorm.toString(), numericInput())
-        private val dtcFluxTrackLimit = edit("DTC 1/f 降低拐点标定 K（拐点≈K/10000 Hz）",
-            model.dtcFluxTrackLimit.toString(), InputType.TYPE_CLASS_NUMBER)
+        // DTC（DSC 核心）：仅 HTML 暴露的 5 个参数，与固件 DTCConfig_t / 5 列 DTCFG 一一对应。
+        private val dtcModelSpinner = spinner(DTC_MODEL_LABELS)
         private val dtcEdgesSpinner = spinner(DTC_EDGES_CHOICES.map { dtcEdgesText(it) })
-        private val dtc1FLimit = CheckBox(this@MainActivity).apply {
-            text = "1/f 环宽钳位（默认关闭；限制高频段环宽随频率下降）"
-            isChecked = model.dtcRatioLimit1F
-        }
+        private val dtcBand = edit("目标开关频率 Hz（0.1～5000.0）",
+            model.dtcBandHz.toString(), numericInput())
+        private val dtcClassicModSpinner = spinner(DTC_CLASSIC_MOD_LABELS)
+        private val dtcJitter = edit("滞环抖动强度（0～1.6）", model.dtcJitter.toString(), numericInput())
+        private val dtcBoundaryPreview = FluxGeometryPreviewView(this@MainActivity)
         private val chmEpEdge = edit("EP 边缘角 EDGE °（0～30，仅 EP 生效）",
             model.chmEpEdgeDeg.toString(), InputType.TYPE_CLASS_NUMBER)
         private val cascadeContainer = vbox()
@@ -1285,6 +1220,7 @@ class MainActivity : Activity() {
             ratioMode.onItemSelectedListener = rebuildListener
             waveform.onItemSelectedListener = rebuildListener
             chmFamilySpinner.onItemSelectedListener = rebuildListener
+            dtcClassicModSpinner.onItemSelectedListener = rebuildListener
             ratioLimit.addTextChangedListener(object : TextWatcher {
                 override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) = Unit
                 override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) = Unit
@@ -1292,16 +1228,12 @@ class MainActivity : Activity() {
                     if (!suppressLimitWatch) ratioLimitEdited = true
                 }
             })
-            val curveWatcher = object : TextWatcher {
-                override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) = Unit
-                override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) = Unit
-                override fun afterTextChanged(s: Editable?) { refreshDtcCurvePreview() }
+            dtcEdgesSpinner.onItemSelectedListener = object : android.widget.AdapterView.OnItemSelectedListener {
+                override fun onItemSelected(parent: android.widget.AdapterView<*>, v: android.view.View?, pos: Int, id: Long) {
+                    refreshDtcBoundaryPreview()
+                }
+                override fun onNothingSelected(parent: android.widget.AdapterView<*>) {}
             }
-            listOf(dtcWidth, dtcCurveY1, dtcCurveY2, dtcCurveExp,
-                dtcMPowA, dtcMPowX1, dtcMPowX2, dtcMPowY1, dtcMPowY2)
-                .forEach { it.addTextChangedListener(curveWatcher) }
-            dtcCurve.setOnCheckedChangeListener { _, _ -> refreshDtcCurvePreview() }
-            dtcMPow.setOnCheckedChangeListener { _, _ -> refreshDtcCurvePreview() }
             random.setOnCheckedChangeListener { _v, _c -> if (!suppressListener) rebuildDynamic() }
             hfi.setOnCheckedChangeListener { _v, _c -> if (!suppressListener) rebuildDynamic() }
             // Seed every spinner from the stored model BEFORE the first dynamic
@@ -1315,40 +1247,23 @@ class MainActivity : Activity() {
             if (waveform.count > 0) waveform.setSelection(model.waveformId.coerceIn(0, waveform.count - 1))
             chmFamilySpinner.selectValue(model.chmBankFamily)
             bankSpinner.selectValue(bankLabel(model.bankId))
-            dtcSource.selectValue(model.dtcLoopWidthSource)
-            dtcDelayMode.selectValue(savedDelayMode())
-            dtcGeometryMode.setSelection(model.dtcGeometryMode.coerceIn(0, DTC_GEOMETRY_MODE_LABELS.size - 1))
-            if (!dtcEdgesValid(model.dtcEdges)) model.dtcEdges = 18
+            dtcModelSpinner.setSelection(model.dtcModel.coerceIn(0, DTC_MODEL_LABELS.size - 1))
+            if (!dtcEdgesValid(model.dtcEdges)) model.dtcEdges = DTC_EDGES_18
             dtcEdgesSpinner.selectValue(dtcEdgesText(model.dtcEdges))
+            dtcClassicModSpinner.setSelection(
+                model.dtcClassicMod.coerceIn(0, DTC_CLASSIC_MOD_LABELS.size - 1))
             suppressListener = false
             rebuildDynamic()
         }
 
-        private fun savedDelayMode(): String = if (model.dtcLoopWidthDelayMode == "FIXED_DELAY") {
-            if (model.dtcLoopWidthVariableDelayEnabled) "BOTH" else "OFF"
-        } else model.dtcLoopWidthDelayMode
-
         private fun currentOr(spinner: Spinner, fallback: String): String =
             (spinner.selectedItem as? String) ?: fallback
 
-        private fun doubleOf(field: EditText, fallback: Double): Double =
-            field.text.toString().trim().toDoubleOrNull() ?: fallback
-
-        private fun refreshDtcCurvePreview() {
-            dtcCurvePreview.baseWidthUs = doubleOf(dtcWidth, DTC_LOOP_WIDTH_DEFAULT_US)
-            dtcCurvePreview.curveEnabled = dtcCurve.isChecked
-            dtcCurvePreview.curveY1 = doubleOf(dtcCurveY1, 1.1)
-            dtcCurvePreview.curveY2 = doubleOf(dtcCurveY2, 1.1)
-            dtcCurvePreview.curveExp = doubleOf(dtcCurveExp, 1.0)
-            dtcCurvePreview.curveStartHz = doubleOf(fStart, 0.0)
-            dtcCurvePreview.curveEndHz = doubleOf(fEnd, DTC_MAX_FUNDAMENTAL_HZ)
-            dtcCurvePreview.mpowEnabled = dtcMPow.isChecked
-            dtcCurvePreview.mpowX1 = doubleOf(dtcMPowX1, 0.0)
-            dtcCurvePreview.mpowX2 = doubleOf(dtcMPowX2, DTC_MPOW_X2_DEFAULT)
-            dtcCurvePreview.mpowA = doubleOf(dtcMPowA, 1.0)
-            dtcCurvePreview.mpowY1 = doubleOf(dtcMPowY1, 1.0)
-            dtcCurvePreview.mpowY2 = doubleOf(dtcMPowY2, 1.0)
-            dtcCurvePreview.invalidate()
+        /** DTC 磁链状态数变化时同步表单内的边界预览。 */
+        private fun refreshDtcBoundaryPreview() {
+            val edges = dtcEdgesFromText(dtcEdgesSpinner.selectedItem?.toString())
+            dtcBoundaryPreview.edges = edges
+            dtcBoundaryPreview.edgesLabel = if (edges == DTC_EDGES_6) "6 态磁链" else "18 态磁链"
         }
 
         /** 未手工改过时，上限跟随模式/波形切换到该模式的物理极限。 */
@@ -1379,13 +1294,9 @@ class MainActivity : Activity() {
                     ratioLimit, comp, syncRatio, chmFamilySpinner, bankSpinner,
                     random, randomRange, randomInterval,
                     hfi, hfiFrequency, hfiAmplitude, hfiHarmonic, hfiAmpProp,
-                    dtcSource, dtcWidth, dtcSmooth, dtcLowPass, dtcSampleHold,
-                    dtcDelayMode, dtcDelaySeconds, dtcLowPassSeconds, dtcUpdates,
-                    dtcGeometryMode, dtcCurve, dtcCurveY1, dtcCurveY2, dtcCurveExp,
-                    dtcMPow, dtcMPowA, dtcMPowX1, dtcMPowX2, dtcMPowY1, dtcMPowY2,
-                    dtcPrewarm, dtcCurvePreview, dtcFoldAngle, dtcFluxRadius,
-                    dtcFluxTrackLimit, dtcEdgesSpinner, dtc1FLimit, chmEpEdge,
-                    cascadeContainer)
+                    dtcModelSpinner, dtcEdgesSpinner, dtcBand,
+                    dtcClassicModSpinner, dtcJitter,
+                    dtcBoundaryPreview, chmEpEdge, cascadeContainer)
                 dynamicContainer.removeAllViews()
                 when (mode.selectedItem?.toString() ?: "ASYNC") {
                     "ASYNC" -> buildAsync()
@@ -1416,7 +1327,7 @@ class MainActivity : Activity() {
             parent.addView(limitRow, matchWrap())
             parent.addView(label(
                 "上限是固件真正执行的钳位值。SPWM/DPWM=1.000，THI_SINE=1.155，"
-                    + "THI_TRIANGLE=1.131，开关角/级联=1.273，DTC=1.200；"
+                    + "THI_TRIANGLE=1.131，开关角/级联=1.273，DTC 18 态 1.233 / 6 态 1.273；"
                     + "THI 在固件内已归一化，界面 1.155 对应原始 m=1.000，下发时自动折算。",
                 11.5f, false), matchWrap())
             addInputRow(parent, comp)
@@ -1471,41 +1382,32 @@ class MainActivity : Activity() {
         }
 
         private fun buildDtc() {
-            dynamicContainer.addView(section("DTC 磁链滞环设置（直接磁链矢量切换，按磁链到达边界换向）"), matchWrap())
-            addSpinnerRow(dynamicContainer, "DTC 环宽来源", dtcSource, model.dtcLoopWidthSource)
-            addInputRow(dynamicContainer, dtcWidth)
-            dynamicContainer.addView(dtcSmooth, matchWrap()); dynamicContainer.addView(dtcLowPass, matchWrap()); dynamicContainer.addView(dtcSampleHold, matchWrap())
-            addSpinnerRow(dynamicContainer, "DTC 延迟模式", dtcDelayMode, savedDelayMode())
-            addInputRow(dynamicContainer, dtcDelaySeconds)
-            addInputRow(dynamicContainer, dtcLowPassSeconds)
-            addInputRow(dynamicContainer, dtcUpdates)
-            dynamicContainer.addView(dtcCurve, matchWrap())
-            addInputRow(dynamicContainer, dtcCurveY1); addInputRow(dynamicContainer, dtcCurveY2); addInputRow(dynamicContainer, dtcCurveExp)
-            dynamicContainer.addView(dtcMPow, matchWrap())
-            addInputRow(dynamicContainer, dtcMPowA); addInputRow(dynamicContainer, dtcMPowX1); addInputRow(dynamicContainer, dtcMPowX2)
-            addInputRow(dynamicContainer, dtcMPowY1); addInputRow(dynamicContainer, dtcMPowY2)
-            dynamicContainer.addView(dtcPrewarm, matchWrap())
+            dynamicContainer.addView(section("DTC 设置（DSC 核心：磁链滞环，按磁链边界直接切换矢量）"), matchWrap())
+            addSpinnerRow(dynamicContainer, "滞环模型", dtcModelSpinner,
+                dtcModelLabel(model.dtcModel))
+            addSpinnerRow(dynamicContainer, "磁链状态数（18 态/6 态）", dtcEdgesSpinner,
+                dtcEdgesSpinner.selectedItem?.toString() ?: DTC_EDGES_18.toString())
+            addInputRow(dynamicContainer, dtcBand)
+            addSpinnerRow(dynamicContainer, "调制比模式", dtcClassicModSpinner,
+                dtcClassicModLabel(model.dtcClassicMod))
+            addInputRow(dynamicContainer, dtcJitter)
+            // 经典调制比模式才显示本段调制比参数（固定/自动曲线 + 补偿），与协议行一致。
+            if ((dtcClassicModSpinner.selectedItem?.toString()
+                    ?: DTC_CLASSIC_MOD_LABELS[0]) == DTC_CLASSIC_MOD_LABELS[1]) {
+                dynamicContainer.addView(label(
+                    "经典调制比参数（使用本段调制比作为 DTC 调制比，固件钳位到磁链几何上限）：",
+                    12f, false), matchWrap())
+                addRatioBlock(dynamicContainer)
+            }
+            dynamicContainer.addView(dtcBoundaryPreview, LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, dp(220)))
+            refreshDtcBoundaryPreview()
             dynamicContainer.addView(label(
-                "DTC 曲线：频率环宽 W(f)=Y1+(Y2−Y1)·(f/400)^exp（μs）；"
-                    + "调制比增益 G(m)=Y1+(Y2−Y1)·((m−X1)/(X2−X1))^A，最终环宽 = W×G。"
-                    + "Y1=Y2、Y1m=Y2m 时为平线；指数 <1 早期上升快，>1 后期上升快。"
-                    + "曲线改变滞环带宽：环宽越大开关越少、低频越安静，但电流纹波越大；"
-                    + "环宽越小跟踪越紧，但开关损耗与音高上升。", 12f, false), matchWrap())
-            dynamicContainer.addView(dtcCurvePreview, LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT, dp(280)))
-            refreshDtcCurvePreview()
-            addInputRow(dynamicContainer, dtcFoldAngle); addInputRow(dynamicContainer, dtcFluxRadius)
-            addSpinnerRow(dynamicContainer, "几何模式", dtcGeometryMode,
-                DTC_GEOMETRY_MODE_LABELS[dtcGeometryMode.selectedItemPosition])
-            addSpinnerRow(dynamicContainer, "磁链轨迹", dtcEdgesSpinner,
-                dtcEdgesSpinner.selectedItem?.toString() ?: "18")
-            dynamicContainer.addView(dtc1FLimit, matchWrap())
-            addInputRow(dynamicContainer, dtcFluxTrackLimit)
-            dynamicContainer.addView(label(
-                "磁链轨迹只提供六边形(6)/十八边形(18)/圆形(圆)，全频率按设置轨迹重建，不做自动切换。"
-                    + "固件按 FOLD + shape 用定点整数重建几何表并进入 DTC 滞环 ISR。"
-                    + "圆形轨迹由固件 SVPWM 矢量合成，按 30 等分参考圆进入滞环，FOLD 不参与圆形构造。"
-                    + "POLYGON_K = 1 − FOLD/60°。", 12f, false), matchWrap())
+                "DTCFG 固定 5 列：模型/状态数/目标开关频率/调制比模式/抖动强度。"
+                    + "目标开关频率 0.1～5000.0 Hz（线协议按 0.1 Hz 标度）；"
+                    + "调制比模式 V/f 自动按 68 Hz 满调制基频线性映射到几何上限，经典调制比使用本段调制比参数；"
+                    + "抖动强度 0～1.6 叠加频率抖动。"
+                    + "18 态为 6 重对称削角十八边形边界，6 态为正六边形边界；运行中修改后需停止并重新启动 DTC 才生效。", 12f, false), matchWrap())
         }
 
         private fun buildCascade() {
@@ -1551,33 +1453,12 @@ class MainActivity : Activity() {
                 hfiEnabled = hfi.isChecked, hfiFrequencyHz = hfiFrequency.number("HFI 频率"),
                 hfiAmplitude = hfiAmplitude.number("HFI 幅度"), hfiHarmonic = hfiHarmonic.isChecked,
                 hfiAmplitudeProportional = hfiAmpProp.isChecked,
-                dtcLoopWidthSource = dtcSource.selectedItem.toString(),
-                dtcLoopWidthMicroseconds = dtcWidth.number("DTC 环宽微秒"),
-                dtcLoopWidthSmoothingEnabled = dtcSmooth.isChecked,
-                dtcLoopWidthLowPassEnabled = dtcLowPass.isChecked,
-                dtcLoopWidthSampleHoldEnabled = dtcSampleHold.isChecked,
-                dtcLoopWidthVariableDelayEnabled = false,
-                dtcLoopWidthDelayMode = dtcDelayMode.selectedItem.toString(),
-                dtcLoopWidthDelaySeconds = dtcDelaySeconds.number("DTC 延迟时间"),
-                dtcLoopWidthLowPassSeconds = dtcLowPassSeconds.number("DTC 环宽低通时间"),
-                dtcLoopWidthUpdatesPerSecond = dtcUpdates.number("DTC 环宽调度刷新").toInt(),
-                dtcGeometryMode = dtcGeometryMode.selectedItemPosition,
-                useDtcLoopWidthCurve = dtcCurve.isChecked,
-                dtcLoopWidthCurveY1 = dtcCurveY1.number("DTC 曲线 Y1"),
-                dtcLoopWidthCurveY2 = dtcCurveY2.number("DTC 曲线 Y2"),
-                dtcLoopWidthCurveExponent = dtcCurveExp.number("DTC 曲线指数"),
-                useDTCLoopWidthMPow = dtcMPow.isChecked,
-                dtcLoopWidthMPowA = dtcMPowA.number("DTC MPow A"),
-                dtcLoopWidthMPowX1 = dtcMPowX1.number("DTC MPow X1"),
-                dtcLoopWidthMPowX2 = dtcMPowX2.number("DTC MPow X2"),
-                dtcLoopWidthMPowY1 = dtcMPowY1.number("DTC MPow Y1"),
-                dtcLoopWidthMPowY2 = dtcMPowY2.number("DTC MPow Y2"),
-                dtcPrewarmEnabled = dtcPrewarm.isChecked,
-                dtcFoldAngleDeg = dtcFoldAngle.number("DTC FOLD"),
-                dtcFluxRadiusNorm = dtcFluxRadius.number("DTC 无量纲轨迹基准半径"),
+                dtcModel = dtcModelSpinner.selectedItemPosition.coerceIn(0, DTC_MODEL_LABELS.size - 1),
                 dtcEdges = dtcEdgesFromText(dtcEdgesSpinner.selectedItem?.toString()),
-                dtcRatioLimit1F = dtc1FLimit.isChecked,
-                dtcFluxTrackLimit = dtcFluxTrackLimit.number("DTC 1/f 拐点标定 K").toInt(),
+                dtcBandHz = dtcBand.number("DTC 目标开关频率"),
+                dtcClassicMod = dtcClassicModSpinner.selectedItemPosition
+                    .coerceIn(0, DTC_CLASSIC_MOD_LABELS.size - 1),
+                dtcJitter = dtcJitter.number("DTC 抖动强度"),
                 chmBankFamily = chmFamilySpinner.selectedItem?.toString() ?: BANK_FAMILY_LOOKUP,
                 chmEpEdgeDeg = chmEpEdge.text.toString().trim().toIntOrNull() ?: 12
             )
@@ -2465,6 +2346,11 @@ class MainActivity : Activity() {
                 bridgeSocket = null; bridgeOutput = null
                 connected = false; readerRunning = false; activeTransport = null
                 mainHandler.post { connectionFailed(error) }
+                // PC 可能尚未启动或桥接端口尚未就绪：自动重连设置开启时持续重试，
+                // 使任意一方后启动都能被另一方监控。
+                if (preferences().getBoolean("auto_reconnect", true)) {
+                    scheduleBridgeReconnect(error.message ?: "PC 桥接连接失败")
+                }
             }
         }
     }
@@ -2604,7 +2490,7 @@ class MainActivity : Activity() {
     private fun sendJdy31BaudCommand(rate: Int) {
         val code = jdy31BaudCode(rate)
             ?: throw IOException("JDY-31 模块 UART 仅支持 9600/19200/38400/57600/115200；目标 $rate 不可用（USB/CH340 直连可支持更高波特率）")
-        sendLine("AT+BAUD$code")
+        sendLine("AT+BAUD$code", raw = true)
         appendLog("已向 JDY-31 发送 AT+BAUD$code（模块 UART 目标 $rate）")
         Thread.sleep(120L)
     }
@@ -2615,7 +2501,7 @@ class MainActivity : Activity() {
      * answer (e.g. it is forwarding AT to the MCU in transparent mode).
      */
     private fun queryJdy31Baud(): Int? {
-        sendLine("AT+BAUD")
+        sendLine("AT+BAUD", raw = true)
         appendLog("已向 JDY-31 发送 AT+BAUD 查询")
         val deadline = SystemClock.elapsedRealtime() + 800L
         while (SystemClock.elapsedRealtime() < deadline) {
@@ -2763,7 +2649,7 @@ class MainActivity : Activity() {
             val retryIntervalMs = preferences().getInt("hello_retry_interval_ms", 180).coerceIn(50, 5000)
             for (attempt in 0 until retryCount) {
                 try {
-                    sendAndWait("HELLO", 900, ignoreUnknownCommand = true) { it == C8Protocol.HELLO }
+                    sendAndWait("HELLO", 900, ignoreUnknownCommand = true) { C8Protocol.isHello(it) }
                     handshake = true
                     break
                 } catch (error: Exception) {
@@ -2852,7 +2738,7 @@ class MainActivity : Activity() {
         responseLines.offer(line)
         appendLog("RX  $line")
         when {
-            line.startsWith("HELLO,C8T6_VVVF,READY") -> helloReady = true
+            C8Protocol.isHello(line) -> helloReady = true
             line.startsWith("BAUD,") -> line.split(',').getOrNull(1)?.toIntOrNull()?.takeIf { it in C8Protocol.BAUD_RATES }?.let { rate ->
                 preferences().edit().putInt("baud", rate).apply()
                 mainHandler.post { baudSpinner.setSelection(C8Protocol.BAUD_RATES.indexOf(rate).coerceAtLeast(0)) }
@@ -2982,16 +2868,18 @@ class MainActivity : Activity() {
         return if (invK <= 0.0) Double.NaN else 1.0 / invK - 273.15
     }
 
-    private fun sendLine(command: String) {
+    private fun sendLine(command: String, raw: Boolean = false) {
         if (!connected) throw IOException("串口未连接")
-        val bytes = (command + "\r\n").toByteArray(StandardCharsets.US_ASCII)
+        val textBytes = (command + "\r\n").toByteArray(StandardCharsets.US_ASCII)
+        val frameBytes = if (raw) textBytes else C8Protocol.vescTerminalFrame(command)
         synchronized(writeLock) {
             val out = bridgeOutput
             val bt = socket
             when {
-                out != null -> { out.write(bytes); out.flush() }
-                bt != null -> { bt.outputStream.write(bytes); bt.outputStream.flush() }
-                else -> (usbPort ?: throw IOException("串口/桥接均未连接")).write(bytes, 1500)
+                // PC 桥接（HostBridge）使用文本行协议，由 PC 侧包成 VESC 终端帧。
+                out != null -> { out.write(textBytes); out.flush() }
+                bt != null -> { bt.outputStream.write(frameBytes); bt.outputStream.flush() }
+                else -> (usbPort ?: throw IOException("串口/桥接均未连接")).write(frameBytes, 1500)
             }
         }
         appendLog("TX  $command")
@@ -3163,7 +3051,7 @@ class MainActivity : Activity() {
             val f = reply.split(',')
             require(f.size == 8) { "波形采集启动应答字段错误：$reply" }
             val mode = f[4].uppercase(Locale.US)
-            require(mode in setOf("NONE", "EVENT", "PWM", "DTC")) { "未知波形数据模式：$mode" }
+            require(mode in setOf("NONE", "EVENT", "PWM")) { "未知波形数据模式：$mode" }
             val coreHz = f[5].toDoubleOrNull() ?: 72_000_000.0
             val tickCycles = f[6].toIntOrNull() ?: 1
             val capturedFrequency = (f[7].toDoubleOrNull() ?: (currentFrequencyHz * C8Protocol.SCALE_FREQ)) /

@@ -55,6 +55,15 @@
             "problemMatcher": []
         },
         {
+            "label": "C8T6: 复位运行 MCU（调试后恢复）",
+            "type": "shell",
+            "command": "python Bootloader/flash_all.py --reset-run",
+            "options": {
+                "cwd": "${workspaceFolder}"
+            },
+            "problemMatcher": []
+        },
+        {
             "label": "C8T6: 一体化烧录（固件 + 开关角表）",
             "type": "shell",
             "command": "python PC/flash_manager.py --tables L2Chm9Alt1,L2Chm7Alt1,L2Chm5Alt1,L2Chm3Alt1",

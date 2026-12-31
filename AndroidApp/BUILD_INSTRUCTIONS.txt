@@ -38,7 +38,8 @@ Android 客户端和 PC 上位机共用 STM32 固件 UART 文本协议、PARAM �
 4. 调制策略
    - 加速策略 A、减速策略 D；支持两组相同或分别配置。
    - 可增删频段并编辑频率起点/终点。
-   - 支持 ASYNC、SYNC、CHM、SQUARE、CASCADE 模式。
+   - 支持 ASYNC、SYNC、CHM、DTC、SQUARE、CASCADE 模式。
+   - DTC 频段编辑 HTML 暴露的 DSC 核心 5 列 DTCFG：滞环模型（宽/紧）、磁链状态数（18/6）、目标开关频率、满调制基频、抖动强度；磁链边界预览与固件 dsc_entry() 入口分区同构。
    - 异步策略支持固定/变化载波、参考波形、固定/自动调制比曲线、调制比限幅与补偿、随机载波和 HFI 参数。
    - 同步策略支持同步载波比和参考波形。
    - 开关角策略 ID/名称/开关角数量/多项式段数由 poly_model.c/.h 与固件目录动态解析，不固定四个模型。
@@ -135,6 +136,6 @@ Debug APK 用于功能验证。要正式分发，使用 Build → Generate Signe
 
 八、当前构建状态和验证边界
 --------------------------
-本源码包包含完整 Android Studio 工程。2026-11-05 的交付环境已具备 JDK 17、Gradle 8.11.1、Android SDK 35（build-tools 35.0.1），并已通过 :app:testDebugUnitTest 与 :app:assembleDebug 生成 app-debug.apk；33 个 JVM 用例全部通过，0 失败。
-已完成的本地检查：Kotlin 编译、JVM 单元测试（协议 / 策略 / 电压换算 / 磁链几何 / 波形断口与保屏 / CSV 格式）、APK 打包。尚未完成的是实机联调：蓝牙 SPP（JDY-31 / HC-05）、CH340 USB-OTG、目标 STM32 固件，以及长时间采集下的屏幕性能与链路丢帧率测试。安装 APK 后请重点观察「波形」页状态行的丢帧 / 断口 / CRC 错误计数。
+本源码包包含完整 Android Studio 工程。2026-12-31 的交付环境已具备 JDK 17、Android SDK 35（build-tools 35.0.1），并已通过 :app:testDebugUnitTest 与 :app:assembleDebug 生成 app-debug.apk；16 个 JVM 用例全部通过（C8ProtocolVoltageTest 6 + StrategyModelsTest 10），0 失败。
+已完成的本地检查：Kotlin 编译、JVM 单元测试（协议 / 策略 / 5 列 DTCFG 编解码与范围校验 / 电压换算 / DSC 18-6 态边界几何）、APK 打包。尚未完成的是实机联调：蓝牙 SPP（JDY-31 / HC-05）、CH340 USB-OTG、目标 STM32 固件，以及长时间采集下的屏幕性能与链路丢帧率测试。安装 APK 后请重点观察「波形」页状态行的丢帧 / 断口 / CRC 错误计数。
 固件侧另有本次配套修复（Core/Src/wave_capture.c：环形缓冲满时不再吞掉真实边沿），需用 STM32 工具链重新编译并烧录后才生效；仅更新 APK 也可消除假长脉冲并把真实采样缺口显式标出。

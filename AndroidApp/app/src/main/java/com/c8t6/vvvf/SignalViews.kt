@@ -451,7 +451,7 @@ class ScopeAcquisition {
             return
         }
 
-        val packetMode = when (packet.type) { 1 -> 2; 2 -> 1; 3 -> 3; else -> 0 }
+        val packetMode = when (packet.type) { 1 -> 2; 2 -> 1; else -> 0 }
         if (packetMode == 0) return
         if (streamModeCode != 0 && streamModeCode != packetMode && trace.size > 1) clearCapture(false)
         streamModeCode = packetMode
@@ -468,7 +468,6 @@ class ScopeAcquisition {
         when (packet.type) {
             1 -> processPwm(packet)
             2 -> processEvents(packet)
-            3 -> processDtcCompact(packet)
         }
 
         val windowS = max(0.001, windowMs / 1000.0)
@@ -633,38 +632,6 @@ class ScopeAcquisition {
         }
     }
 
-    /** 解析 type-3 DTC 压缩门极事件帧。 */
-    private fun processDtcCompact(packet: C8Protocol.WavePacket) {
-        var offset = 0
-        repeat(packet.count) {
-            val header = packet.payload[offset].toInt() and 0xFF
-            offset++
-            val deltaCode = (header ushr 3) and 0x1F
-            val state = header and 0x07
-            val deltaTicks8 = if (deltaCode == 31) {
-                val value = (packet.payload[offset].toInt() and 0xFF) or
-                    ((packet.payload[offset + 1].toInt() and 0xFF) shl 8)
-                offset += 2
-                value
-            } else deltaCode
-            absTime += deltaTicks8 * 8e-6
-            val dtUs = deltaTicks8 * 8.0
-            val newLevel = ((state and 1) - ((state ushr 1) and 1)).toDouble()
-            addLevel(absTime, newLevel)
-            if (prevEdgeState != null && dtUs > 0.0) {
-                val (fva, fvb) = fluxVoltageVector(prevEdgeState!!)
-                fluxAlpha += fva * dtUs / 2500.0
-                fluxBeta += fvb * dtUs / 2500.0
-                if (prevEdgeT != null) fluxTraj.addLast(FluxSample(absTime, fluxAlpha, fluxBeta))
-            }
-            prevEdgeT = absTime
-            prevEdgeState = state
-            exportRows.addLast(ScopeExportRow(
-                "DTC", absTime - origin, 0, 0, 0, 0, 0, state, streamModeCode
-            ))
-        }
-    }
-
     @Synchronized
     fun snapshot(): ScopeSnapshot {
         val streamNow = max(0.0, absTime - origin)
@@ -680,7 +647,7 @@ class ScopeAcquisition {
             when (streamModeCode) {
                 1 -> "实际 U/V 引脚事件"
                 2 -> "逐载波 PWM 状态重建"
-                3 -> "DTC 压缩门极事件（type-3 记录）"
+                3 -> "三相电流"
                 else -> "无输出 / 0 电平"
             },
             active, windowMs, expectedFundamentalHz,

@@ -26,11 +26,19 @@ extern "C" {
 
 /* Exported constants --------------------------------------------------------*/
 
-/* 调制策略固化：单槽存储于固件末端起的策略区，CRC 校验，
-   位置与校验值记录在 meta 页，上电自动加载已保存策略。 */
-#define MODFLASH_MAGIC          0x56444F4DUL  /* 'M', 'O', 'D', 'V' */
-#define MODFLASH_VERSION        1U
-#define MODFLASH_HEADER_SIZE    32U
+/* 调制策略固化：单槽存储于固件末端起的策略区，
+   位置与字节数记录在 meta 页，上电自动加载已保存策略。
+   镜像头不含魔数、版本号与校验字段，有效性仅由头部结构约束判定。 */
+#define MODFLASH_HEADER_SIZE    16U
+
+/* 表丢失上报条目：策略镜像加载期间，引用了已删除开关角表的
+   分段被降级为 ASYNC 固定 1000 Hz，按位置与表名记录供上位机提示。 */
+typedef struct {
+    uint8_t deceleration;   /* 0 = 加速组，1 = 减速组 */
+    uint8_t tier;           /* 0 = 参数段，1 = 级联子策略 */
+    uint16_t index;         /* 参数段编号，或级联全局序号 */
+    char name[16];          /* 被删除的开关角表名 */
+} ModFlashLostEntry_t;
 
 /* Exported functions prototypes ---------------------------------------------*/
 
@@ -42,8 +50,11 @@ uint32_t ModifiyFlash_ImageSize(void);
    SlotSize 为单个存储槽容量；NeededSize 超过 SlotSize 时禁止固化。 */
 uint32_t ModifiyFlash_NeededSize(void);
 uint32_t ModifiyFlash_SlotSize(void);
-void ModifiyFlash_Info(uint8_t *valid, uint16_t *seq, uint32_t *size, uint32_t *crc32);
+void ModifiyFlash_Info(uint8_t *valid, uint16_t *seq, uint32_t *size);
 bool ModifiyFlash_ReadBytes(uint32_t offset, uint8_t *dst, uint32_t len);
+/* 返回本次加载记录的表丢失降级条目数；entries 非空时指向内部数组。
+   数组在下次 ModifiyFlash_Init 前保持有效。 */
+uint16_t ModifiyFlash_GetLostEntries(const ModFlashLostEntry_t **entries);
 
 #ifdef __cplusplus
 }

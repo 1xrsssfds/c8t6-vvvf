@@ -19,7 +19,7 @@
 #define WAVESTREAM_TYPE_CURRENT     4U
 #define WAVESTREAM_CURRENT_REC_SIZE 8U
 /* EVENT 批量帧：10 字节头尾加每字 2 字节，32 字共 74 字节。
-   DTC 相位服务在 44.1 kHz 控制拍入队，仅在边沿或每电周期标记时产生字。 */
+   DTC 相位服务在 20 kHz 控制拍入队，仅在边沿或每电周期标记时产生字。 */
 #define WAVESTREAM_EVENT_BATCH      32U
 
 static uint16_t UART_WaveStreamCRC16(const uint8_t *data, size_t length)
@@ -206,9 +206,12 @@ void UART_WaveStream_UpdateMode(void)
    故该分支不以定时器运行为条件。 */
     if (DTC_IsRunning()) {
         /* DTC 使用原生 EVENT 字与 Q32 相角标记；PhaseService 由 TIM3_IRQHandler
-         * 在每个 44.1 kHz 控制拍调用（波形采集只入队，发送留在前台）。 */
+         * 在每个 20 kHz 控制拍调用（波形采集只入队，发送留在前台）。
+         * 开关状态取 DSC 决策的逻辑上桥状态，COM 锁存与死区会使 GPIOA->IDR
+         * 读回滞后于控制拍，不得作为 DTC 的事件源。 */
         mode = WAVE_CAPTURE_SWITCHANGLE_PHASE;
         phase_q32 = DTC_GetPhaseQ32();
+        state_mask = DTC_GetSwitchState();
         align_uv = false;
         WaveCapture_SetMarkerEnabled(true);
     } else if (SwitchAngle_IsRunning()) {

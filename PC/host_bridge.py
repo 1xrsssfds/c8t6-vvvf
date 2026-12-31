@@ -162,7 +162,8 @@ class HostBridge:
             server.listen(4)
             server.settimeout(0.5)
         except OSError as exc:
-            self.app.log(f"[WARN] 第二上位机桥接端口 {self.port} 启动失败：{exc}")
+            self.app.log(f"[WARN] 第二上位机桥接端口 {self.port} 启动失败：{exc}"
+                         "（本机可能已有另一个上位机实例占用该端口）")
             return False
         self._server = server
         self._stop.clear()

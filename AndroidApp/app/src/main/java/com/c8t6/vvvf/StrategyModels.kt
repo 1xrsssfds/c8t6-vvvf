@@ -19,8 +19,6 @@ const val MODULATION_RATIO_WIRE_MAX = MODULATION_RATIO_WIRE_MAX_SCALED / 1_000_0
 val THI_SINE_GAIN = 2.0 / sqrt(3.0)
 val THI_TRIANGLE_GAIN = 74099.0 / 32768.0
 val SWITCHANGLE_RATIO_LIMIT = 4.0 / PI
-const val DTC_RATIO_LIMIT = 1.2
-
 fun ratioLimitDefault(mode: String, waveformId: Int = C8Protocol.WAVE_SPWM): Double = when (mode) {
     "ASYNC", "SYNC" -> when (waveformId) {
         C8Protocol.WAVE_THI_SINE -> THI_SINE_GAIN
@@ -28,8 +26,6 @@ fun ratioLimitDefault(mode: String, waveformId: Int = C8Protocol.WAVE_SPWM): Dou
         else -> 1.0
     }
     "CHM", "CASCADE" -> SWITCHANGLE_RATIO_LIMIT
-    "DTC" -> DTC_RATIO_LIMIT
-    "SQUARE" -> 1.0
     else -> 1.0
 }
 
@@ -51,33 +47,9 @@ fun ratioLimitFromWire(raw: Double, mode: String, waveformId: Int = C8Protocol.W
         }
     } else raw
 
-// ----- DTC scheduling and curves -----
+// ----- DTC（DSC 核心）调度常量 -----
 
-const val DTC_CONTROL_HZ = 44_100
-const val DTC_MAX_FUNDAMENTAL_HZ = 400.0
-const val DTC_LOOP_WIDTH_DEFAULT_US = 1.1
-const val DTC_MPOW_X2_DEFAULT = 1.2
-
-/** Firmware shape_q15(t, a): exponent is supplied x1000. */
-fun dtcShapeGain(t: Double, exponent: Double): Double =
-    t.coerceIn(0.0, 1.0).pow(exponent.coerceIn(0.05, 8.0))
-
-/** W(f) = Y1 + (Y2 - Y1) * ((f - fs)/(fe - fs))^exp, in microseconds. */
-fun dtcFrequencyLoopWidthUs(
-    freqHz: Double, segStartHz: Double, segEndHz: Double,
-    y1: Double, y2: Double, exp: Double
-): Double {
-    val t = if (segEndHz > segStartHz)
-        ((freqHz - segStartHz) / (segEndHz - segStartHz)).coerceIn(0.0, 1.0)
-    else 0.0
-    return y1 + (y2 - y1) * dtcShapeGain(t, exp)
-}
-
-/** G(m) = Y1 + (Y2 - Y1) * ((m - X1)/(X2 - X1))^A; final width = W * G. */
-fun dtcRatioGain(m: Double, x1: Double, x2: Double, a: Double, y1: Double, y2: Double): Double {
-    val t = if (x2 > x1) (m - x1) / (x2 - x1) else 0.0
-    return y1 + (y2 - y1) * dtcShapeGain(t, a)
-}
+const val DTC_CONTROL_HZ = 20_000
 
 // ----- Computed switching-angle strategies (CP / EP) -----
 
@@ -116,29 +88,39 @@ fun bankIdFromWireName(name: String, banks: List<ChmBank>): Int? {
     return banks.firstOrNull { it.name.equals(text, ignoreCase = true) }?.id
 }
 
-// ----- DTC 磁链轨迹：对外开放六边形/十八边形/圆形，内核保留 12c+6 通用构造 -----
+// ----- DTC（DSC 核心）参数：滞环模型、磁链状态数与线协议取值范围 -----
 
-const val DTC_EDGES_AUTO = 0
-const val DTC_EDGES_CIRCLE = 1          // 圆形轨迹的线协议边数编码
-val DTC_EDGES_CHOICES = listOf(6, 18, DTC_EDGES_CIRCLE)
-val DTC_GEOMETRY_MODE_LABELS = listOf("固定边数")
+const val DTC_MODEL_WIDE = 0
+const val DTC_MODEL_TIGHT = 1
+val DTC_MODEL_LABELS = listOf("宽滞环", "紧滞环")
+const val DTC_EDGES_18 = 18
+const val DTC_EDGES_6 = 6
+val DTC_EDGES_CHOICES = listOf(DTC_EDGES_18, DTC_EDGES_6)
+/** 目标开关频率（Hz）：0.1～5000.0，线协议按 0.1 Hz 标度整数下发。 */
+const val DTC_BAND_HZ_MIN = 0.1
+const val DTC_BAND_HZ_MAX = 5000.0
+const val DTC_BAND_HZ_X10_MIN = 1
+const val DTC_BAND_HZ_X10_MAX = 50000
+/** DTC 调制比模式：0=V/f 自动（固定 68 Hz 基频），1=经典调制比（用本段调制比参数）。 */
+const val DTC_CLASSIC_MOD_AUTO = 0
+const val DTC_CLASSIC_MOD_CLASSIC = 1
+val DTC_CLASSIC_MOD_LABELS = listOf("V/f 自动", "经典调制比")
+const val DTC_JITTER_MIN = 0.0
+const val DTC_JITTER_MAX = 1.6
 
-fun dtcEdgesValid(edges: Int): Boolean =
-    edges == DTC_EDGES_CIRCLE || edges == 6 || edges == 18
+/** 调制比模式索引转界面标签；未知值退回 V/f 自动。 */
+fun dtcClassicModLabel(mode: Int): String =
+    DTC_CLASSIC_MOD_LABELS.getOrNull(mode) ?: DTC_CLASSIC_MOD_LABELS[0]
 
-fun dtcEdgesText(edges: Int): String = if (edges == DTC_EDGES_CIRCLE) "圆" else edges.toString()
+/** 滞环模型索引转界面标签；未知值退回宽滞环。 */
+fun dtcModelLabel(model: Int): String = DTC_MODEL_LABELS.getOrNull(model) ?: DTC_MODEL_LABELS[0]
 
-fun dtcEdgesFromText(text: String?): Int = when (text?.trim()) {
-    "6" -> 6
-    "圆", "圆形", DTC_EDGES_CIRCLE.toString() -> DTC_EDGES_CIRCLE
-    else -> 18
-}
+/** DSC 磁链状态数只允许 18（内折十八边形）与 6（正六边形）。 */
+fun dtcEdgesValid(edges: Int): Boolean = edges == DTC_EDGES_18 || edges == DTC_EDGES_6
 
-// DTCGEONORM 第 4 字段：shape = edges * 2 + (1/f 钳位 ? 1 : 0)
-fun dtcShapeEncode(edges: Int, ratioLimit1F: Boolean): Int =
-    edges * 2 + if (ratioLimit1F) 1 else 0
+fun dtcEdgesText(edges: Int): String = if (dtcEdgesValid(edges)) edges.toString() else DTC_EDGES_18.toString()
 
-fun dtcShapeDecode(shape: Int): Pair<Int, Boolean> = (shape shr 1) to (shape and 1 != 0)
+fun dtcEdgesFromText(text: String?): Int = if (text?.trim() == "6") DTC_EDGES_6 else DTC_EDGES_18
 
 /** 线协议模式令牌归一化：SWAngle 与 CHM 表示同一调制模式。 */
 fun normalizeModeToken(token: String): String = if (token == "SWAngle") "CHM" else token
@@ -295,33 +277,12 @@ data class StrategySegment(
     var bankId: Int = 65535,
     val cascadeTiers: MutableList<CascadeTier> = mutableListOf(),
 
-    var dtcLoopWidthSource: String = "FIXED_LOOP_WIDTH_MICROSECONDS",
-    var dtcLoopWidthMicroseconds: Double = DTC_LOOP_WIDTH_DEFAULT_US,
-    var dtcLoopWidthSmoothingEnabled: Boolean = false,
-    var dtcLoopWidthLowPassEnabled: Boolean = true,
-    var dtcLoopWidthSampleHoldEnabled: Boolean = true,
-    var dtcLoopWidthVariableDelayEnabled: Boolean = false,
-    var dtcLoopWidthDelayMode: String = "MODULATION",
-    var dtcLoopWidthDelaySeconds: Double = 0.1,
-    var dtcLoopWidthLowPassSeconds: Double = 0.3,
-    var dtcLoopWidthUpdatesPerSecond: Int = 4,
-    var dtcGeometryMode: Int = 0,
-    var useDtcLoopWidthCurve: Boolean = false,
-    var dtcLoopWidthCurveY1: Double = 1.1,
-    var dtcLoopWidthCurveY2: Double = 1.1,
-    var dtcLoopWidthCurveExponent: Double = 1.0,
-    var useDTCLoopWidthMPow: Boolean = false,
-    var dtcLoopWidthMPowA: Double = 1.0,
-    var dtcLoopWidthMPowX1: Double = 0.0,
-    var dtcLoopWidthMPowX2: Double = DTC_MPOW_X2_DEFAULT,
-    var dtcLoopWidthMPowY1: Double = 1.0,
-    var dtcLoopWidthMPowY2: Double = 1.0,
-    var dtcPrewarmEnabled: Boolean = false,
-    var dtcFoldAngleDeg: Double = 10.0,
-    var dtcFluxRadiusNorm: Double = 1.0,
-    var dtcEdges: Int = 18,
-    var dtcRatioLimit1F: Boolean = false,
-    var dtcFluxTrackLimit: Int = 633300,
+    // DSC 核心的 5 个 DTCFG 参数（与 HTML / 固件 DTCConfig_t 一一对应）。
+    var dtcModel: Int = DTC_MODEL_WIDE,
+    var dtcEdges: Int = DTC_EDGES_18,
+    var dtcBandHz: Double = 500.0,
+    var dtcClassicMod: Int = DTC_CLASSIC_MOD_AUTO,
+    var dtcJitter: Double = 1.0,
 
     var chmBankFamily: String = BANK_FAMILY_LOOKUP,
     var chmEpEdgeDeg: Int = 12,
@@ -387,9 +348,6 @@ data class StrategySegment(
         require(frequencyStartHz >= 0.0 && frequencyEndHz > frequencyStartHz && frequencyEndHz <= 20_000.0) {
             "频段 ${index + 1} 必须满足 0 ≤ 起点 < 终点 ≤ 20000 Hz"
         }
-        require(mode != "DTC" || frequencyEndHz <= DTC_MAX_FUNDAMENTAL_HZ) {
-            "DTC 控制周期为 44.1 kHz，18 边几何可支撑到约 408 Hz，上限取 ${DTC_MAX_FUNDAMENTAL_HZ.toInt()} Hz"
-        }
         val fields = mutableListOf(
             tag, index.toString(), mode,
             scale(frequencyStartHz, 10, "频段起点").toString(),
@@ -437,13 +395,9 @@ data class StrategySegment(
                 }
             }
             "DTC" -> {
-                val requestedRatios = if (ratioMode == "FIXED") listOf(ratioFixed)
-                else listOf(ratioStart, ratioEnd)
-                require(requestedRatios.all { it + compensation in 0.0..2.0 }) {
-                    "DTC 调制比（含补偿）必须在 0～2.0 之间"
-                }
-                fields += ratioFields()
                 fields += dtcFields()
+                // 经典调制比模式附加本段调制比块；V/f 自动模式省略，固件按固定 68 Hz 基频计算。
+                if (dtcClassicMod == DTC_CLASSIC_MOD_CLASSIC) fields += ratioFields()
             }
             "CASCADE" -> {
                 fields += ratioFields()
@@ -474,160 +428,57 @@ data class StrategySegment(
         return fields.joinToString(",")
     }
 
+    /** 序列化为线协议定长 5 列 DTCFG 块；范围与 HTML / PC / 固件一致。 */
     private fun dtcFields(): List<String> {
-        require(dtcLoopWidthSource in listOf("FIXED_LOOP_WIDTH_MICROSECONDS", "MODULATION")) {
-            "DTC 环宽来源无效"
+        require(dtcModel == DTC_MODEL_WIDE || dtcModel == DTC_MODEL_TIGHT) { "DTC 滞环模型无效" }
+        require(dtcEdgesValid(dtcEdges)) { "DTC 磁链状态数只支持 18/6" }
+        val bandX10 = scale(dtcBandHz, 10, "DTC 目标开关频率")
+        require(bandX10 in DTC_BAND_HZ_X10_MIN..DTC_BAND_HZ_X10_MAX) {
+            "DTC 目标开关频率超出允许范围（$DTC_BAND_HZ_MIN～$DTC_BAND_HZ_MAX Hz）"
         }
-        val delayCode = when (dtcLoopWidthDelayMode) {
-            "OFF" -> 0
-            "FREQUENCY" -> 1
-            "MODULATION" -> 2
-            "BOTH" -> 3
-            "FIXED_DELAY" -> if (dtcLoopWidthVariableDelayEnabled) 3 else 0
-            else -> throw IllegalArgumentException("DTC 延迟模式无效")
+        require(dtcClassicMod == DTC_CLASSIC_MOD_AUTO || dtcClassicMod == DTC_CLASSIC_MOD_CLASSIC) {
+            "DTC 调制比模式无效"
         }
-        val width = scale(dtcLoopWidthMicroseconds, 1000, "DTC 环宽微秒")
-        val delay = scale(dtcLoopWidthDelaySeconds, 1000, "DTC 延迟时间")
-        val cy1 = scale(dtcLoopWidthCurveY1, 1000, "DTC 频率曲线 Y1")
-        val cy2 = scale(dtcLoopWidthCurveY2, 1000, "DTC 频率曲线 Y2")
-        val ce = scale(dtcLoopWidthCurveExponent, 1000, "DTC 频率曲线指数")
-        val ma = scale(dtcLoopWidthMPowA, 1000, "DTC 调制比幂指数 A")
-        val mx1 = scale(dtcLoopWidthMPowX1, 1000, "DTC 调制比 X1")
-        val mx2 = scale(dtcLoopWidthMPowX2, 1000, "DTC 调制比 X2")
-        val my1 = scale(dtcLoopWidthMPowY1, 1000, "DTC 输出 Y1")
-        val my2 = scale(dtcLoopWidthMPowY2, 1000, "DTC 输出 Y2")
-        require(width in 1..100_000_000 && delay in 0..600) { "DTC 微秒环宽或延迟时间超出范围" }
-        require(cy1 in 0..10_000_000 && cy2 in 0..10_000_000 && ce in 50..8000) {
-            "DTC 频率曲线参数超出范围"
+        val jitterX1000 = scale(dtcJitter, 1000, "DTC 抖动强度")
+        require(jitterX1000 in (DTC_JITTER_MIN * 1000).toInt()..(DTC_JITTER_MAX * 1000).toInt()) {
+            "DTC 抖动强度超出允许范围（${DTC_JITTER_MIN.toInt()}～${DTC_JITTER_MAX.toInt()}）"
         }
-        require(ma in 50..8000 && mx1 in 0..2000 && mx2 in 1..2000 && mx2 > mx1 &&
-            my1 in 0..10_000_000 && my2 in 0..10_000_000) { "DTC 调制比幂函数参数超出范围" }
-        val foldMilliDeg = scale(dtcFoldAngleDeg, 1000, "DTC 折角 FOLD")
-        val radiusX1000 = scale(dtcFluxRadiusNorm, 1000, "DTC 无量纲轨迹基准半径")
-        require(foldMilliDeg in 1000..20000 && radiusX1000 in 1..4000) {
-            "DTC 几何参数超出范围：FOLD 需为 1～20°，无量纲基准半径需为 0.001～4.000（默认1.000）"
-        }
-        require(dtcEdges == DTC_EDGES_AUTO || dtcEdgesValid(dtcEdges)) {
-            "DTC 轨迹须为 6 / 18 / 圆"
-        }
-        val lowpassMs = scale(dtcLoopWidthLowPassSeconds, 1000, "DTC 环宽低通时间")
-        require(lowpassMs in 0..600) { "DTC 环宽低通时间超出范围（0～0.600 s）" }
-        require(dtcLoopWidthUpdatesPerSecond in 1..100) { "DTC 环宽刷新频率超出范围（1～100 Hz）" }
-        require(dtcGeometryMode in 0..2) { "DTC 几何模式无效" }
-        val variableDelay = if (delayCode != 0) "1" else "0"
-
         return listOf(
             "DTCFG",
-            if (dtcLoopWidthSource == "FIXED_LOOP_WIDTH_MICROSECONDS") "0" else "1",
-            width.toString(),
-            if (dtcLoopWidthSmoothingEnabled) "1" else "0",
-            if (dtcLoopWidthLowPassEnabled) "1" else "0",
-            if (dtcLoopWidthSampleHoldEnabled) "1" else "0",
-            variableDelay, delayCode.toString(), delay.toString(),
-            if (useDtcLoopWidthCurve) "1" else "0",
-            cy1.toString(), cy2.toString(), ce.toString(),
-            if (useDTCLoopWidthMPow) "1" else "0",
-            ma.toString(), mx1.toString(), mx2.toString(), my1.toString(), my2.toString(),
-            if (dtcPrewarmEnabled) "1" else "0"
-        ) + listOf(
-            "DTCGEONORM", foldMilliDeg.toString(), radiusX1000.toString(),
-            dtcShapeEncode(dtcEdges, dtcRatioLimit1F).toString(),
-            dtcFluxTrackLimit.toString(), lowpassMs.toString(),
-            dtcLoopWidthUpdatesPerSecond.toString(), dtcGeometryMode.toString()
+            dtcModel.toString(),
+            dtcEdges.toString(),
+            bandX10.toString(),
+            dtcClassicMod.toString(),
+            jitterX1000.toString()
         )
     }
 
+    /** 解析定长 5 列 DTCFG 块，返回下一个待解析字段下标；无 DTCFG 时原样返回。 */
     private fun parseDtcFields(t: List<String>, position: Int): Int {
         if (position >= t.size || t[position] != "DTCFG") return position
-        require(t.size - position >= 20) { "DTC 参数字段不完整" }
-        val v = t.subList(position + 1, position + 20).map { it.toInt() }
-        require(v[0] in 0..1 && v[2] in 0..1 && v[3] in 0..1 && v[4] in 0..1 && v[5] in 0..1 &&
-            v[6] in 0..3 && v[8] in 0..1 && v[12] in 0..1 && v[18] in 0..1) {
-            "DTC 布尔或枚举字段无效"
+        require(t.size - position >= 6) { "DTC 参数字段不完整" }
+        val v = t.subList(position + 1, position + 6).map { it.toInt() }
+        require((v[0] == DTC_MODEL_WIDE || v[0] == DTC_MODEL_TIGHT) &&
+            dtcEdgesValid(v[1])) { "DTC 枚举字段无效" }
+        var bandX10 = v[2]
+        var classic = v[3]
+        if (classic > 1) {
+            // 旧版固件行：第 4 列为满调制基频×10（48.0～85.0 Hz），第 3 列为整数 Hz；
+            // 按 V/f 自动兼容，频率换算到 0.1 Hz 标度。
+            require(classic in 480..850 && bandX10 in 250..750) { "DTC 参数超出范围" }
+            bandX10 *= 10
+            classic = DTC_CLASSIC_MOD_AUTO
         }
-        require(v[1] in 1..100_000_000 && v[7] in 0..600 &&
-            v[9] in 0..10_000_000 && v[10] in 0..10_000_000 && v[11] in 50..8000 &&
-            v[13] in 50..8000 && v[14] in 0 until v[15] && v[15] in 1..2000 &&
-            v[16] in 0..10_000_000 && v[17] in 0..10_000_000) { "DTC 参数超出范围" }
-        dtcLoopWidthSource = if (v[0] == 0) "FIXED_LOOP_WIDTH_MICROSECONDS" else "MODULATION"
-        dtcLoopWidthMicroseconds = v[1] / 1000.0
-        dtcLoopWidthSmoothingEnabled = v[2] == 1
-        dtcLoopWidthLowPassEnabled = v[3] == 1
-        dtcLoopWidthSampleHoldEnabled = v[4] == 1
-        dtcLoopWidthVariableDelayEnabled = false
-        val delayCode = if (v[5] == 1 && v[6] == 0) 3 else v[6]
-        dtcLoopWidthDelayMode = listOf("OFF", "FREQUENCY", "MODULATION", "BOTH")[delayCode]
-        dtcLoopWidthDelaySeconds = v[7] / 1000.0
-        useDtcLoopWidthCurve = v[8] == 1
-        dtcLoopWidthCurveY1 = v[9] / 1000.0
-        dtcLoopWidthCurveY2 = v[10] / 1000.0
-        dtcLoopWidthCurveExponent = v[11] / 1000.0
-        useDTCLoopWidthMPow = v[12] == 1
-        dtcLoopWidthMPowA = v[13] / 1000.0
-        dtcLoopWidthMPowX1 = v[14] / 1000.0
-        dtcLoopWidthMPowX2 = v[15] / 1000.0
-        dtcLoopWidthMPowY1 = v[16] / 1000.0
-        dtcLoopWidthMPowY2 = v[17] / 1000.0
-        dtcPrewarmEnabled = v[18] == 1
-        var next = position + 20
-
-        dtcFluxTrackLimit = 633300
-        dtcLoopWidthLowPassSeconds = 0.3
-        dtcLoopWidthUpdatesPerSecond = 4
-        dtcGeometryMode = 0
-        if (next < t.size && t[next] in listOf("DTCGEONORM", "DTCGEO")) {
-            require(t.size - next >= 3) { "DTC 几何参数字段不完整" }
-            val legacyGeometry = t[next] == "DTCGEO"
-            val geometry = t.subList(next + 1, next + 3).map { it.toInt() }
-            val radiusNormX1000 = if (legacyGeometry) {
-                require(geometry[1] in 1..3000) { "DTCGEO 几何半径超出范围" }
-                (geometry[1] * 1000 + 400) / 800
-            } else geometry[1]
-            require(geometry[0] in 1000..20000 && radiusNormX1000 in 1..4000) {
-                "DTC 几何参数超出范围"
-            }
-            dtcFoldAngleDeg = geometry[0] / 1000.0
-            dtcFluxRadiusNorm = radiusNormX1000 / 1000.0
-            next += 3
-
-            var edges = 18
-            var ratioLimit1F = false
-            if (next < t.size && t[next].isNotEmpty() && t[next].all { it in '0'..'9' }) {
-                val decoded = dtcShapeDecode(t[next].toInt())
-                edges = decoded.first
-                ratioLimit1F = decoded.second
-                next++
-            }
-            dtcEdges = if (dtcEdgesValid(edges)) edges else 18
-            dtcRatioLimit1F = ratioLimit1F
-
-            if (next < t.size && t[next].isNotEmpty() && t[next].all { it in '0'..'9' }) {
-                val fluxLimit = t[next].toIntOrNull()
-                if (fluxLimit != null && fluxLimit in 1..100_000_000) {
-                    dtcFluxTrackLimit = fluxLimit
-                    next++
-                }
-            }
-            fun numericAt(p: Int): Int? =
-                if (p < t.size && t[p].isNotEmpty() && t[p].all { it in '0'..'9' }) t[p].toIntOrNull()
-                else null
-            val tail = arrayOf<(Int) -> Boolean>(
-                { x -> if (x in 0..600) { dtcLoopWidthLowPassSeconds = x / 1000.0; true } else false },
-                { x -> if (x in 1..100) { dtcLoopWidthUpdatesPerSecond = x; true } else false },
-                { x -> if (x in 0..2) { dtcGeometryMode = x; true } else false }
-            )
-            for (accept in tail) {
-                val value = numericAt(next) ?: break
-                if (!accept(value)) break
-                next++
-            }
-        } else {
-            dtcFoldAngleDeg = 10.0
-            dtcFluxRadiusNorm = 1.0
-            dtcEdges = 18
-            dtcRatioLimit1F = false
+        require(bandX10 in DTC_BAND_HZ_X10_MIN..DTC_BAND_HZ_X10_MAX &&
+            v[4] in (DTC_JITTER_MIN * 1000).toInt()..(DTC_JITTER_MAX * 1000).toInt()) {
+            "DTC 参数超出范围"
         }
-        return next
+        dtcModel = v[0]
+        dtcEdges = v[1]
+        dtcBandHz = bandX10 / 10.0
+        dtcClassicMod = classic
+        dtcJitter = v[4] / 1000.0
+        return position + 6
     }
 
     private fun ratioFields(): List<String> {
@@ -756,7 +607,12 @@ data class StrategySegment(
                     } else segment.chmEpEdgeDeg = 12
                     segment.chmBankFamily = bankFamilyOf(segment.bankId)
                 }
-                "DTC" -> { parseRatio(); p = segment.parseDtcFields(t, p) }
+                "DTC" -> {
+                    p = segment.parseDtcFields(t, p)
+                    // 经典调制比模式的行在 DTCFG 后带调制比块；V/f 自动模式没有该块。
+                    if (p < t.size && (t[p] == "FIXED" || t[p] == "AUTO") &&
+                        segment.dtcClassicMod == DTC_CLASSIC_MOD_CLASSIC) parseRatio()
+                }
                 "CASCADE" -> parseRatio()
                 "SQUARE" -> {
                     segment.squareChopFields = mutableListOf()

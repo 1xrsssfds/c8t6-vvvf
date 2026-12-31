@@ -21,7 +21,6 @@ import math
 import collections
 import sys
 from pathlib import Path
-from dtc_advanced_panel import DTCAdvancedPanel, DTC_ADV_SPECS
 
 # 使同级模块可导入，与进程工作目录无关；覆盖脚本直启、IDE 与工程根目录入 sys.path 的启动方式。
 _PC_DIR = str(Path(__file__).resolve().parent)
@@ -96,7 +95,7 @@ try:
         computed_bank_name, DYNAMIC_BANK_BASE, CSV_DISPLAY_TO_NAME,
         COMPUTED_BANK_NAMES, COMPUTED_BANK_BASE,
         csv_name_from_pseudo_id, is_csv_pseudo_id, set_csv_bank_catalog,
-        set_flash_table_catalog, set_dynamic_bank_base,
+        set_flash_table_catalog, set_dynamic_bank_base, strip_pending_tag,
         swa_angles_per_quadrant, swa_equivalent_switching_hz,
         encode_parameter_segment_command, scaled, unscale,
         carrier_frequency_for_strategy, carrier_frequency_from_parameter,
@@ -137,7 +136,7 @@ except ImportError:
         computed_bank_name, DYNAMIC_BANK_BASE, CSV_DISPLAY_TO_NAME,
         COMPUTED_BANK_NAMES, COMPUTED_BANK_BASE,
         csv_name_from_pseudo_id, is_csv_pseudo_id, set_csv_bank_catalog,
-        set_flash_table_catalog, set_dynamic_bank_base,
+        set_flash_table_catalog, set_dynamic_bank_base, strip_pending_tag,
         swa_angles_per_quadrant, swa_equivalent_switching_hz,
         encode_parameter_segment_command, scaled, unscale,
         carrier_frequency_for_strategy, carrier_frequency_from_parameter,
@@ -194,6 +193,7 @@ DEFAULT_UI_SETTINGS = {
     "retry_interval_ms": 400,
     "auto_reconnect": True,
     "port_autoscan": True,
+    "enter_bootloader_on_connect": False,
     "current_window_ms": 2000,
     "current_telemetry_ms": 1,
     "current_auto_range": True,
@@ -382,6 +382,14 @@ class UpperComputer(tk.Tk):
         self.port_autoscan_var = tk.BooleanVar(value=bool(ui.get("port_autoscan", True)))
         self._port_autoscan_enabled = bool(self.port_autoscan_var.get())
         self.port_autoscan_var.trace_add("write", self._on_port_autoscan_changed)
+        # 连接即进入 bootloader：连接前勾选后，上位机持续发送进入请求，
+        # 即使固件处于死循环或关闭串口/中断也能在复位窗口被 bootloader 捕获。
+        self.enter_bootloader_var = tk.BooleanVar(
+            value=bool(ui.get("enter_bootloader_on_connect", False)))
+        self._enter_bootloader_requested = bool(self.enter_bootloader_var.get())
+        self.enter_bootloader_var.trace_add("write", self._on_enter_bootloader_changed)
+        self._bootloader_entry_waiting = False
+        self._skip_bootloader_entry = False
         self._port_watch_after_id = None
         self._port_watch_known = set()
         self._port_watch_primed = False
@@ -417,8 +425,7 @@ class UpperComputer(tk.Tk):
         self.notebook.pack(fill="both", expand=True, padx=3, pady=2)
         # 切到请求高度更大的标签（如「固件与开关角表」）时重新计算画布尺寸，
         # 否则表格与进度条沿用上一个标签的高度，表现为该区域一大片空白。
-        self.notebook.bind("<<NotebookTabChanged>>",
-                           lambda _event: self._fit_content_to_viewport())
+        self.notebook.bind("<<NotebookTabChanged>>", self._on_main_tab_changed)
         self.strategy_page = ttk.Frame(self.notebook, padding=4)
         self.notebook.add(self.strategy_page, text="加减速分段策略")
         self.strategy_split = ttk.Notebook(self.strategy_page)
@@ -457,11 +464,6 @@ class UpperComputer(tk.Tk):
         self.curves = StrategyPlotFrame(self.notebook, self)
         self.notebook.add(self.curves, text="策略曲线")
         try:
-            self.dtc_adv_page = DTCAdvancedPanel(self.notebook, self)
-            self.notebook.add(self.dtc_adv_page, text="DTC 高级参数")
-        except Exception as exc:  # 面板加载失败不应拖垮主窗口
-            self.log(f"DTC 高级参数面板加载失败：{exc}")
-        try:
             self.flash_tab = FlashManagerTab(self.notebook, self)
             self.notebook.add(self.flash_tab, text="固件与开关角表")
         except Exception as exc:
@@ -498,6 +500,12 @@ class UpperComputer(tk.Tk):
         # 守卫齐备（烧录/手动断开/存活循环/端口为空时直接返回），重复触发无副作用。
         if self._link_dead or (self.ser is None or not getattr(self.ser, "is_open", False)):
             self._request_reconnect()
+
+    def _on_enter_bootloader_changed(self, *_args):
+        try:
+            self._enter_bootloader_requested = bool(self.enter_bootloader_var.get())
+        except (tk.TclError, RuntimeError):
+            pass
 
     def _on_port_autoscan_changed(self, *_args):
         try:
@@ -570,6 +578,22 @@ class UpperComputer(tk.Tk):
                                         width=max(vw, req_w),
                                         height=max(vh, req_h))
         self._main_canvas.configure(scrollregion=self._main_canvas.bbox("all"))
+
+    def _on_main_tab_changed(self, _event):
+        """切到「固件与开关角表」页时刷新开关角表目录的占用列。"""
+        self._fit_content_to_viewport()
+        tab = getattr(self, "flash_tab", None)
+        if tab is None or not hasattr(tab, "_refresh_usage_column"):
+            return
+        try:
+            if str(self.notebook.select()) != str(tab):
+                return
+        except tk.TclError:
+            return
+        try:
+            tab._refresh_usage_column()
+        except Exception:
+            pass
 
     def _on_main_mousewheel(self, event):
         """滚轮滚动主窗口；指针在自带滚动/选择的控件上时不联动主界面。"""
@@ -674,6 +698,10 @@ class UpperComputer(tk.Tk):
         self.scan_button.grid(row=1, column=8, columnspan=2, padx=(8, 2), pady=1, sticky="w")
         ttk.Checkbutton(frame, text="插上新串口自动连接", variable=self.port_autoscan_var,
                         command=self._save_ui_settings).grid(row=1, column=10, columnspan=3,
+                                                             padx=2, pady=1, sticky="w")
+        ttk.Checkbutton(frame, text="连接即进入 bootloader（固件无响应时请复位设备）",
+                        variable=self.enter_bootloader_var,
+                        command=self._save_ui_settings).grid(row=1, column=13, columnspan=3,
                                                              padx=2, pady=1, sticky="w")
 
         run_frame = ttk.LabelFrame(self._content, text="运行", padding=3)
@@ -813,6 +841,10 @@ class UpperComputer(tk.Tk):
             settings["baud"] = str(baud_value)
         settings["auto_retry"] = bool(self.auto_retry_var.get())
         settings["auto_reconnect"] = bool(self.auto_reconnect_var.get())
+        try:
+            settings["enter_bootloader_on_connect"] = bool(self.enter_bootloader_var.get())
+        except (AttributeError, tk.TclError):
+            settings["enter_bootloader_on_connect"] = False
         try:
             settings["retry_count"] = max(1, min(20, int(float(self.retry_count_var.get()))))
         except (AttributeError, ValueError, TypeError, tk.TclError):
@@ -2476,7 +2508,8 @@ class UpperComputer(tk.Tk):
         if len(fields) != 8 or fields[:4] != ["OK", "CAPTURE", "STREAM", "START"]:
             raise RuntimeError(response or "CAPTURE,STREAM,START 应答超时")
         mode_name = fields[4].upper()
-        mode_code = {"NONE": 0, "EVENT": 1, "PWM": 2, "DTC": 3}.get(mode_name)
+        # CAPTURE,STREAM,START 应答只上报 NONE/EVENT/PWM 三种模式名。
+        mode_code = {"NONE": 0, "EVENT": 1, "PWM": 2}.get(mode_name)
         if mode_code is None:
             raise RuntimeError(f"固件返回了未知连续波形模式：{mode_name}")
         self._wave_stream_mode_name = mode_name
@@ -3021,6 +3054,28 @@ class UpperComputer(tk.Tk):
         self._begin_connect(self._scan_connect_worker, probe, announce_failure,
                             preferred, role="scan")
 
+    def _reachable_android_bridge(self):
+        """探测上次配置的安卓反向桥接地址；可达时返回 ``TCP:host:port``。
+
+        仅在后台扫描线程调用。回环地址指向本机（PC 的 VESC 只读桥占用 1349），
+        不当作安卓反向桥接，避免误连到二进制协议端口。
+        """
+        host = str(self._ui_settings.get("android_bridge_host", "") or "").strip()
+        if not host or host.lower() in ("localhost", "127.0.0.1", "::1"):
+            return None
+        now = time.monotonic()
+        if now < getattr(self, "_android_bridge_probe_after", 0.0):
+            return None
+        # 探测会建立并立即关闭 TCP 连接，安卓端会记一次接入/断开日志；
+        # 限制为最多每 3 s 探测一次，避免扫描重试刷屏。
+        self._android_bridge_probe_after = now + 3.0
+        try:
+            probe = socket.create_connection((host, ANDROID_BRIDGE_PORT), timeout=0.35)
+            probe.close()
+        except OSError:
+            return None
+        return f"TCP:{host}:{ANDROID_BRIDGE_PORT}"
+
     def _scan_connect_worker(self, probe, announce_failure, preferred, my_gen):
         """枚举端口并逐个握手，不触碰 Tk。"""
         failures = []
@@ -3038,24 +3093,41 @@ class UpperComputer(tk.Tk):
             self._ui_on_main(self._apply_port_list, ports, preferred or None)
             if not ports:
                 self.log("[WARN] 没有发现可用串口；插上 USB-UART 后会自动重试。")
-                if self._connect_gen == my_gen:
-                    self._ui_on_main(self._on_scan_failed, [], announce_failure)
-                return
-            self.log(f"[INFO] 扫描 {len(ports)} 个串口（{', '.join(ports)}），"
-                     f"候选波特率 {probe}")
-            for port in ports:
-                if self._connect_gen != my_gen:
-                    return
-                self.log(f"[INFO] 正在尝试 {port} …")
-                ok, detail = self._connect_with_retries(
-                    port, bauds=probe, attempts=1, interval=0.0,
-                    quick=True, connect_gen=my_gen,
-                    spp_attempts=1, spp_budget=2.0)
-                if ok:
-                    self._mark_auto_connect_ok()
-                    self._ui_on_main(self._on_scan_ok, port)
-                    return
-                failures.append(f"{port}: {detail}")
+            else:
+                self.log(f"[INFO] 扫描 {len(ports)} 个串口（{', '.join(ports)}），"
+                         f"候选波特率 {probe}")
+                if self._enter_bootloader_requested:
+                    # 进入 bootloader 模式需保持端口持续发送；只守首选端口，避免在
+                    # 其它串口上反复超时导致复位窗口被错过。
+                    chosen = preferred if preferred in ports else ports[0]
+                    ports = [chosen]
+                for port in ports:
+                    if self._connect_gen != my_gen:
+                        return
+                    self.log(f"[INFO] 正在尝试 {port} …")
+                    ok, detail = self._connect_with_retries(
+                        port, bauds=probe, attempts=1, interval=0.0,
+                        quick=True, connect_gen=my_gen,
+                        spp_attempts=1, spp_budget=2.0)
+                    if ok:
+                        self._mark_auto_connect_ok()
+                        self._ui_on_main(self._on_scan_ok, port)
+                        return
+                    failures.append(f"{port}: {detail}")
+            # 手机持有串口时 PC 侧可能没有可用串口：探测已保存的安卓反向桥接，
+            # 使 PC 后启动也能自动接入正在运行的安卓上位机。
+            if not self._enter_bootloader_requested and self._connect_gen == my_gen:
+                bridge_target = self._reachable_android_bridge()
+                if bridge_target:
+                    self.log(f"[INFO] 检测到安卓反向桥接，尝试接入 {bridge_target} …")
+                    ok, detail = self._connect_with_retries(
+                        bridge_target, bauds=probe, attempts=1, interval=0.0,
+                        quick=True, connect_gen=my_gen)
+                    if ok:
+                        self._mark_auto_connect_ok()
+                        self._ui_on_main(self._on_scan_ok, bridge_target)
+                        return
+                    failures.append(f"{bridge_target}: {detail}")
         except _ConnectSuperseded:
             return
         except Exception as exc:
@@ -3369,7 +3441,7 @@ class UpperComputer(tk.Tk):
         return generic_names.get(mode_id, f"未知策略（ID {mode_id}）")
 
     def _dtc_flux_type_label(self) -> str:
-        """从当前 DTC 策略段的边数推导磁链轨迹形状，用于主界面显示。"""
+        """从当前 DTC 策略段的磁链状态数推导轨迹形状，用于主界面显示。"""
         editors = list(getattr(self, "editors", [])) + list(getattr(self, "decel_editors", []))
         for editor in editors:
             try:
@@ -3379,13 +3451,11 @@ class UpperComputer(tk.Tk):
                 edges_text = (editor.dtc_edges.get() or "").strip().upper()
             except (AttributeError, tk.TclError):
                 continue
-            if edges_text in ("圆", "圆形", "CIRCLE"):
-                return "圆形磁链"
             if edges_text == "6":
-                return "六边形磁链"
-            # 其余（18/AUTO/其他高边数/无效值）按十八边形显示。
-            return "十八边形磁链"
-        return "十八边形磁链"
+                return "6 态磁链"
+            # 18 态（内折十八边形）为默认值，其余无效值也按 18 态显示。
+            return "18 态磁链"
+        return "18 态磁链"
 
     def _carrier_display_segment(self, mode_id, waveform, fundamental_hz, carrier_hz,
                                   raw_carrier_param=None, chop_async=0, topology=0):
@@ -3414,6 +3484,40 @@ class UpperComputer(tk.Tk):
             for tier in getattr(editor, "cascade_tiers", []):
                 if hasattr(tier, "bank"):
                     yield tier.bank
+
+    def _table_usage_map(self):
+        """统计各开关角表被调制策略引用的情况：{表名: [引用标签, ...]}。
+
+        扫描加速/减速各段及其级联子策略的 bank 选择，跳过 AUTO 与空值；表名经
+        strip_pending_tag 还原为基础名。仅供开关角表目录"策略引用"列与删除前
+        占用校验做信息展示，不读写也不改动任何策略状态。
+        """
+        usage = {}
+
+        def record(raw, label):
+            base = strip_pending_tag(raw).strip()
+            if not base or base == ALT_BANK_AUTO:
+                return
+            usage.setdefault(base, []).append(label)
+
+        for side, editors in ((0, self.editors), (1, self.decel_editors)):
+            side_name = "加速" if side == 0 else "减速"
+            for i, editor in enumerate(editors):
+                bank = getattr(editor, "bank", None)
+                if bank is not None:
+                    try:
+                        record(bank.get(), f"{side_name}{i + 1}段")
+                    except (tk.TclError, AttributeError):
+                        pass
+                for local, tier in enumerate(getattr(editor, "cascade_tiers", [])):
+                    tier_bank = getattr(tier, "bank", None)
+                    if tier_bank is not None:
+                        try:
+                            record(tier_bank.get(),
+                                   f"{side_name}{i + 1}段·子策略{local + 1}")
+                        except (tk.TclError, AttributeError):
+                            pass
+        return usage
 
     def _sync_csv_bank_catalog(self):
         tab = getattr(self, "flash_tab", None)
@@ -3446,6 +3550,9 @@ class UpperComputer(tk.Tk):
         if tab is not None:
             tab.set_flash_names(names)
         self._sync_csv_bank_catalog()
+        # 动态表名变化后立即刷新策略编辑器候选：不能依赖后续 CATALOG 解析
+        # 或用户点选下拉项触发 refresh_fields()，否则下拉框会停留在旧目录。
+        self._refresh_bank_choices()
         return True
 
     def _fetch_catalog_pages(self, kind: str):
@@ -3521,6 +3628,13 @@ class UpperComputer(tk.Tk):
             return
         self._ui_call_sync(tab.refresh_runtime_layout, layout, tables)
 
+    def _schedule_catalog_refresh_retry(self, delay_ms=1500):
+        """重连初期目录读取失败时延后重试，避免策略下拉框停留在旧表列表。"""
+        try:
+            self.after(delay_ms, self._async_refresh_strategy_catalog)
+        except tk.TclError:
+            pass
+
     def _async_refresh_strategy_catalog(self):
         """在后台线程实时刷新开关角表目录，不阻塞界面。"""
         if not self._require_serial():
@@ -3532,6 +3646,12 @@ class UpperComputer(tk.Tk):
         def _worker():
             try:
                 ok = self._refresh_strategy_catalog()
+                if ok:
+                    # 目录变化后同步刷新占用面板（表项地址与逐表分段）。
+                    try:
+                        self._refresh_flash_layout()
+                    except Exception:
+                        pass
                 self._ui_on_main(lambda: self.log(
                     "[INFO] 已实时读取固件开关角表目录" if ok
                     else "[WARN] 实时读取开关角表目录失败"))
@@ -3707,6 +3827,8 @@ class UpperComputer(tk.Tk):
                         pass
                     self._active_connect_port = port
                     self.live_state_var.set("烧录会话结束，正在重新连接设备……")
+                    # 烧录结束后自动重连应回到 App，不再触发「连接即进入 bootloader」。
+                    self._skip_bootloader_entry = True
                     # CMD_JUMP 后 App 启动需要几十至数百毫秒，留出余量再重连同一端口。
                     try:
                         self.after(300, lambda: self.scan_and_connect(announce_failure=False))
@@ -3854,7 +3976,8 @@ class UpperComputer(tk.Tk):
             detail = ", ".join(name for _bank_id, name, *_ in entries)
             self.log("[INFO] 已从固件策略目录读取开关角策略：" + detail)
             return True
-        except (ValueError, TypeError, IndexError):
+        except (ValueError, TypeError, IndexError) as exc:
+            self.log(f"[WARN] 固件策略目录解析失败：{exc}")
             return False
 
     def _consume_numeric_telemetry(self, line: str):
@@ -4075,7 +4198,7 @@ class UpperComputer(tk.Tk):
                     port, baud, quick=attempt_quick, connect_gen=connect_gen,
                     handshake_budget=attempt_budget)
                 if ok:
-                    if baud != int(BAUD_DEFAULT):
+                    if not self._bootloader_detected and baud != int(BAUD_DEFAULT):
                         self.log(f"[WARN] 本次握手成功于 {baud} baud，不是默认的 {BAUD_DEFAULT}："
                                  f"固件上电固定回到 {BAUD_DEFAULT}，蓝牙模块也须设成同一速率，"
                                  f"否则下次连接会失败")
@@ -4159,37 +4282,58 @@ class UpperComputer(tk.Tk):
         if target == previous:
             self.log(f"[INFO] 当前已经是 {target}")
             return
+        is_spp = self._port_uses_bluetooth_spp(port)
+        # 蓝牙 SPP 链路上 JDY-31 模块的 UART 只支持到 115200（AT+BAUD4..8），
+        # 且连接透传后不再解析 AT 指令；切到 115200 以上只会让模块与 MCU 失配断链。
+        if is_spp and target > 115200:
+            self.log(f"[INFO] 蓝牙 SPP 链路不支持切到 {target}（JDY-31 模块 UART 上限 115200），已保持 {previous}")
+            messagebox.showinfo(
+                "切换波特率",
+                f"当前是蓝牙 SPP 链路（JDY-31 透传）：模块 UART 最高只支持 115200 baud，"
+                f"无法切到 {target}。\n\n请改用 USB-TTL 直连后切换（USB 链路支持到 921600）。",
+                parent=self)
+            if threading.current_thread() is getattr(self, "_main_thread", None):
+                try:
+                    self.baud_var.set(str(previous))
+                except tk.TclError:
+                    pass
+            return
         self.log(f"[INFO] 请求单片机把波特率从 {previous} 切到 {target}")
-        # 先停止尽力型流，否则二进制帧会被拦腰截断。
+        # 先停止尽力型流，否则二进制帧会被拦腰截断。蓝牙 SPP 往返延迟大，
+        # 停流应答超时放宽，减少迟到应答落入下一条命令匹配窗口的机会。
         for stopper in ("CAPTURE,STREAM,STOP", "VOFA,0"):
             try:
-                self.send_one(stopper, timeout=0.4, log_io=False)
+                self.send_one(stopper, timeout=0.8 if is_spp else 0.4, log_io=False)
             except Exception:
                 pass
         try:
-            reply = self.send_one(f"BAUD,{target}", timeout=1.5)
+            reply = self.send_one(f"BAUD,{target}", timeout=4.0 if is_spp else 2.0)
         except Exception as exc:
             self._report_serial_error("切换波特率失败", exc)
             self.log(f"[WARN] 发送 BAUD,{target} 失败：{exc}")
             return
-        if not reply.startswith("OK,BAUD"):
-            reason = reply or "单片机没有应答 BAUD 命令，需要升级到支持 BAUD 指令的固件。"
-            # 空应答可能与读线程检测到硬件拔出同时发生；经同一断连闩锁处理。
-            if not reply:
-                self._report_serial_error("切换波特率失败", RuntimeError(reason))
-            else:
-                messagebox.showerror("切换波特率失败", reason, parent=self)
+        if reply and not reply.startswith("OK,BAUD"):
+            # 固件明确拒绝（如 ERR,BAUD_RANGE），链路保持原速率。
+            messagebox.showerror("切换波特率失败", reply, parent=self)
             return
+        if not reply:
+            # 应答可能因蓝牙延迟或丢帧未返回，但固件可能已按目标速率切换；
+            # 不据此判定失败，统一用"重开端口 + 目标速率握手"验证，失败再恢复。
+            self.log(f"[WARN] 未收到 BAUD,{target} 应答，按固件可能已切换处理：以 {target} 握手确认")
+        else:
+            self.log(f"[INFO] 固件已确认切到 {target}，重新打开端口握手")
 
         self._close_link_keep_state()
         self._sleep_with_pump(0.15)  # MCU 在发送空闲后应用该变更
-        ok, detail = self._connect_port_and_handshake(port, target)
+        ok, detail = self._connect_port_and_handshake(
+            port, target, handshake_budget=6.0 if is_spp else None)
         tries = 1
         while not ok and bool(self.auto_retry_var.get()) and tries < 3:
             tries += 1
             self.log(f"[INFO] 新波特率握手失败，重试 {tries}/3")
             self._sleep_with_pump(0.4)
-            ok, detail = self._connect_port_and_handshake(port, target)
+            ok, detail = self._connect_port_and_handshake(
+                port, target, handshake_budget=6.0 if is_spp else None)
         if ok:
             self._remember_baud(target)
             self.log(f"[INFO] 波特率已切换到 {target}")
@@ -4213,10 +4357,27 @@ class UpperComputer(tk.Tk):
             return
 
         self.log(f"[WARN] {target} 握手失败：{detail}")
+        # 目标速率握手失败：固件在 3 秒试运行窗口内未收到 HELLO 会自动回退到
+        # 原速率；等过该窗口后按原速率恢复链路，避免连接停在死速率上。
+        self._sleep_with_pump(3.2)
+        restored, restore_detail = self._connect_port_and_handshake(port, previous)
+        if restored:
+            self._remember_baud(previous)
+            self.log(f"[WARN] {target} 握手失败，链路已恢复在 {previous}")
+            hint = ("蓝牙 SPP 链路上请确认 JDY-31 模块的 UART 波特率与目标一致"
+                    "（模块需在未连接状态下用 AT+BAUD 配置，或改用 USB-TTL 直连切换）。"
+                    if is_spp else f"请确认 {target} 下接线与固件正常后重试。")
+            messagebox.showwarning(
+                "切换波特率",
+                f"在 {target} 上没有收到握手应答，已恢复到 {previous} baud。\n{hint}",
+                parent=self)
+            return
         if messagebox.askyesno("切换波特率",
-                               f"在 {target} 上没有收到 HELLO。是否扫描全部波特率尝试恢复连接？",
+                               f"在 {target} 上握手失败，且未能在 {previous} 恢复连接。"
+                               f"是否扫描全部波特率尝试恢复连接？",
                                parent=self):
-            ok, detail = self._connect_with_retries(port)
+            ok, detail = self._connect_with_retries(
+                port, force_baud_sweep=is_spp)
             if ok:
                 self.log(f"[INFO] 已在 {self.baud_var.get()} 恢复连接")
                 return
@@ -4498,6 +4659,81 @@ class UpperComputer(tk.Tk):
         except OSError:
             return True
 
+    def _bootloader_entry_handshake(self, port, baud, connect_gen):
+        """连接即进入 bootloader：持续发送进入请求并等待引导 HELLO。
+
+        固件死循环或关闭串口/中断时无法响应串口命令，本流程保持端口打开并
+        持续发送 BOOT,UPDATE；设备复位或重新上电后 bootloader 启动窗口会捕获
+        请求并停留。返回 None 表示用户取消该模式、应继续常规握手；否则返回
+        (ok, detail)。
+        """
+        boot_payload = vesc_frame(bytes((VESC_COMM_TERMINAL_CMD,)) + b"BOOT,UPDATE")
+        is_spp = self._port_uses_bluetooth_spp(port)
+        original_baud = baud
+        self._bootloader_entry_waiting = True
+        try:
+            self._set_connect_button_text("取消进入 bootloader")
+            self._ui_on_main(lambda: self.live_state_var.set(
+                "正在请求进入 bootloader：持续发送进入指令；若固件无响应，请复位或重新上电设备……"))
+            self.log("[FLASH] 已启用「连接即进入 bootloader」：持续发送 BOOT,UPDATE 等待引导应答")
+            phase2 = False
+            phase1_deadline = time.monotonic() + 2.5
+            next_boot_tx = 0.0
+            next_hello = 0.0
+            last_note = 0.0
+            while True:
+                if connect_gen is not None and self._connect_gen != connect_gen:
+                    raise _ConnectSuperseded("连接被新的连接请求取代")
+                if not self._enter_bootloader_requested:
+                    # 取消勾选：恢复原速率并交回常规握手流程。
+                    if phase2 and not is_spp and self.ser is not None:
+                        try:
+                            self.ser.baudrate = int(original_baud)
+                        except Exception:
+                            pass
+                    return None
+                now = time.monotonic()
+                if not is_spp and not phase2 and now >= phase1_deadline:
+                    # 运行固件可能已切换到其它速率；bootloader 启动窗口固定监听
+                    # 115200，切到该速率持续发送才能在复位/上电时被捕获。
+                    phase2 = True
+                    try:
+                        self.ser.baudrate = int(BAUD_DEFAULT)
+                    except Exception:
+                        pass
+                    self.log(f"[FLASH] {baud} baud 下未进入 bootloader，切到 {BAUD_DEFAULT} baud 持续等待复位窗口")
+                if now >= next_boot_tx:
+                    next_boot_tx = now + 0.12
+                    try:
+                        with self._serial_transaction_lock:
+                            ser = self.ser
+                            if ser is None or not getattr(ser, "is_open", False):
+                                raise RuntimeError("串口已关闭")
+                            ser.write(boot_payload)
+                    except Exception as exc:
+                        raise RuntimeError(f"发送进入 bootloader 请求失败：{exc}") from exc
+                if now >= next_hello:
+                    next_hello = now + 0.4
+                    try:
+                        reply = self.send_one("HELLO", timeout=0.25, log_io=False)
+                    except _ConnectSuperseded:
+                        raise
+                    except Exception:
+                        reply = ""
+                    if reply == BOOTLOADER_HELLO:
+                        ok, detail = self._finish_bootloader_link(port, baud)
+                        return ok, detail
+                if now - last_note >= 3.0:
+                    last_note = now
+                    self.log("[FLASH] 等待 bootloader 应答中（固件无响应时请复位或重新上电设备）")
+                    self._ui_on_main(lambda: self.live_state_var.set(
+                        "等待 bootloader 应答：请复位/重新上电设备，上位机保持发送进入指令……"))
+                time.sleep(0.02)
+        finally:
+            self._bootloader_entry_waiting = False
+            if not self._bootloader_detected:
+                self._set_connect_button_text("连接")
+
     def _finish_bootloader_link(self, port: str, baud: int):
         """对端只有 bootloader：保持基础串口连接，交由烧录面板直接写固件。"""
         self._bootloader_detected = True
@@ -4588,11 +4824,14 @@ class UpperComputer(tk.Tk):
             self.ser = candidate
             reader_owned = self._start_serial_reader(connect_gen)
             # MCU 若已在运行，端口一打开就推遥测，排在 HELLO 应答之前导致握手超时；先静默周期流、排空已排队内容再握手。
-            for stopper in ("VOFA,0", "CAPTURE,STREAM,STOP"):
-                try:
-                    self._write_terminal(stopper)
-                except Exception:
-                    pass
+            # 经安卓反向桥接（TCP:）连接时，安卓端可能正在显示遥测，不能停流，
+            # 否则另一台上位机会失去监控数据。
+            if not str(port).upper().startswith("TCP:"):
+                for stopper in ("VOFA,0", "CAPTURE,STREAM,STOP"):
+                    try:
+                        self._write_terminal(stopper)
+                    except Exception:
+                        pass
             time.sleep(0.05)
             try:
                 candidate.reset_input_buffer()
@@ -4604,6 +4843,15 @@ class UpperComputer(tk.Tk):
                 raise _ConnectSuperseded("连接被新的连接请求取代")
 
             is_bluetooth_spp = self._port_uses_bluetooth_spp(port)
+            skip_entry = getattr(self, "_skip_bootloader_entry", False)
+            self._skip_bootloader_entry = False
+            if (self._enter_bootloader_requested
+                    and connect_gen is not None
+                    and not str(port).upper().startswith("TCP:")
+                    and not skip_entry):
+                entry_result = self._bootloader_entry_handshake(port, baud, connect_gen)
+                if entry_result is not None:
+                    return entry_result
             if is_bluetooth_spp:
                 # JDY-31 暴露蓝牙经典 SPP 虚拟 COM 口；RFCOMM 就绪前 COM 句柄可能已打开，在同一句柄上重试 HELLO。
                 if handshake_budget is not None and float(handshake_budget) > 0.0:
@@ -4643,9 +4891,16 @@ class UpperComputer(tk.Tk):
                         "请检查蓝牙是否仍显示已连接，以及模块 TXD/RXD 与单片机是否交叉连接。")
             else:
                 hello_timeout = 0.35 if quick else 1.0
-                response = self.send_one("HELLO", timeout=hello_timeout)
-                if not response:
-                    response = self.send_one("HELLO", timeout=hello_timeout * 1.5)
+                # 复位后 bootloader 启动窗口会吞掉窗口内到达的字节：快速扫描时
+                # 多试一次，确保窗口结束后 App 已就绪可应答。
+                response = ""
+                for timeout in (hello_timeout, hello_timeout * 1.5,
+                                hello_timeout * 2.0 if quick else 0.0):
+                    if timeout <= 0.0:
+                        break
+                    response = self.send_one("HELLO", timeout=timeout)
+                    if response:
+                        break
                 if response == BOOTLOADER_HELLO:
                     return self._finish_bootloader_link(port, baud)
                 if response != PROTOCOL_HELLO:
@@ -4666,8 +4921,12 @@ class UpperComputer(tk.Tk):
             try:
                 if not self._refresh_strategy_catalog():
                     self.log("[WARN] 固件未返回有效的开关角策略目录；暂时显示策略 ID，其他通信不受影响。")
+                    # 复位/重连初期蓝牙 SPP 或固件可能尚未就绪：延后重试一次，
+                    # 避免目录停留在旧表列表直到用户手动点选下拉项。
+                    self._ui_on_main(self._schedule_catalog_refresh_retry)
             except Exception as catalog_exc:
                 self.log(f"[WARN] 读取固件开关角策略目录失败：{catalog_exc}")
+                self._ui_on_main(self._schedule_catalog_refresh_retry)
             try:
                 self._refresh_flash_layout()
             except Exception as layout_exc:
@@ -4675,8 +4934,8 @@ class UpperComputer(tk.Tk):
             try:
                 info = self.send_one("MOD,FLASH,INFO", timeout=0.8)
                 parts = (info or "").split(",")
-                if len(parts) >= 6 and parts[:2] == ["MOD", "FLASH"] and parts[2] == "1":
-                    self.log(f"[INFO] 设备已固化调制策略：seq={parts[3]}，{parts[4]} B，CRC32=0x{parts[5]}")
+                if len(parts) >= 5 and parts[:2] == ["MOD", "FLASH"] and parts[2] == "1":
+                    self.log(f"[INFO] 设备已固化调制策略：seq={parts[3]}，{parts[4]} B")
             except Exception:
                 pass
             # 一行 INIT 取代四次独立 GET 往返（f, d, q, g）。
@@ -4700,7 +4959,7 @@ class UpperComputer(tk.Tk):
             # 正常收发，实时轮询不必等参数回读流程。
             self._handshake_done = True
             # 上电/重连统一全量读取设备状态：INIT、死区、VOFA、编码器 PPR、
-            # 全部调制策略参数（含 DTC 高级项）与元件参数 CFG；
+            # 全部调制策略参数与元件参数 CFG；
             # 固件开关角策略目录已在上方由 STRATEGY,CATALOG/DYNAMIC 读回。
             # 任何一项失败只记警告，不阻断链路；界面显示以设备读回值为准。
             self._sync_all_device_parameters()
@@ -4764,6 +5023,11 @@ class UpperComputer(tk.Tk):
         if serial is None or list_ports is None:
             messagebox.showerror("单片机握手失败", "无法扫描串口。请安装依赖：python -m pip install pyserial")
             return
+        # 同步界面里已填写的安卓桥接地址（后台扫描线程不能直接读 Tk 变量）。
+        try:
+            self._ui_settings["android_bridge_host"] = self.android_host_var.get().strip()
+        except tk.TclError:
+            pass
         self._startup_scan_tries = 0
         self.log("[INFO] 启动扫描：逐个检查已有串口……")
         self._startup_scan_step()
@@ -4854,6 +5118,17 @@ class UpperComputer(tk.Tk):
         self._begin_connect(self._connect_worker, target)
 
     def toggle_connection(self):
+        if getattr(self, "_bootloader_entry_waiting", False):
+            # 正在等待进入 bootloader：按钮充当取消，停止发送并释放串口。
+            self._connect_gen += 1
+            self._user_disconnected = True
+            self._autoscan_user_block = True
+            self._scan_pending = False
+            self._reset_disconnect_notice()
+            self._close_link_keep_state()
+            self._set_connect_button_text("连接")
+            self.log("[INFO] 已取消等待进入 bootloader")
+            return
         # 仅在真正连接（握手已确认）时才把点击视为"断开"；重连进行中时按钮必须是"连接/重连"。
         genuinely_connected = (
             self.ser is not None
@@ -4918,6 +5193,7 @@ class UpperComputer(tk.Tk):
         # 绝不让 GUI 阻塞在链路上：握手放到后台工作线程，点击总是取代进行中的重连。
         self._user_disconnected = False
         self._autoscan_user_block = False
+        self._skip_bootloader_entry = False
         self._active_connect_port = port
         self._begin_connect(self._connect_worker, port)
         self.log("[INFO] 正在后台建立连接……")
@@ -5014,7 +5290,7 @@ class UpperComputer(tk.Tk):
         return text in (
             "HELLO", "INIT", "STATE,GET", "FREQ,GET", "DIR,GET", "MOD,GET",
             "RATIO,GET", "GAIN,GET", "VOFA,GET", "DEADTIME,GET", "ENC,INFO",
-            "FAULT,INFO", "CURRENT,GET", "DTCADV,GET", "CSENSE,GET",
+            "FAULT,INFO", "CURRENT,GET", "CSENSE,GET",
             "STRATEGY,CATALOG", "STRATEGY,DYNAMIC", "CAPTURE,STATUS",
         )
 
@@ -5073,18 +5349,22 @@ class UpperComputer(tk.Tk):
                 return response.startswith("ERR,DEADTIME")
             if command == "CARRIER,":
                 return response.startswith("ERR,CARRIER")
-            if command.startswith(("CURRENT,STREAM", "DTCADV,", "CSENSE,",
+            if command.startswith(("CURRENT,STREAM", "CSENSE,",
                                    "ENC,INFO", "FAULT,")):
                 return True
             return response.startswith("ERR,UNKNOWN_COMMAND")
         if command == "HELLO":
             return response.startswith("HELLO,")
+        if command.startswith("BAUD"):
+            # BAUD,<rate> 的成功应答是 OK,BAUD,<rate>；BAUD,GET 的应答是 BAUD,<rate>。
+            # 缺此分支会落到函数末尾的 return True，把迟到的其它应答误判为 BAUD 应答。
+            return response.startswith(("OK,BAUD,", "BAUD,"))
         if command == "MOD,FLASH,INFO":
             return response.startswith("MOD,FLASH,")
         if command.startswith("MOD,FLASH,GET,"):
             return response.startswith("MOD,FLASH,DATA,")
         if command == "MOD,FLASH,SAVE":
-            return response.startswith("OK,MOD,FLASH,SAVE,")
+            return response.startswith("OK,MOD,FLASH,SAVE")
         if command == "MOD,FLASH,ERASE":
             return response.startswith("OK,MOD,FLASH,ERASE")
         if command.startswith("STRATEGY,START,"):
@@ -5123,10 +5403,6 @@ class UpperComputer(tk.Tk):
             return response.startswith("CURRENT,STREAM,")
         if command.startswith("CURRENT,STREAM,"):
             return response.startswith("OK,CURRENT,STREAM")
-        if command == "DTCADV,GET":
-            return response.startswith("DTCADV,")
-        if command.startswith("DTCADV,"):
-            return response.startswith("OK,DTCADV,")
         if command == "CSENSE,GET":
             return response.startswith("CSENSE,")
         if command.startswith("CSENSE,"):
@@ -5193,9 +5469,9 @@ class UpperComputer(tk.Tk):
             return response.startswith("FLASH,TABLE,") or response.startswith("ERR,FLASH,")
         return True
 
-    # 操作员直接驱动的指令（方向、斜坡、增益）先于状态轮询、参数导出和块捕获获取链路。
+    # 操作员直接驱动的指令（方向、斜坡、增益、波特率切换）先于状态轮询、参数导出和块捕获获取链路。
     _CONTROL_COMMAND_PREFIXES = (
-        "DIR,SET,", "RATIO,RATE,", "RATIO,COAST,", "GAIN,",
+        "DIR,SET,", "RATIO,RATE,", "RATIO,COAST,", "GAIN,", "BAUD,",
     )
 
     @classmethod
@@ -5501,6 +5777,79 @@ class UpperComputer(tk.Tk):
                 f"级联策略 {len(tier_records)}/{expected_tier_count}"
                 f"（预算 {budget:.1f} s @ {baud or '未知'} baud{note}）")
 
+    def _read_lost_table_entries(self):
+        """查询本次上电因开关角表被删除而降级的策略段清单。
+
+        固件回包：首行 MOD,FLASH,LOST,<n>，随后 n 行
+        MOD,FLASH,LOST,<加减速0/1>,<段类型0/1>,<序号>,<被删表名>。
+        查询失败或超时返回空列表，不阻断策略读取。
+        """
+        command = "MOD,FLASH,LOST"
+        try:
+            if not self._serial_transaction_lock.acquire(timeout=10.0):
+                return []
+            try:
+                self._write_terminal(command)
+                self._last_tx_command_time = time.monotonic()
+                count = None
+                entries = []
+                deadline = time.monotonic() + 2.5
+                while time.monotonic() < deadline:
+                    if count is not None and len(entries) >= count:
+                        break
+                    response = self._readline(
+                        timeout=min(0.25, max(0.01, deadline - time.monotonic())))
+                    if not response or response == command:
+                        continue
+                    if not response.startswith("MOD,FLASH,LOST,"):
+                        continue
+                    fields = response.split(",")
+                    if count is None:
+                        # 固件首行 MOD,FLASH,LOST,<n> 共 4 个字段。
+                        if len(fields) != 4:
+                            continue
+                        try:
+                            count = int(fields[3])
+                        except ValueError:
+                            return []
+                        continue
+                    if len(fields) != 7:
+                        continue
+                    try:
+                        entries.append((int(fields[3]) & 1, int(fields[4]) & 1,
+                                        int(fields[5]), fields[6]))
+                    except ValueError:
+                        continue
+                if count is None:
+                    return []
+                return entries[:count]
+            finally:
+                self._serial_transaction_lock.release()
+        except Exception:
+            return []
+
+    def _index_lost_table_entries(self, lost, atr, dtr):
+        """把表丢失降级清单整理为参数段索引与级联子策略位置索引。"""
+        param = {}
+        cascade = {}
+        tier_lookup = {}
+        for side, grouped in ((0, atr), (1, dtr)):
+            for parent, items in grouped.items():
+                for local, tier_fields in items:
+                    if len(tier_fields) > 3:
+                        try:
+                            tier_lookup[(side, int(tier_fields[3]))] = (parent, local)
+                        except ValueError:
+                            pass
+        for dec, tier, index, name in lost:
+            if tier == 0:
+                param[(dec, index)] = name
+            else:
+                pos = tier_lookup.get((dec, index))
+                if pos is not None:
+                    cascade[(dec, pos[0], pos[1])] = name
+        return param, cascade
+
     def _run_serial_job(self, label, worker):
         """执行多行串口交换，不阻塞窗口。"""
         running = self._serial_job_thread
@@ -5568,23 +5917,8 @@ class UpperComputer(tk.Tk):
             raise RuntimeError("加减速一致标志与频段/级联数量不一致")
         ar, atr = self._read_parameter_group("A", ac, atc)
         dr, dtr = self._read_parameter_group("D", dc, dtc)
-        # DTC 全局高级参数与调制策略一并读回，避免单独点面板的读取按钮。
-        # 部分固件可能不识别 DTCADV，读失败只丢这一组、不中断整次读参数。
-        dtc_adv = None
-        try:
-            resp = self.send_one("DTCADV,GET", timeout=2.0)
-            if resp and resp.startswith("DTCADV,"):
-                parts = resp.split(",")[1:]
-                need = len(DTC_ADV_SPECS)
-                # 部分固件只返回 15 项；缺失的 17 对环宽曲线节点按默认值补齐。
-                if len(parts) >= 15:
-                    vals = [int(v) for v in parts[:need]]
-                    while len(vals) < need:
-                        vals.append(int(DTC_ADV_SPECS[len(vals)][7]))
-                    dtc_adv = vals
-        except Exception as exc:
-            self.log(f"[WARN] 读取 DTC 高级参数失败：{exc}")
-        return (same, ac, dc, atc, dtc, ar, dr, atr, dtr, dtc_adv)
+        lost = self._read_lost_table_entries()
+        return (same, ac, dc, atc, dtc, ar, dr, atr, dtr, lost)
 
     def _apply_configuration_records(self, payload):
         """read_configuration 的 GUI 线程部分，重建策略编辑器。"""
@@ -5593,11 +5927,12 @@ class UpperComputer(tk.Tk):
                 return
         except tk.TclError:
             return
-        same, ac, dc, atc, dtc, ar, dr, atr, dtr, dtc_adv = payload
+        same, ac, dc, atc, dtc, ar, dr, atr, dtr, lost = payload
         self._hide_strategy_unloaded()
         try:
             self._syncing_strategies = True
             try:
+                lost_param, lost_cascade = self._index_lost_table_entries(lost, atr, dtr)
                 self._set_editor_count(ac, "accel")
                 self._set_editor_count(dc, "decel")
                 for i in range(ac):
@@ -5608,14 +5943,21 @@ class UpperComputer(tk.Tk):
                     self._capture_square_plan(ar[i])
                 for i in range(dc):
                     self.decel_editors[i].load_protocol_line(dr[i])
-                for editors, grouped in ((self.editors, atr), (self.decel_editors, dtr)):
+                for side, editors, grouped in ((0, self.editors, atr),
+                                               (1, self.decel_editors, dtr)):
                     for parent, items in grouped.items():
                         editor = editors[parent]
                         states = []
                         for local, tier_fields in items:
                             child = CascadeTierEditor(editor.detail, local, editor._notify_change)
                             child.load_protocol_fields(tier_fields)
-                            states.append(child.export_state())
+                            state = child.export_state()
+                            lost_name = lost_cascade.get((side, parent, local))
+                            if lost_name:
+                                # 引用的开关角表已被删除：提示随状态进入重建，
+                                # 在子策略面板顶部红色显示。
+                                state["lost_table"] = lost_name
+                            states.append(state)
                             child.destroy()
                         for child in editor.cascade_tiers:
                             try:
@@ -5626,6 +5968,10 @@ class UpperComputer(tk.Tk):
                         editor._cascade_state_cache = []
                         editor._pending_cascade_states = states
                         editor.refresh_fields()
+                for (side, index), name in lost_param.items():
+                    editors = self.decel_editors if side else self.editors
+                    if 0 <= index < len(editors):
+                        editors[index].set_lost_table_warning(name)
                 self.accel_decel_same_var.set(same)
             finally:
                 self._syncing_strategies = False
@@ -5634,15 +5980,6 @@ class UpperComputer(tk.Tk):
             else:
                 self._apply_same_strategy_state()
             self.refresh_curves()
-            if dtc_adv is not None:
-                dtc_page = getattr(self, "dtc_adv_page", None)
-                if dtc_page is not None:
-                    try:
-                        dtc_page.apply_values(dtc_adv)
-                    except Exception as exc:
-                        self.log(f"[WARN] 回填 DTC 高级参数失败：{exc}")
-            else:
-                self.log("[INFO] 固件未返回 DTCADV 参数，DTC 高级参数保持未读取状态，本次不会下发")
             self.log(f"[INFO] 已读取参数：A {ac} 段/{atc} 条级联策略，D {dc} 段/{dtc} 条级联策略；一致={same}")
         except Exception as exc:
             self.log(f"[ERROR] 读取参数失败：{exc}")
@@ -5743,13 +6080,11 @@ class UpperComputer(tk.Tk):
                         continue
                     for local, tier in enumerate(editor.cascade_tiers):
                         output.append(tier.to_protocol_fields(group, len(output), parent, local))
-            dtc_page = getattr(self, "dtc_adv_page", None)
-            dtc_values = dtc_page.collect_values() if dtc_page is not None else None
         except Exception as exc:
             self.log(f"[ERROR] {exc}")
             self._report_serial_error("发送失败", exc)
             return
-        payload = (al, dl, same, acascade, dcascade, dtc_values, bool(persist))
+        payload = (al, dl, same, acascade, dcascade, bool(persist))
         try:
             threading.Thread(target=self._send_configuration_transaction, args=(payload,),
                              daemon=True, name="param-upload").start()
@@ -5758,7 +6093,7 @@ class UpperComputer(tk.Tk):
 
     def _send_configuration_transaction(self, payload):
         self._param_transaction_active = True
-        al, dl, same, acascade, dcascade, dtc_values, persist = payload
+        al, dl, same, acascade, dcascade, persist = payload
         transaction_open = False
         committed = False
         try:
@@ -5804,10 +6139,10 @@ class UpperComputer(tk.Tk):
                 raise RuntimeError(response or self._no_response_hint("PARAM,COMMIT"))
             committed = True
             transaction_open = False
-            flash_crc = None
+            flash_saved = False
             if persist:
                 resp = self.send_one("MOD,FLASH,SAVE", timeout=6.0)
-                if not (resp or "").startswith("OK,MOD,FLASH,SAVE,"):
+                if not (resp or "").startswith("OK,MOD,FLASH,SAVE"):
                     if resp == "ERR,MOD,FLASH,OUTPUT_ACTIVE":
                         raise RuntimeError("调制策略已提交到设备，但输出仍在运行；请先停止输出后再点击「固化调制策略」")
                     if (resp or "").startswith("ERR,MOD,FLASH,FULL"):
@@ -5818,28 +6153,11 @@ class UpperComputer(tk.Tk):
                             f"策略固化空间不足：当前策略需要 {needed} 字节，"
                             f"单槽容量 {slot} 字节；请减少参数段数或级联档位后重试")
                     raise RuntimeError(resp or self._no_response_hint("MOD,FLASH,SAVE"))
-                flash_crc = resp.split(",")[-1]
-                self.log(f"[INFO] 调制策略已固化到 Flash：CRC32=0x{flash_crc}")
-            # 调制策略提交成功后，把 DTC 全局高级参数一并下发（DTCADV,SET）。
-            # best-effort：DTC 参数下发失败只告警，不推翻已成功的策略提交。
-            dtc_sent = 0
-            if dtc_values is None and getattr(self, "dtc_adv_page", None) is not None:
-                self.log("[INFO] DTC 高级参数尚未从固件读取（面板为空），本次跳过 DTCADV 下发")
-            if dtc_values:
-                for idx, val in enumerate(dtc_values):
-                    try:
-                        resp = self.send_one(f"DTCADV,SET,{idx},{val}", timeout=2.0)
-                        if resp and resp.startswith(f"OK,DTCADV,{idx}"):
-                            dtc_sent += 1
-                        else:
-                            self.log(f"[WARN] DTC 高级参数 #{idx} 被拒：{resp!r}")
-                    except Exception as exc:
-                        self.log(f"[WARN] DTC 高级参数 #{idx} 下发失败：{exc}")
-                self.log(f"[INFO] DTC 高级参数已下发 {dtc_sent}/{len(dtc_values)} 项")
+                flash_saved = True
+                self.log("[INFO] 调制策略已固化到 Flash")
             self.log(f"[INFO] 参数提交成功：A {len(al)} 段/{len(acascade)} 条级联，D {len(dl)} 段/{len(dcascade)} 条级联；加减速一致={bool(same)}")
-            dtc_note = f"；DTC 高级参数 {dtc_sent}/{len(dtc_values)} 项" if dtc_values else ""
-            flash_note = f"；已固化到 Flash，CRC32=0x{flash_crc}" if flash_crc else ""
-            msg = f"加速 {len(al)} 段、{len(acascade)} 条级联策略；减速 {len(dl)} 段、{len(dcascade)} 条级联策略{dtc_note}{flash_note}。"
+            flash_note = "；已固化到 Flash" if flash_saved else ""
+            msg = f"加速 {len(al)} 段、{len(acascade)} 条级联策略；减速 {len(dl)} 段、{len(dcascade)} 条级联策略{flash_note}。"
             try:
                 self._ui_on_main(lambda: messagebox.showinfo("提交成功", msg))
             except (tk.TclError, RuntimeError):
@@ -5863,9 +6181,9 @@ class UpperComputer(tk.Tk):
         """按 APK 调度 JSON 格式保存（唯一格式，不存在第二套 schema）。
 
         文件结构与 APK 的 accelSchedule/decelSchedule 完全一致：频段以 startHz
-        锚定，下一段起点即本段终点；DTC 段携带 useDTCLoopWidthPow/Y1/Y2/A。
+        锚定，下一段起点即本段终点；DTC 段的 5 列 DTCFG 参数存入 c8t6Ext。
         每个 band 额外带一个 c8t6Ext 对象，保存 APK schema 无法表达的字段
-        （CP/EP 型号与 EDGE、DTC 高级参数、HFI 频率幅度、补偿、原始波形编码等）。
+        （CP/EP 型号与 EDGE、DTC 参数、HFI 频率幅度、补偿、原始波形编码等）。
         APK 会忽略未知键，C8T6 回读时再原样取回，因此往返无损。
         """
         import json
@@ -5911,10 +6229,6 @@ class UpperComputer(tk.Tk):
             if not 1 <= len(decel) <= MAX_DEVICE_SEGMENTS:
                 raise ValueError(f"减速频段数量 {len(decel)} 超出 1～{MAX_DEVICE_SEGMENTS}")
             self._apply_editor_states(accel, decel, same)
-            # APK JSON 不含 DTC 高级块：回到与 APK 一致的出厂值，保证结果只由 JSON 决定。
-            dtc_page = getattr(self, "dtc_adv_page", None)
-            if dtc_page is not None:
-                dtc_page.reset_to_defaults()
             name = payload.get("name") or Path(path).stem
             # 保留 APK profile 的 id/name，保存时原地更新。
             self._apk_schedule_meta = {"id": payload.get("id"), "name": name}
@@ -5925,7 +6239,7 @@ class UpperComputer(tk.Tk):
                 f"已导入：{name}\n加速 {len(accel)} 段 / 减速 {len(decel)} 段\n"
                 f"{'加速/减速共用' if same else '加速与减速独立'}\n\n"
                 "注：APK 格式不含最后一段终点，已按 200 Hz 处理。\n"
-                "DTC 高级参数已回到 APK 默认值；请检查后点击「发参数」下发。",
+                "请检查参数后点击「发参数」下发。",
             )
         except Exception as exc:
             self.log(f"[ERROR] 导入调制策略失败：{exc}")

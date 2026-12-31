@@ -27,8 +27,6 @@ SOURCES = [
     os.path.join(ROOT, "Core", "Src", "boot_meta.c"),
     os.path.join(ROOT, "Core", "Src", "flash_program.c"),
     os.path.join(ROOT, "Core", "Src", "swa_catalog.c"),
-    os.path.join(ROOT, "Drivers", "STM32F1xx_HAL_Driver", "Src", "stm32f1xx_hal_flash.c"),
-    os.path.join(ROOT, "Drivers", "STM32F1xx_HAL_Driver", "Src", "stm32f1xx_hal_flash_ex.c"),
 ]
 
 CFLAGS = [
@@ -36,6 +34,8 @@ CFLAGS = [
     "-ffunction-sections", "-fdata-sections",
     "-fno-unwind-tables", "-fno-asynchronous-unwind-tables",
     "-fno-stack-protector", "-fomit-frame-pointer",
+    "-fno-math-errno", "-fmerge-all-constants", "-fno-ident",
+    "-fno-unroll-loops", "-fno-tree-tail-merge",
     "-falign-functions=1", "-falign-jumps=1",
     "-falign-loops=1", "-falign-labels=1",
     "-DSTM32F103xB", "-DUSE_HAL_DRIVER", "-DSWA_CATALOG_BOOTLOADER",

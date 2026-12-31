@@ -61,8 +61,8 @@ APP_MAX_SIZE = 114 * 1024
 PAGE_SIZE = 1024
 CHUNK = 240          # VESC 载荷不超过 250：1(id)+1(sub)+4(offset)+240 = 246
 WRITE_RETRIES = 3    # 单页写入失败后的重试上限，限制重复擦写次数
-MODFLASH_MAGIC = 0x56444F4D   # 'M','O','D','V'，与固件 modifiy_flash.h 一致
-MODFLASH_HEADER_SIZE = 32
+PAGE_REWRITE_LIMIT = 3  # 单页回读不一致时的最大重写次数，与 bootloader 限制一致
+MODFLASH_HEADER_SIZE = 16   # 与固件 modifiy_flash.h 一致
 # 策略区固定预留字节数，与固件 boot_meta.h 的 BOOT_STRATEGY_RESERVE_BYTES 一致。
 STRATEGY_RESERVE_BYTES = 1024
 # 一键烧录预置的四份开关角表（switchangle 目录下的 Alt1 系列）。
@@ -72,7 +72,8 @@ DEFAULT_SWA_TABLES = ("L2Chm9Alt1", "L2Chm7Alt1", "L2Chm5Alt1", "L2Chm3Alt1")
 FLASH_SEG_COLORS = ("#3b82f6", "#22c55e", "#f59e0b", "#a855f7", "#334155", "#64748b")
 FLASH_SEG_LABELS = ("bootloader", "APP", "调制策略与参数", "开关角表", "剩余空间", "系统页")
 # 开关角表逐张配色：在紫色系内按序号轮换，便于一眼区分每张表。
-FLASH_TABLE_COLORS = ("#a855f7", "#c084fc", "#d8b4fe", "#9333ea", "#7e22ce")
+FLASH_TABLE_COLORS = ("#a855f7", "#c084fc", "#d8b4fe", "#9333ea", "#7e22ce",
+                      "#e879f9", "#f0abfc", "#6b21a8")
 FLASH_BASE_ADDR = 0x08000000
 
 
@@ -231,7 +232,7 @@ class BootloaderLink:
         return (u32_from(ack, 4), u32_from(ack, 8), u32_from(ack, 12))
 
     def _abort_write(self):
-        """停止当前写入会话，已提交页保留供下次续传。"""
+        """停止当前写入会话；bootloader 会擦除会话页，避免残留未完成标记使复位停在 bootloader。"""
         try:
             self.command(bytes([FW_UPDATE_ID, CMD_ABORT]), timeout=1.0, retries=0)
         except Exception:
@@ -256,8 +257,11 @@ def build_table_specs(names):
 
 def report_sync_plan(plan):
     written = plan.get("written", [])
-    print(f"同步完成：目录 {len(plan.get('entries', []))} 张，"
-          f"写入 {len(written)} 张" + (f"：{', '.join(written)}" if written else ""))
+    line = (f"同步完成：目录 {len(plan.get('entries', []))} 张，"
+            f"写入 {len(written)} 张" + (f"：{', '.join(written)}" if written else ""))
+    if plan.get("gc"):
+        line += f"；已整理空间，搬移 {len(plan.get('moved', []))} 张"
+    print(line)
 
 
 def sync_tables_cli(args):
@@ -360,29 +364,17 @@ def main():
             raise RuntimeError("bootloader 续传偏移与本地不一致")
 
         if resume < size and not skip_data:
-            print("逐块写入（按 Flash 页边界提交，相同内容免擦写）...")
+            print("逐块写入（按 Flash 页边界提交，每页回读校验，相同内容免擦写）...")
             t0 = time.monotonic()
-            cursor = resume
-            fails = 0
-            while cursor < size:
-                # 按 Flash 页边界切分 VESC 子帧。
-                page_end = min(size, (cursor // page_size + 1) * page_size)
-                chunk = image[cursor:min(cursor + CHUNK, page_end)]
-                ack = link.command(bytes([FW_UPDATE_ID, CMD_DATA]) +
-                                   u32le(cursor) + chunk, timeout=4.0,
-                                   allow_error=True)
-                new_cursor = u32_from(ack, 4) if len(ack) >= 8 else cursor
-                if ack[2] != 0 and new_cursor > size:
-                    raise BootloaderError(ack[2], ack[3], ack, CMD_DATA)
-                if new_cursor <= cursor:
-                    fails += 1
-                    if fails > WRITE_RETRIES:
-                        link._abort_write()
-                        raise RuntimeError("固件写入重试超限，已停止以免反复擦写 Flash")
-                cursor = new_cursor
-                if (cursor // page_size) % 8 == 0 or cursor >= size:
-                    print(f"  {cursor}/{size} B ({cursor * 100 // size}%)",
+
+            def _cli_progress(done, total, stage):
+                if done >= total or done % (page_size * 8) == 0:
+                    print(f"  [{stage}] {done}/{total} B ({done * 100 // max(total, 1)}%)",
                           end="\r", flush=True)
+
+            link._write_with_verify(CMD_DATA, info["app_base"], page_size,
+                                    image, size, resume, _cli_progress,
+                                    "写入 App 固件")
             print(f"\n写入完成，用时 {time.monotonic() - t0:.1f} s")
 
         ack = link.command(bytes([FW_UPDATE_ID, CMD_FINISH]), timeout=5.0)
@@ -626,42 +618,100 @@ class SwaFlashManager(BootloaderLink):
         resume = u32_from(ack, 4) if len(ack) >= 8 else 0
         if resume > size:
             raise RuntimeError("bootloader 续传偏移越界")
-        cursor = resume
+
+        def _progress(done, total, _stage):
+            if progress_cb:
+                progress_cb(done, total)
+
+        self._write_with_verify(CMD_DATA, base, page_size, blob, size, resume,
+                                _progress, "策略镜像")
+        ack = self.command(bytes([FW_UPDATE_ID, CMD_FINISH]), timeout=5.0)
+        actual = u32_from(ack, 4) if len(ack) >= 8 else 0
+        if actual != crc32:
+            raise RuntimeError(f"FINISH 返回 CRC32 不一致：0x{actual:08X}")
+
+    def _send_data_frame(self, subcmd, offset, chunk, timeout=4.0):
+        """发送 DATA 帧并返回 (ack, status, info, cursor)。"""
+        ack = self.command(
+            bytes([FW_UPDATE_ID, subcmd]) + u32le(offset) + chunk,
+            timeout=timeout, allow_error=True)
+        status = ack[2] if len(ack) >= 3 else 1
+        info_code = ack[3] if len(ack) >= 4 else 0
+        cursor = u32_from(ack, 4) if len(ack) >= 8 else offset
+        return ack, status, info_code, cursor
+
+    def _data_ack(self, subcmd, offset, chunk, size, timeout=4.0, min_cursor=0):
+        """发送 DATA 并返回已确认游标；无效帧立即报错，其余失败按固件游标限次重试。"""
+        ack, status, info_code, cursor = self._send_data_frame(
+            subcmd, offset, chunk, timeout)
+        if status == 0:
+            return cursor
+        e_invalid = 18 if subcmd == CMD_SWA_DATA else 4
+        if info_code == e_invalid or not (min_cursor <= cursor <= size):
+            raise BootloaderError(status, info_code, ack, subcmd)
+        return cursor
+
+    def _rewrite_page(self, subcmd, base, page_size, blob, start, end,
+                      timeout=4.0):
+        """从页首重发整页数据；bootloader 对同页重写次数设有硬上限。"""
+        cursor = start
+        while cursor < end:
+            limit = min(end, cursor + page_size - ((base + cursor) % page_size))
+            chunk_end = min(cursor + CHUNK, limit)
+            if 0 < limit - chunk_end < 4:
+                chunk_end = limit
+            chunk = blob[cursor:chunk_end]
+            ack, status, info_code, _cursor = self._send_data_frame(
+                subcmd, cursor, chunk, timeout=timeout)
+            if status != 0:
+                self._abort_write()
+                raise BootloaderError(status, info_code, ack, subcmd)
+            cursor += len(chunk)
+
+    def _write_with_verify(self, subcmd, base, page_size, blob, size, cursor,
+                           progress_cb=None, label="写入", timeout=4.0):
+        """顺序写入并在每页提交后回读校验，不一致时重写该页并限制次数。"""
         fails = 0
+        page_start = cursor
         while cursor < size:
-            # 按目标绝对地址的页边界切分，起始地址无需页对齐。
-            page_room = page_size - ((base + cursor) % page_size)
-            chunk = blob[cursor:min(cursor + CHUNK, cursor + page_room)]
-            new_cursor = self._data_ack(CMD_DATA, cursor, chunk, size)
+            limit = min(size, cursor + page_size - ((base + cursor) % page_size))
+            chunk_end = min(cursor + CHUNK, limit)
+            if 0 < limit - chunk_end < 4:
+                chunk_end = limit
+            chunk = blob[cursor:chunk_end]
+            new_cursor = self._data_ack(subcmd, cursor, chunk, size,
+                                        timeout=timeout, min_cursor=page_start)
             if new_cursor > size:
                 raise RuntimeError("bootloader 返回的写入游标越界")
             if new_cursor <= cursor:
                 fails += 1
                 if fails > WRITE_RETRIES:
                     self._abort_write()
-                    raise RuntimeError("数据写入重试超限，已停止以免反复擦写 Flash")
+                    raise RuntimeError(f"{label}写入重试超限，已停止以免反复擦写 Flash")
                 cursor = new_cursor
                 continue
             cursor = new_cursor
+            if (base + cursor) % page_size != 0 and cursor != size:
+                continue
+            page_end = cursor
+            rewrites = 0
+            while self.read_flash(base + page_start, page_end - page_start) != \
+                    blob[page_start:page_end]:
+                if rewrites >= PAGE_REWRITE_LIMIT:
+                    self._abort_write()
+                    raise RuntimeError(
+                        f"{label}第 {page_start} 字节所在页回读校验不一致，"
+                        f"已重写 {rewrites} 次仍失败，已停止以免反复擦写 Flash")
+                rewrites += 1
+                if progress_cb:
+                    progress_cb(page_start, size,
+                                f"{label}回读校验不一致，重写该页（{rewrites}/{PAGE_REWRITE_LIMIT}）")
+                self._rewrite_page(subcmd, base, page_size, blob,
+                                   page_start, page_end, timeout=timeout)
+            page_start = page_end
             if progress_cb:
-                progress_cb(cursor, size)
-        ack = self.command(bytes([FW_UPDATE_ID, CMD_FINISH]), timeout=5.0)
-        actual = u32_from(ack, 4) if len(ack) >= 8 else 0
-        if actual != crc32:
-            raise RuntimeError(f"FINISH 返回 CRC32 不一致：0x{actual:08X}")
-
-    def _data_ack(self, subcmd, offset, chunk, size, timeout=4.0):
-        """发送 DATA 并返回已确认游标；重复包或超时后按固件游标续传。"""
-        ack = self.command(
-            bytes([FW_UPDATE_ID, subcmd]) + u32le(offset) + chunk,
-            timeout=timeout, allow_error=True)
-        cursor = u32_from(ack, 4) if len(ack) >= 8 else offset
-        if ack[2] == 0:
-            return cursor
-        # 失败应答携带可续传偏移：页起始或固件当前游标，交由调用方限次重试。
-        if 0 <= cursor <= size:
-            return cursor
-        raise BootloaderError(ack[2], ack[3], ack, subcmd)
+                progress_cb(cursor, size, label)
+        return cursor
 
     def verify_table_header(self, addr, expect):
         raw = self.read_flash(addr, SWA_TBL_HEADER_SIZE)
@@ -690,24 +740,13 @@ class SwaFlashManager(BootloaderLink):
         resume = u32_from(ack, 4) if len(ack) >= 8 else 0
         if resume > size:
             raise RuntimeError("bootloader 续传偏移越界")
-        cursor = resume
-        fails = 0
-        while cursor < size:
-            page_room = page_size - ((addr + cursor) % page_size)
-            chunk = blob[cursor:min(cursor + CHUNK, cursor + page_room)]
-            new_cursor = self._data_ack(CMD_SWA_DATA, cursor, chunk, size)
-            if new_cursor > size:
-                raise RuntimeError("bootloader 返回的写入游标越界")
-            if new_cursor <= cursor:
-                fails += 1
-                if fails > WRITE_RETRIES:
-                    self._abort_write()
-                    raise RuntimeError("开关角表写入重试超限，已停止以免反复擦写 Flash")
-                cursor = new_cursor
-                continue
-            cursor = new_cursor
+
+        def _progress(done, total, _stage):
             if progress_cb:
-                progress_cb(cursor, size)
+                progress_cb(done, total)
+
+        self._write_with_verify(CMD_SWA_DATA, addr, page_size, blob, size,
+                                resume, _progress, "开关角表")
         self.command(bytes([FW_UPDATE_ID, CMD_SWA_FINISH]), timeout=5.0)
         self.verify_table_header(addr, {
             "name": name, "a_num": self._blob_dims(blob)[0],
@@ -735,23 +774,23 @@ class SwaFlashManager(BootloaderLink):
                      u32le(0x53415745), timeout=8.0)
 
     @staticmethod
-    def _first_fit(cand, size, occupied, data_end, page, label):
-        """从 cand 起按页粒度冲突检查寻找空闲地址（起始地址按 4 字节对齐）。
+    def _first_fit(cand, size, occupied, data_end, label):
+        """从 cand 起按字节区间冲突寻找空闲地址（4 字节对齐，紧邻打包）。
 
-        occupied 为 [(addr, size), ...]；区间覆盖的 Flash 页互斥（页是擦除单位）。
+        occupied 为 [(addr, size), ...]；允许不同表共享擦除页，只禁止区间重叠。
         """
         cand = (cand + 3) & ~3
         while True:
-            cand_last = ((cand + size + page - 1) // page) * page
             clash_end = None
             for addr, sz in occupied:
                 if sz <= 0:
                     continue
-                o_first = (int(addr) // page) * page
-                o_last = ((int(addr) + int(sz) + page - 1) // page) * page
-                if cand < o_last and o_first < cand_last:
-                    if clash_end is None or o_last > clash_end:
-                        clash_end = o_last
+                start = int(addr)
+                end = start + int(sz)
+                if cand < end and start < cand + size:
+                    aligned = (end + 3) & ~3
+                    if clash_end is None or aligned > clash_end:
+                        clash_end = aligned
             if clash_end is None:
                 if cand + size > data_end:
                     raise RuntimeError(f"{label} 搬运失败：数据区空闲空间不足")
@@ -759,19 +798,17 @@ class SwaFlashManager(BootloaderLink):
             cand = clash_end
 
     def _strategy_image_info(self, info):
-        """读取策略记录指向的镜像头并校验 magic；无有效镜像返回 None。"""
+        """读取策略记录指向的镜像头；镜像头无魔数，仅按字节数判定有效性。"""
         base = int(info.get("strategy_addr") or 0)
         if base <= 0:
             return None
         header = self.read_flash(base, MODFLASH_HEADER_SIZE)
         if len(header) < MODFLASH_HEADER_SIZE:
             return None
-        magic, crc32 = struct.unpack_from("<II", header, 0)
-        size = struct.unpack_from("<I", header, 24)[0]
-        if magic != MODFLASH_MAGIC or size < MODFLASH_HEADER_SIZE or \
-                base + size > self._data_end(info):
+        size = struct.unpack_from("<I", header, 12)[0]
+        if size < MODFLASH_HEADER_SIZE or base + size > self._data_end(info):
             return None
-        return {"addr": base, "size": int(size), "crc32": crc32}
+        return {"addr": base, "size": int(size)}
 
     # 固件写入前的布局重排：固件 | 策略预留区 | 开关角表区。
     # 策略镜像被新固件覆盖时搬到固件末端（不低于旧固件占用末端）；
@@ -810,7 +847,7 @@ class SwaFlashManager(BootloaderLink):
             blob = self.read_flash(e["addr"], e["size"])
             cand = self._first_fit(write_floor, e["size"],
                                    avoid + strat_busy + placed, data_end,
-                                   page, f"开关角表 {e['name']}")
+                                   f"开关角表 {e['name']}")
             self.write_table(cand, blob, e["crc32"], e["name"],
                              progress_cb=(lambda c, s, _n=e["name"]:
                                           progress_cb(c, s, f"搬运开关角表 {_n}"))
@@ -825,162 +862,345 @@ class SwaFlashManager(BootloaderLink):
             blob = self.read_flash(strat["addr"], strat["size"])
             if progress_cb:
                 progress_cb(0, strat["size"], "搬运调制策略镜像")
-            self.write_blob(strat_dst, blob, strat["crc32"],
+            # bootloader 以自算 CRC 落 meta，此处按同一 CRC-32 算法提供传输校验值。
+            self.write_blob(strat_dst, blob, zlib.crc32(blob) & 0xFFFFFFFF,
                             progress_cb=(lambda c, s: progress_cb(c, s, "搬运调制策略镜像"))
                             if progress_cb else None)
             moved_strategy = strat["size"]
         return {"moved_tables": moved_tables, "moved_strategy": moved_strategy,
                 "fw_end": fw_end, "table_low": new_table_low}
 
-    def _build_spec_entries(self, specs, old_entries, info):
-        """把待烧录清单换算为最终目录项与需要写入的项。"""
-        page = info["page_size"]
+    # 以目标清单同步 Flash 开关角表（SSD 日志式空间管理）：
+    # 内嵌表固定在表区底部紧凑排布；内容未变的表原位保留不重写；新增/变化的
+    # 表从上次用户表末尾之后追加，追加不下时回绕到表区底部利用空洞；只有空闲
+    # 空间不足时才整理（GC）为连续布局。策略区与表区保持紧邻，碎片按需保留。
+    def sync_tables(self, specs, progress_cb=None):
+        info = self.info()
         data_end = self._data_end(info)
-        old_by_name = {e["name"]: e for e in old_entries}
-        keep_entries = []
-        write_items = []
+        bottom = min(int(info["table_start"]), data_end)
+        old_entries = self.catalog_entries()
+        if len(specs) > min(SWA_CAT_MAX, info["cat_max"]):
+            raise RuntimeError(f"目录最多容纳 {min(SWA_CAT_MAX, info['cat_max'])} 张表")
+        old_by_name = {e["name"]: e for e in old_entries if int(e["size"]) > 0}
+
+        # 解析目标清单：blob 为 None 表示沿用设备上已有表，不重写内容。
+        desired = []
+        seen_names = set()
         for spec in specs:
             name = str(spec.get("name", "")).strip()
             if not name:
                 raise ValueError("待烧录开关角表缺少名称")
+            if name in seen_names:
+                raise ValueError(f"待烧录开关角表重名：{name}")
             if "," in name or len(name) > SWA_NAME_LEN - 1:
                 raise ValueError(f"开关角表名非法：{name!r}")
-            blob = spec.get("blob")
+            seen_names.add(name)
             old = old_by_name.get(name)
+            blob = spec.get("blob")
             if blob is None:
-                # 只保留设备上已有表，不重写其内容
                 if old is None:
                     raise RuntimeError(f"本地无 {name} 的表数据，无法新建该表")
-                keep_entries.append(dict(old, name=name))
+                desired.append({
+                    "name": name, "size": int(old["size"]), "crc32": int(old["crc32"]),
+                    "a_num": int(old["a_num"]), "seg_num": int(old["seg_num"]),
+                    "blob": None, "old": old,
+                })
                 continue
             header = parse_table_header(blob)
             if header["name"] != name:
                 raise ValueError(f"表头名称 {header['name']!r} 与请求名称 {name!r} 不一致")
-            crc = header["crc32"]
-            size = len(blob)
-            spec_entry = {
-                "name": name, "addr": 0, "size": size, "crc32": crc,
+            desired.append({
+                "name": name, "size": len(blob), "crc32": header["crc32"],
                 "a_num": header["a_num"], "seg_num": header["seg_num"],
-            }
-            # 保留判定：内容一致且原区间完整落在表区 [table_start, data_end) 内；
-            # 落在表区之下的旧表按重写处理。地址不要求页对齐。
-            table_start = min(int(info["table_start"]), data_end)
-            unchanged = (
-                old is not None and old["size"] == size and old["crc32"] == crc and
-                old["a_num"] == header["a_num"] and old["seg_num"] == header["seg_num"] and
-                old["addr"] >= table_start and old["addr"] + size <= data_end)
-            if unchanged:
-                keep_entries.append(dict(old, name=name))
+                "blob": blob, "old": old,
+            })
+
+        # 内嵌表地址由固件上电供给固定规划，始终占用表区底部紧凑区间；
+        # 用户删除内嵌表后其区间同样保留，避免与固件供给布局冲突。
+        fixed_sizes = {}
+        for item in desired:
+            if item["name"] in DEFAULT_SWA_TABLES:
+                fixed_sizes[item["name"]] = item["size"]
+        for name in DEFAULT_SWA_TABLES:
+            if name in fixed_sizes:
+                continue
+            old = old_by_name.get(name)
+            if old is not None and int(old["size"]) > 0:
+                fixed_sizes[name] = int(old["size"])
+                continue
+            try:
+                path = {b["name"]: b["path"] for b in generator.list_csv_banks()}.get(name)
+                if path:
+                    fixed_sizes[name] = len(generator.build_table_blob(path)["blob"])
+            except Exception:
+                pass
+        fixed_offsets = {}
+        fixed_ranges = []
+        cursor = 0
+        for name in DEFAULT_SWA_TABLES:
+            size = fixed_sizes.get(name)
+            if size is None:
+                continue
+            cursor = (cursor + 3) & ~3
+            fixed_offsets[name] = bottom + cursor
+            fixed_ranges.append((bottom + cursor, size))
+            cursor += size
+        fixed_end = bottom + cursor
+        if any(item["name"] in DEFAULT_SWA_TABLES and item["name"] not in fixed_offsets
+               for item in desired):
+            raise RuntimeError("固件内嵌开关角表布局缺失，无法定位固定表区")
+
+        # 原地保留判定：内容与维度一致且区间合法；内嵌表还须位于固定规划地址。
+        keep = []
+        pending = []
+        for item in desired:
+            old = item["old"]
+            name = item["name"]
+            if name in DEFAULT_SWA_TABLES:
+                item["addr"] = fixed_offsets[name]
+                same = (old is not None and
+                        int(old["addr"]) == item["addr"] and
+                        int(old["size"]) == item["size"] and
+                        int(old["crc32"]) == item["crc32"] and
+                        int(old["a_num"]) == item["a_num"] and
+                        int(old["seg_num"]) == item["seg_num"])
             else:
-                write_items.append({"entry": spec_entry, "blob": blob, "old": old})
-        return keep_entries, write_items
+                same = (old is not None and
+                        int(old["size"]) == item["size"] and
+                        int(old["crc32"]) == item["crc32"] and
+                        int(old["a_num"]) == item["a_num"] and
+                        int(old["seg_num"]) == item["seg_num"] and
+                        int(old["addr"]) >= fixed_end and
+                        int(old["addr"]) + int(old["size"]) <= data_end)
+                if same:
+                    item["addr"] = int(old["addr"])
+            if same:
+                keep.append(item)
+            else:
+                pending.append(item)
 
-    # 以目标清单同步 Flash 开关角表：保留未变表、写入新增/变化表、删除未列出的表。
-    def sync_tables(self, specs, progress_cb=None):
-        info = self.info()
-        page = info["page_size"]
-        data_end = self._data_end(info)
-        # 表区为 [table_start, data_end)，表自表区底向上分配。
-        bottom = info["table_start"]
-        old_entries = self.catalog_entries()
-        if len(specs) > min(SWA_CAT_MAX, info["cat_max"]):
-            raise RuntimeError(f"目录最多容纳 {min(SWA_CAT_MAX, info['cat_max'])} 张表")
+        # 目录中需移除的旧表项：被删除、被替换或地址变化的表。
+        keep_addr = {item["name"]: int(item["addr"]) for item in keep}
+        stale = [e for e in old_entries if int(e["size"]) > 0 and
+                 (e["name"] not in keep_addr or
+                  int(e["addr"]) != keep_addr[e["name"]])]
 
-        keep_entries, write_items = self._build_spec_entries(specs, old_entries, info)
+        # 增量分配：待写用户表从上次写入末尾之后追加；追加不下回绕到表区底部填隙。
+        # 保留表原位不动，不主动搬移，碎片保留到空闲空间不足时再由 GC 整理。
+        occupied = list(fixed_ranges) + [
+            (int(item["addr"]), int(item["size"]))
+            for item in keep if item["name"] not in DEFAULT_SWA_TABLES]
+        old_user_ends = [int(e["addr"]) + int(e["size"]) for e in old_entries
+                         if int(e["size"]) > 0 and e["name"] not in DEFAULT_SWA_TABLES]
+        append_from = (max([fixed_end] + old_user_ends) + 3) & ~3
+        pending_users = [item for item in pending if item["name"] not in DEFAULT_SWA_TABLES]
+        need_gc = False
+        cursor = append_from
+        for item in pending_users:
+            size = item["size"]
+            addr = None
+            for start in (cursor, fixed_end):
+                try:
+                    addr = self._first_fit(start, size, occupied, data_end,
+                                           f"开关角表 {item['name']}")
+                    break
+                except RuntimeError:
+                    addr = None
+            if addr is None:
+                need_gc = True
+                break
+            item["addr"] = addr
+            occupied.append((addr, size))
+            cursor = (addr + size + 3) & ~3
 
-        # 已保留表与其它旧表所在页不可覆盖；新增/更新表自表区底向上分配并
-        # 依次避让，同名表原区间可复用（写表擦除页不得与现存表共享页）。
-        placed = []
-        placed_ranges = []
-        for item in write_items:
-            entry = item["entry"]
-            size = entry["size"]
-            old_other = [(e["addr"], e["size"]) for e in old_entries
-                         if e["name"] != entry["name"] and e["size"]]
-            candidate = self._first_fit(bottom, size, old_other + placed_ranges,
-                                        data_end, page, f"开关角表 {entry['name']}")
-            entry["addr"] = candidate
-            placed_ranges.append((candidate, size))
-            placed.append(item)
+        if need_gc:
+            return self._gc_compact_tables(desired, old_entries, info,
+                                           fixed_end, fixed_ranges,
+                                           progress_cb=progress_cb)
 
-        # 整批进度按累计字节统计，避免每张表都从 0 重新计数。
-        total_bytes = sum(item["entry"]["size"] for item in placed)
+        # 有旧表被删除/替换时先收敛目录为仅含保留表，释放其区间占用供新表复用。
+        if stale:
+            if progress_cb:
+                progress_cb(0, 1, "更新开关角表目录")
+            self.catalog_set(0xFFFF, "", 0, 0, 0, 0, 0)
+            keep_ordered = [item for item in desired if item["name"] in keep_addr]
+            for idx, item in enumerate(keep_ordered):
+                self.catalog_set(idx, item["name"], item["addr"], item["size"],
+                                 item["crc32"], item["a_num"], item["seg_num"])
+
+        # 写入待写表数据（内嵌表 + 已分配地址的用户表），按累计字节报告进度。
+        total_bytes = sum(item["size"] for item in pending)
         done_bytes = 0
         if progress_cb:
-            progress_cb(0, total_bytes, "准备写入开关角表")
-
+            progress_cb(0, max(total_bytes, 1), "准备写入开关角表")
         written = []
-        for item in placed:
-            entry = item["entry"]
-            name = entry["name"]
+        for item in pending:
             base_bytes = done_bytes
 
             def _table_progress(done, size, _base=base_bytes,
-                                _name=name, _total=total_bytes):
+                                _name=item["name"], _total=total_bytes):
                 if progress_cb:
-                    progress_cb(_base + done, _total, f"写入 {_name}")
+                    progress_cb(_base + done, max(_total, 1), f"写入 {_name}")
 
-            self.write_table(entry["addr"], item["blob"], entry["crc32"],
-                             name, progress_cb=_table_progress if progress_cb else None)
-            done_bytes += entry["size"]
-            written.append(name)
+            self.write_table(item["addr"], item["blob"], item["crc32"],
+                             item["name"],
+                             progress_cb=_table_progress if progress_cb else None)
+            done_bytes += item["size"]
+            written.append(item["name"])
 
-        if progress_cb:
-            progress_cb(done_bytes, total_bytes, "写入目录")
-        # 目录顺序：保留原有条目顺序以稳定动态表 ID，新表追加到末尾。
-        desired_by_name = {}
-        for e in keep_entries:
-            desired_by_name[e["name"]] = {
-                "name": e["name"], "addr": e["addr"], "size": e["size"],
-                "crc32": e["crc32"], "a_num": e["a_num"], "seg_num": e["seg_num"],
-            }
-        for item in placed:
-            e = item["entry"]
-            desired_by_name[e["name"]] = e
-        desired = [desired_by_name[e["name"]] for e in old_entries
-                   if e["name"] in desired_by_name]
-        for spec in specs:
-            name = str(spec.get("name", "")).strip()
-            if name in desired_by_name and all(e["name"] != name for e in desired):
-                desired.append(desired_by_name[name])
+        desired_entries = [
+            {k: item[k] for k in ("name", "addr", "size", "crc32", "a_num", "seg_num")}
+            for item in desired
+        ]
 
         def entry_tuple(e):
-            return (e["name"], e["addr"], e["size"], e["crc32"], e["a_num"], e["seg_num"])
+            return (e["name"], int(e["addr"]), int(e["size"]), int(e["crc32"]),
+                    int(e["a_num"]), int(e["seg_num"]))
 
-        old_count = len(old_entries)
-        prefix_same = (len(desired) >= old_count and
-                       all(entry_tuple(desired[i]) == entry_tuple(old_entries[i])
-                           for i in range(old_count)))
-        if prefix_same:
-            # 未变化前缀原位保留，仅追加新增项，保持动态表 ID 稳定。
-            for idx in range(old_count, len(desired)):
-                e = desired[idx]
-                self.catalog_set(idx, e["name"], e["addr"], e["size"],
-                                 e["crc32"], e["a_num"], e["seg_num"])
-        else:
-            # 删除、重排或替换时先清空目录再逐项重建，避免中间态出现
-            # 重名或区间重叠项，保证 bootloader 的目录校验始终通过。
-            self.catalog_set(0xFFFF, "", 0, 0, 0, 0, 0)
-            for idx, e in enumerate(desired):
-                self.catalog_set(idx, e["name"], e["addr"], e["size"],
-                                 e["crc32"], e["a_num"], e["seg_num"])
+        # 最终目录按目标清单顺序：当前目录已是目标前缀时只追加，否则清空重写。
+        current = self.catalog_entries()
+        cur_list = [entry_tuple(e) for e in current]
+        want_list = [entry_tuple(e) for e in desired_entries]
+        if cur_list != want_list:
+            if progress_cb:
+                progress_cb(done_bytes, max(total_bytes, 1), "写入目录")
+            if len(cur_list) <= len(want_list) and want_list[:len(cur_list)] == cur_list:
+                for idx in range(len(cur_list), len(want_list)):
+                    e = desired_entries[idx]
+                    self.catalog_set(idx, e["name"], e["addr"], e["size"],
+                                     e["crc32"], e["a_num"], e["seg_num"])
+            else:
+                self.catalog_set(0xFFFF, "", 0, 0, 0, 0, 0)
+                for idx, e in enumerate(desired_entries):
+                    self.catalog_set(idx, e["name"], e["addr"], e["size"],
+                                     e["crc32"], e["a_num"], e["seg_num"])
 
-        # 回读目录逐项确认，不能只凭写入命令成功就认为完成。
         verify = self.catalog_entries()
-        if len(verify) != len(desired) or any(
-                entry_tuple(a) != entry_tuple(b) for a, b in zip(verify, desired)):
+        if len(verify) != len(desired_entries) or any(
+                entry_tuple(a) != entry_tuple(b)
+                for a, b in zip(verify, desired_entries)):
             raise RuntimeError("开关角表目录回读与目标清单不一致")
 
         deleted = [e["name"] for e in old_entries
-                   if all(d["name"] != e["name"] for d in desired)]
+                   if all(d["name"] != e["name"] for d in desired_entries)]
         if progress_cb:
-            progress_cb(done_bytes or 1, total_bytes or 1, "烧录完成")
+            progress_cb(max(done_bytes, 1), max(total_bytes, 1), "烧录完成")
         return {
-            "entries": desired,
+            "entries": desired_entries,
             "written": written,
             "deleted": deleted,
-            "size": sum(e["size"] for e in desired),
+            "size": sum(e["size"] for e in desired_entries),
+            "gc": False,
         }
+
+    # 空闲空间不足时的整理（GC）：用户表从表区底部连续重写，内嵌表保持固定。
+    # 仅在增量分配放不下时触发，避免为连续化而增加无谓擦写。
+    def _gc_compact_tables(self, desired, old_entries, info, fixed_end,
+                           fixed_ranges, progress_cb=None):
+        data_end = self._data_end(info)
+        kept_names = {item["name"] for item in desired
+                      if item["blob"] is None and item["old"] is not None}
+        user_items = [item for item in desired if item["name"] not in DEFAULT_SWA_TABLES]
+        cursor = fixed_end
+        for item in user_items:
+            cursor = (cursor + 3) & ~3
+            item["addr"] = cursor
+            cursor += item["size"]
+        if cursor > data_end:
+            raise RuntimeError(
+                f"开关角表空间不足：表区可用 {data_end - fixed_end} B，"
+                f"连续容纳全部表需要 {cursor - fixed_end} B")
+        # 先把需搬移表的旧数据读入内存，避免写入覆盖旧区间后无法读取。
+        for item in desired:
+            if item["blob"] is not None:
+                continue
+            old = item["old"]
+            if old is None:
+                raise RuntimeError(f"本地无 {item['name']} 的表数据，无法整理")
+            blob = self.read_flash(old["addr"], old["size"])
+            header = parse_table_header(blob)
+            if header["name"] != item["name"] or header["crc32"] != item["crc32"]:
+                raise RuntimeError(f"设备上的开关角表 {item['name']} 数据已失效，无法整理")
+            item["blob"] = blob
+        write_items = [
+            item for item in desired
+            if item["old"] is None or
+            int(item["old"]["addr"]) != int(item["addr"]) or
+            int(item["old"]["size"]) != int(item["size"]) or
+            int(item["old"]["crc32"]) != int(item["crc32"]) or
+            int(item["old"]["a_num"]) != int(item["a_num"]) or
+            int(item["old"]["seg_num"]) != int(item["seg_num"])
+        ]
+        total_bytes = sum(item["size"] for item in write_items)
+        done_bytes = 0
+        if progress_cb:
+            progress_cb(0, max(total_bytes, 1), "整理开关角表空间（GC）")
+        # 清空目录后先恢复内嵌表数据与目录项，再写用户表：目录中不含旧用户表项，
+        # 连续重写目标区间不会触发 bootloader 的区间冲突检查。
+        self.catalog_set(0xFFFF, "", 0, 0, 0, 0, 0)
+        embedded_items = [item for item in desired if item["name"] in DEFAULT_SWA_TABLES]
+        for item in embedded_items:
+            if item in write_items:
+                self._gc_write_item(item, done_bytes, total_bytes, progress_cb)
+                done_bytes += item["size"]
+        for idx, item in enumerate(embedded_items):
+            self.catalog_set(idx, item["name"], item["addr"], item["size"],
+                             item["crc32"], item["a_num"], item["seg_num"])
+        for item in user_items:
+            if item in write_items:
+                self._gc_write_item(item, done_bytes, total_bytes, progress_cb)
+                done_bytes += item["size"]
+        desired_entries = [
+            {k: item[k] for k in ("name", "addr", "size", "crc32", "a_num", "seg_num")}
+            for item in desired
+        ]
+
+        def entry_tuple(e):
+            return (e["name"], int(e["addr"]), int(e["size"]), int(e["crc32"]),
+                    int(e["a_num"]), int(e["seg_num"]))
+
+        current = self.catalog_entries()
+        cur_list = [entry_tuple(e) for e in current]
+        want_list = [entry_tuple(e) for e in desired_entries]
+        if cur_list != want_list:
+            if len(cur_list) <= len(want_list) and want_list[:len(cur_list)] == cur_list:
+                for idx in range(len(cur_list), len(want_list)):
+                    e = desired_entries[idx]
+                    self.catalog_set(idx, e["name"], e["addr"], e["size"],
+                                     e["crc32"], e["a_num"], e["seg_num"])
+            else:
+                self.catalog_set(0xFFFF, "", 0, 0, 0, 0, 0)
+                for idx, e in enumerate(desired_entries):
+                    self.catalog_set(idx, e["name"], e["addr"], e["size"],
+                                     e["crc32"], e["a_num"], e["seg_num"])
+        verify = self.catalog_entries()
+        if len(verify) != len(desired_entries) or any(
+                entry_tuple(a) != entry_tuple(b)
+                for a, b in zip(verify, desired_entries)):
+            raise RuntimeError("开关角表目录回读与目标清单不一致")
+        deleted = [e["name"] for e in old_entries
+                   if all(d["name"] != e["name"] for d in desired_entries)]
+        if progress_cb:
+            progress_cb(max(done_bytes, 1), max(total_bytes, 1), "烧录完成")
+        return {
+            "entries": desired_entries,
+            "written": [item["name"] for item in write_items],
+            "deleted": deleted,
+            "size": sum(e["size"] for e in desired_entries),
+            "gc": True,
+            "moved": [item["name"] for item in write_items if item["name"] in kept_names],
+        }
+
+    def _gc_write_item(self, item, done_bytes, total_bytes, progress_cb):
+        """GC 单表写入与进度回调。"""
+        def _table_progress(done, size, _base=done_bytes, _name=item["name"],
+                            _total=total_bytes):
+            if progress_cb:
+                progress_cb(_base + done, max(_total, 1), f"整理 {_name}")
+
+        self.write_table(item["addr"], item["blob"], item["crc32"], item["name"],
+                         progress_cb=_table_progress if progress_cb else None)
+
 
     # 更新 App 镜像，自动校验程序占用与开关角表余量。
     def update_firmware(self, image_path, progress_cb=None):
@@ -1014,33 +1234,121 @@ class SwaFlashManager(BootloaderLink):
                 (resume > 0 and u32_from(ack, 4) != resume):
             # 固件未沿用会话时从头写入
             resume = 0
-        cursor = resume
-        fails = 0
-        while cursor < size:
-            page_end = (cursor // info["page_size"] + 1) * info["page_size"]
-            chunk = image[cursor:min(cursor + CHUNK, page_end)]
-            new_cursor = self._data_ack(CMD_DATA, cursor, chunk, size)
-            if new_cursor > size:
-                raise RuntimeError("bootloader 返回的写入游标越界")
-            if new_cursor <= cursor:
-                fails += 1
-                if fails > WRITE_RETRIES:
-                    self._abort_write()
-                    raise RuntimeError("固件写入重试超限，已停止以免反复擦写 Flash")
-                cursor = new_cursor
-                continue
-            cursor = new_cursor
-            if progress_cb:
-                progress_cb(cursor, size, "写入 App 固件")
+        self._write_with_verify(CMD_DATA, info["app_base"], info["page_size"],
+                                image, size, resume, progress_cb, "写入 App 固件")
         if progress_cb:
             progress_cb(size, size, "校验固件 CRC32")
         ack = self.command(bytes([FW_UPDATE_ID, CMD_FINISH]), timeout=5.0)
         actual = u32_from(ack, 4) if len(ack) >= 8 else 0
         if actual != crc:
             raise RuntimeError(f"FINISH 返回镜像 CRC32 不一致：0x{actual:08X}")
+        # 串口更新固件是允许主动整理布局的时机：策略镜像紧邻新固件末端，
+        # 开关角表在表区连续排布，回收旧固件与旧策略留下的空洞。
+        settle = self.settle_firmware_layout(size, progress_cb=progress_cb)
         if progress_cb:
             progress_cb(size, size, "固件更新完成")
-        return {"size": size, "crc32": crc, "base": base}
+        return {"size": size, "crc32": crc, "base": base,
+                "moved_strategy": settle["moved_strategy"],
+                "moved_tables": settle["moved_tables"]}
+
+    # 固件写入后的布局整理：策略镜像对齐新固件末端，开关角表连续化。
+    def settle_firmware_layout(self, fw_size, progress_cb=None):
+        page = int(self.info()["page_size"])
+        app_base = int(self.info()["app_base"])
+        fw_end = app_base + ((int(fw_size) + page - 1) // page) * page
+        info = self.info()
+        moved_strategy = 0
+        strat = self._strategy_image_info(info)
+        if strat is not None and int(strat["addr"]) > fw_end:
+            # 新固件比旧固件小：策略镜像回收空洞，搬到紧邻固件末端的位置。
+            blob = self.read_flash(strat["addr"], strat["size"])
+            if progress_cb:
+                progress_cb(0, strat["size"], "整理调制策略镜像位置")
+            self.write_blob(fw_end, blob, zlib.crc32(blob) & 0xFFFFFFFF,
+                            progress_cb=(lambda c, s: progress_cb(
+                                c, s, "整理调制策略镜像位置"))
+                            if progress_cb else None)
+            moved_strategy = strat["size"]
+        moved_tables = self.compact_tables(progress_cb=progress_cb)
+        return {"moved_strategy": moved_strategy, "moved_tables": moved_tables}
+
+    # 开关角表连续化：内嵌表放回表区底部规划地址，用户表紧随其后连续排布。
+    # 仅在固件更新后调用（属于「固件更新时才搬移」的整理时机）；
+    # 布局已连续时不写任何 Flash。
+    def compact_tables(self, progress_cb=None):
+        info = self.info()
+        data_end = self._data_end(info)
+        bottom = min(int(info["table_start"]), data_end)
+        old_entries = self.catalog_entries()
+        old_by_name = {e["name"]: e for e in old_entries if int(e["size"]) > 0}
+        if not old_by_name:
+            return 0
+        # 目标顺序：内嵌表按固件规划顺序在前，其余表保持当前目录顺序。
+        ordered = [name for name in DEFAULT_SWA_TABLES if name in old_by_name]
+        ordered += [e["name"] for e in old_entries
+                    if int(e["size"]) > 0 and e["name"] not in DEFAULT_SWA_TABLES]
+        desired = []
+        for name in ordered:
+            e = old_by_name[name]
+            desired.append({
+                "name": name, "size": int(e["size"]), "crc32": int(e["crc32"]),
+                "a_num": int(e["a_num"]), "seg_num": int(e["seg_num"]),
+                "blob": None, "old": e,
+            })
+        # 内嵌表固定区间：被删除的内嵌表同样保留其规划区间。
+        fixed_sizes = {}
+        for item in desired:
+            if item["name"] in DEFAULT_SWA_TABLES:
+                fixed_sizes[item["name"]] = item["size"]
+        for name in DEFAULT_SWA_TABLES:
+            if name in fixed_sizes:
+                continue
+            old = old_by_name.get(name)
+            if old is not None and int(old["size"]) > 0:
+                fixed_sizes[name] = int(old["size"])
+                continue
+            try:
+                path = {b["name"]: b["path"] for b in generator.list_csv_banks()}.get(name)
+                if path:
+                    fixed_sizes[name] = len(generator.build_table_blob(path)["blob"])
+            except Exception:
+                pass
+        offsets = {}
+        fixed_ranges = []
+        cursor = 0
+        for name in DEFAULT_SWA_TABLES:
+            size = fixed_sizes.get(name)
+            if size is None:
+                continue
+            cursor = (cursor + 3) & ~3
+            offsets[name] = bottom + cursor
+            fixed_ranges.append((bottom + cursor, size))
+            cursor += size
+        fixed_end = bottom + cursor
+        for item in desired:
+            if item["name"] in offsets:
+                item["addr"] = offsets[item["name"]]
+        # 判定布局是否已连续：内嵌表在规划地址、用户表从内嵌区末端紧邻排布。
+        consecutive = True
+        check = fixed_end
+        for item in desired:
+            if item["name"] in offsets:
+                if int(item["old"]["addr"]) != int(item["addr"]):
+                    consecutive = False
+                    break
+                continue
+            check = (check + 3) & ~3
+            if int(item["old"]["addr"]) != check:
+                consecutive = False
+                break
+            check += item["size"]
+        if consecutive:
+            order = [e["name"] for e in old_entries if int(e["size"]) > 0]
+            if order == [item["name"] for item in desired]:
+                return 0
+        result = self._gc_compact_tables(desired, old_entries, info, fixed_end,
+                                         fixed_ranges, progress_cb=progress_cb)
+        return len(result.get("written", []))
 
 
 class FlashManagerTab(ttk.Frame):
@@ -1054,6 +1362,9 @@ class FlashManagerTab(ttk.Frame):
         self._busy = False
         self._layout_info = None   # 最近一次 bootloader 会话的分区信息
         self._layout_entries = []  # 最近一次会话读回的开关角表目录
+        self._flash_rows = None    # 最近一次占用条分段，供窗口缩放重绘
+        self._flash_total = 0
+        self._flash_bar_width = 0
 
         # 占用数据以设备回报为准，不写死容量。
         layout = ttk.Frame(self)
@@ -1064,6 +1375,8 @@ class FlashManagerTab(ttk.Frame):
         self.layout_canvas = Canvas(layout, height=34, highlightthickness=0,
                                     background="#0f172a")
         self.layout_canvas.pack(fill="x", pady=(2, 0))
+        # 画布宽度随窗口变化时按新宽度重绘，避免条形停留在初始布局宽度。
+        self.layout_canvas.bind("<Configure>", self._on_layout_canvas_configure)
         self.layout_legend = tk.Frame(layout)
         self.layout_legend.pack(fill="x", pady=(4, 0))
         self.layout_summary = tk.StringVar(
@@ -1109,16 +1422,18 @@ class FlashManagerTab(ttk.Frame):
         table_frame = ttk.Frame(self, height=240)
         table_frame.pack(fill="both", expand=True)
         table_frame.pack_propagate(False)
-        cols = ("name", "dims", "payload", "write", "crc", "addr")
+        cols = ("name", "dims", "payload", "write", "crc", "addr", "usage")
         self.tree = ttk.Treeview(table_frame, columns=cols, show="headings",
                                  selectmode="extended", height=11)
         for col, text, width in (
-                ("name", "表名", 170), ("dims", "a_num/seg_num", 105),
-                ("payload", "拟合数据(B)", 92), ("write", "写入块(B)", 88),
-                ("crc", "CRC32", 105), ("addr", "Flash 地址", 105)):
+                ("name", "表名", 160), ("dims", "a_num/seg_num", 100),
+                ("payload", "拟合数据(B)", 88), ("write", "写入块(B)", 84),
+                ("crc", "CRC32", 100), ("addr", "Flash 地址", 100),
+                ("usage", "策略引用", 150)):
             self.tree.heading(col, text=text)
-            self.tree.column(col, width=width, anchor="center" if col != "name" else "w",
-                             stretch=False)
+            self.tree.column(col, width=width,
+                             anchor="center" if col not in ("name", "usage") else "w",
+                             stretch=(col == "usage"))
         scroll = ttk.Scrollbar(table_frame, orient="vertical", command=self.tree.yview)
         self.tree.configure(yscrollcommand=scroll.set)
         self.tree.pack(side="left", fill="both", expand=True)
@@ -1174,15 +1489,33 @@ class FlashManagerTab(ttk.Frame):
                          table_limit - cursor))
         return segs
 
+    def _on_layout_canvas_configure(self, event):
+        """画布尺寸变化时按当前宽度重绘占用条，保持比例与窗口一致。"""
+        if not self._flash_rows:
+            return
+        if int(event.width) == self._flash_bar_width:
+            return
+        try:
+            self._draw_flash_bar(self._flash_rows, self._flash_total)
+        except tk.TclError:
+            pass
+
     def _draw_flash_bar(self, rows, total):
         """按地址顺序绘制横向占用条；每块标注起止地址，图例含名称/大小/占比。"""
+        self._flash_rows = list(rows)
+        self._flash_total = int(total or 0)
         canvas = self.layout_canvas
         canvas.delete("all")
         for child in self.layout_legend.winfo_children():
             child.destroy()
-        width = max(int(canvas.winfo_width()), 720)
+        # 宽度取画布实际宽度；布局未完成时按最小宽度占位，待 <Configure>
+        # 到达后按真实宽度重绘，避免条形停留在初始比例。
+        width = int(canvas.winfo_width())
         if width <= 1:
-            width = 720
+            width = 0
+        self._flash_bar_width = width
+        draw_width = width if width > 0 else 720
+        total = self._flash_total
         bar_h = 30
         addr_h = 26
         canvas.configure(height=bar_h + addr_h + 4)
@@ -1191,8 +1524,8 @@ class FlashManagerTab(ttk.Frame):
         for label, color, start, size in rows:
             if size <= 0:
                 continue
-            x0 = int(cursor * width / total) if total else 0
-            x1 = int((cursor + size) * width / total) if total else 0
+            x0 = int(cursor * draw_width / total) if total else 0
+            x1 = int((cursor + size) * draw_width / total) if total else 0
             if x1 <= x0:
                 x1 = x0 + 1
             canvas.create_rectangle(x0, 2, x1, 2 + bar_h, fill=color, outline="")
@@ -1208,9 +1541,13 @@ class FlashManagerTab(ttk.Frame):
                                    fill="#94a3b8", font=("Consolas", 6))
                 narrow_index += 1
             cursor += size
-        for label, color, start, size in rows:
+        # 图例按可用宽度自动换行：表多、空隙多时单行会被窗口截断。
+        legend_width = width if width > 0 else 720
+        per_row = max(1, legend_width // 230)
+        for idx, (label, color, start, size) in enumerate(rows):
             cell = tk.Frame(self.layout_legend)
-            cell.pack(side="left", padx=(0, 8))
+            cell.grid(row=idx // per_row, column=idx % per_row, sticky="w",
+                      padx=(0, 8), pady=1)
             tk.Frame(cell, width=12, height=12, background=color).pack(
                 side="left", padx=(0, 4))
             pct = (size * 100.0 / total) if total else 0.0
@@ -1413,8 +1750,44 @@ class FlashManagerTab(ttk.Frame):
         return int(size) if size else None
 
     # ---------- 列表展示 ----------
+    def _usage_lookup(self):
+        """从上位机取表占用并归一化为 {大写表名: [引用标签]}。"""
+        app = getattr(self, "app", None)
+        if app is None or not hasattr(app, "_table_usage_map"):
+            return {}
+        try:
+            raw = app._table_usage_map()
+        except Exception:
+            return {}
+        return {str(k).strip().upper(): v for k, v in raw.items()}
+
+    def _refresh_usage_column(self):
+        """仅刷新「策略引用」列，避免整表重建造成闪烁。"""
+        try:
+            if not self.tree.winfo_exists():
+                return
+        except tk.TclError:
+            return
+        children = self.tree.get_children()
+        if len(children) != len(self.draft):
+            self._update_rows()
+            return
+        usage = self._usage_lookup()
+        for iid in children:
+            try:
+                idx = int(iid)
+            except ValueError:
+                continue
+            if 0 <= idx < len(self.draft):
+                refs = usage.get(str(self.draft[idx]["name"]).strip().upper(), [])
+                values = list(self.tree.item(iid, "values"))
+                if values:
+                    values[-1] = "、".join(refs) if refs else "—"
+                    self.tree.item(iid, values=tuple(values))
+
     def _update_rows(self):
         self.tree.delete(*self.tree.get_children())
+        usage = self._usage_lookup()
         total_payload = 0
         total_write = 0
         for idx, row in enumerate(self.draft):
@@ -1425,12 +1798,14 @@ class FlashManagerTab(ttk.Frame):
             total_payload += int(payload or 0)
             total_write += int(write or 0)
             crc = row.get("crc32")
+            refs = usage.get(str(row["name"]).strip().upper(), [])
             self.tree.insert("", "end", iid=str(idx), values=(
                 row["name"], dims,
                 payload if payload is not None else "—",
                 write if write is not None else "—",
                 f"0x{crc:08X}" if crc is not None else "—",
                 f"0x{row['addr']:08X}" if row.get("addr") else "—",
+                "、".join(refs) if refs else "—",
             ))
         self.table_summary.set(
             f"共 {len(self.draft)} 张开关角表，拟合数据合计 {total_payload} B，"
@@ -1508,11 +1883,20 @@ class FlashManagerTab(ttk.Frame):
                 "exists": True, "origin": "flash",
             })
         self._refresh_local_diff()
+        # 动态表 ID 按固件目录顺序编号（新表追加在末尾），显示用的排序不能
+        # 改变映射顺序，否则策略下发的 bank ID 会指向错误的表。
+        self.flash_names = [str(e["name"]).strip() for e in entries
+                            if str(e.get("name", "")).strip()]
         self.draft.sort(key=lambda r: generator.bank_sort_key(r["name"]))
-        self.flash_names = [row["name"] for row in self.draft]
         set_flash_table_catalog(self.flash_names)
         self._draft_dirty = False
         self._update_rows()
+        # 目录已由设备确认：立即刷新策略选择下拉框，不依赖重连后再次读取
+        # （蓝牙 SPP 复位后首轮目录查询可能超时，否则下拉框会停留在旧表列表）。
+        try:
+            self.app._refresh_bank_choices()
+        except Exception:
+            pass
 
     def _select_all(self, selected):
         children = self.tree.get_children()
@@ -1565,8 +1949,13 @@ class FlashManagerTab(ttk.Frame):
     def _firmware_worker(self, manager, path):
         self.app._ui_on_main(lambda: self._set_status(f"开始更新固件：{os.path.basename(path)}"))
         result = manager.update_firmware(path, progress_cb=self._progress)
+        extra = ""
+        if result.get("moved_strategy"):
+            extra += f"，策略镜像整理 {result['moved_strategy']} B"
+        if result.get("moved_tables"):
+            extra += f"，表连续化 {result['moved_tables']} 张"
         self.app._ui_on_main(lambda: self._set_status(
-            f"固件写入完成：{result['size']} B，CRC32=0x{result['crc32']:08X}"))
+            f"固件写入完成：{result['size']} B，CRC32=0x{result['crc32']:08X}{extra}"))
         return result
 
     # ---------- 开关角表目录编辑 ----------
@@ -1716,6 +2105,28 @@ class FlashManagerTab(ttk.Frame):
         if not selection:
             self._set_status("请先选择要从目录中删除的开关角表")
             return
+        # 删除前检查占用：被调制策略引用的表先提示，真正降级在烧录后进行。
+        usage = self._usage_lookup()
+        in_use = []
+        for iid in selection:
+            try:
+                idx = int(iid)
+            except ValueError:
+                continue
+            if 0 <= idx < len(self.draft):
+                name = self.draft[idx]["name"]
+                refs = usage.get(str(name).strip().upper(), [])
+                if refs:
+                    in_use.append((name, refs))
+        if in_use:
+            detail = "\n".join(f"  · {n}：被{'、'.join(r)}引用" for n, r in in_use)
+            confirmed = messagebox.askyesno(
+                "开关角表正被调制策略使用",
+                "以下开关角表正被调制策略引用：\n" + detail +
+                "\n\n从待烧录清单移除并重新烧录后，引用段将降级为 ASYNC 固定 1000Hz。\n"
+                "（本操作仅修改待烧录清单，烧录前设备中的表仍然有效。）\n\n确认删除？")
+            if not confirmed:
+                return
         indexes = sorted((int(iid) for iid in selection), reverse=True)
         removed = []
         for idx in indexes:
@@ -1757,12 +2168,9 @@ class FlashManagerTab(ttk.Frame):
     def _flash_worker(self, manager, specs):
         self.app._ui_on_main(lambda: self._set_status(
             f"开始同步开关角表：目标 {len(specs)} 张 ..."))
-        if not specs:
-            manager.erase_all_tables()
-            self._progress(1, 1, "已清空动态表目录")
-            return {"entries": [], "written": [], "deleted": [], "erased": True}
-        plan = manager.sync_tables(specs, progress_cb=self._progress)
-        return plan
+        # 空清单同样走 sync_tables：只写有效空目录，不擦策略区与表数据，
+        # 也不擦除目录页，避免 App 上电把已删除的内嵌表重新供给。
+        return manager.sync_tables(specs, progress_cb=self._progress)
 
     def _on_flash_done(self, plan, snapshot=None):
         if plan is None:
@@ -1772,6 +2180,8 @@ class FlashManagerTab(ttk.Frame):
         self._apply_catalog_entries(plan.get("entries", []))
         msg = (f"烧录完成：目录 {len(plan.get('entries', []))} 张，"
                f"写入 {len(plan.get('written', []))} 张")
+        if plan.get("gc"):
+            msg += f"（空间不足已整理，搬移 {len(plan.get('moved', []))} 张）"
         if plan.get("deleted"):
             msg += f"，删除 {len(plan['deleted'])} 张"
         self._set_status(msg)

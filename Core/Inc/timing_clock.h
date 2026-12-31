@@ -86,7 +86,7 @@ static inline uint32_t TimingClock_CoreCyclesToUs(uint32_t cycles)
 /* 按经过的 DWT 周期与 0.1 Hz 单位频率推进电角度，
    相位交接不依赖固定 CPU 时钟常量，仅在原相位上累加 Q32 一圈内的增量。 */
 static inline uint32_t TimingClock_PhaseAdvanceQ32(uint32_t elapsed_core_cycles,
-                                                    uint16_t frequency_x10)
+                                                    uint32_t frequency_x10)
 {
     uint64_t cycles_per_turn_x10 = (uint64_t)TimingClock_CoreHz() * 10ULL;
     uint64_t scaled_cycles;

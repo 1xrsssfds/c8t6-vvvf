@@ -25,38 +25,17 @@ except ImportError:
 try:
     from .protocol_utils import (
         WAVE_STREAM_MAGIC, WAVE_STREAM_TYPE_PWM,
-        WAVE_STREAM_TYPE_EVENT, WAVE_STREAM_TYPE_DTC_COMPACT, WAVE_STREAM_TYPE_RESET,
+        WAVE_STREAM_TYPE_EVENT, WAVE_STREAM_TYPE_RESET,
         decode_wave_stream_frame, choose_scope_trigger,
         SQUARE_DUTY_SCALE,
     )
 except ImportError:
     from protocol_utils import (
         WAVE_STREAM_MAGIC, WAVE_STREAM_TYPE_PWM,
-        WAVE_STREAM_TYPE_EVENT, WAVE_STREAM_TYPE_DTC_COMPACT, WAVE_STREAM_TYPE_RESET,
+        WAVE_STREAM_TYPE_EVENT, WAVE_STREAM_TYPE_RESET,
         decode_wave_stream_frame, choose_scope_trigger,
         SQUARE_DUTY_SCALE,
     )
-
-def _iter_dtc_compact_records(payload, count):
-    """Yield (delta_ticks_8us, gate_state) from DTC compact event payload."""
-    offset = 0
-    for _ in range(int(count)):
-        if offset >= len(payload):
-            raise ValueError("DTC compact event payload is truncated")
-        header = payload[offset]
-        offset += 1
-        delta_code = (header >> 3) & 0x1F
-        state = header & 0x07
-        if delta_code == 31:
-            if offset + 2 > len(payload):
-                raise ValueError("DTC extended event is truncated")
-            delta_ticks = payload[offset] | (payload[offset + 1] << 8)
-            offset += 2
-        else:
-            delta_ticks = delta_code
-        yield delta_ticks, state
-    if offset != len(payload):
-        raise ValueError("DTC compact event payload has trailing bytes")
 
 
 class TractionLever(tk.Canvas):
@@ -251,7 +230,7 @@ class WaveformWindow(tk.Toplevel):
         self._stream_gap_pending = False
         # 一次性诊断：丢帧计数上升表示边沿丢失，链路停止丢帧前绘制的波形不可信。
         self._gap_logged = False
-        # 上位机侧触发合成用于无标记 EVENT/DTC-COMPACT 固件的回退。
+        # 上位机侧触发合成用于无 MCU 相位标记固件的回退。
         # DTC 固件每电周期发出 MCU Q32 相位标记，收到后以该标记作为权威触发。
         self._stream_mcu_marker_seen = False
         self._host_trigger_prev_level = 0
@@ -565,7 +544,9 @@ class WaveformWindow(tk.Toplevel):
         if frame_type == WAVE_STREAM_TYPE_RESET:
             mode_code = payload[0]
             self._stream_mode_code = mode_code
-            self.mode = {0: "NONE", 1: "EVENT", 2: "PWM", 3: "DTC-COMPACT"}.get(mode_code, "NONE")
+            # 复位帧载荷为固件 WaveCaptureMode_t 枚举值：
+            # 0=无输出 1=门极事件 2=逐载波 PWM 3=三相电流。
+            self.mode = {0: "NONE", 1: "EVENT", 2: "PWM", 3: "CURRENT"}.get(mode_code, "NONE")
             self._stream_seq = seq
             self._stream_dropped_reported = dropped
             # 关断复位是真实信号状态，不得保持旧轨迹。从 0 V 开始新的滚动视图，
@@ -584,13 +565,12 @@ class WaveformWindow(tk.Toplevel):
         packet_mode_code = {
             WAVE_STREAM_TYPE_EVENT: 1,
             WAVE_STREAM_TYPE_PWM: 2,
-            WAVE_STREAM_TYPE_DTC_COMPACT: 3,
         }.get(frame_type)
         if packet_mode_code is not None:
             if self._stream_mode_code not in (0, packet_mode_code) and self._stream_data_seen:
                 self._reset_stream_view(reset_export=False)
             self._stream_mode_code = packet_mode_code
-            self.mode = {1: "EVENT", 2: "PWM", 3: "DTC-COMPACT"}[packet_mode_code]
+            self.mode = {1: "EVENT", 2: "PWM", 3: "CURRENT"}[packet_mode_code]
 
         discontinuity = False
         if self._stream_seq is not None and seq != ((self._stream_seq + 1) & 0xFFFF):
@@ -634,19 +614,14 @@ class WaveformWindow(tk.Toplevel):
                 self._stream_export_records.append(("PWM", sample_abs - self._stream_origin_abs,
                     duty_u, duty_v, duty_w, period_us, int(marker), 0, self._stream_mode_code))
                 self._stream_abs_time += period_us / 1_000_000.0
-        elif frame_type in (WAVE_STREAM_TYPE_EVENT, WAVE_STREAM_TYPE_DTC_COMPACT):
-            if frame_type == WAVE_STREAM_TYPE_EVENT:
-                events = []
-                for index in range(count):
-                    packed = payload[index * 2] | (payload[index * 2 + 1] << 8)
-                    events.append(((packed >> 5) & 0x07FF,
-                                   packed & 0x0F,
-                                   bool(packed & 0x0010),
-                                   self.event_tick_cycles / self.core_clock_hz))
-            else:
-                # 兼容 type-3 协议。固件以全分辨率 type-2 EVENT 字配 MCU 相位标记发送 DTC。
-                events = [(ticks8, state, False, 8e-6)
-                          for ticks8, state in _iter_dtc_compact_records(payload, count)]
+        elif frame_type == WAVE_STREAM_TYPE_EVENT:
+            events = []
+            for index in range(count):
+                packed = payload[index * 2] | (payload[index * 2 + 1] << 8)
+                events.append(((packed >> 5) & 0x07FF,
+                               packed & 0x0F,
+                               bool(packed & 0x0010),
+                               self.event_tick_cycles / self.core_clock_hz))
             for delta_ticks, state, marker, seconds_per_tick in events:
                 self._stream_abs_time += delta_ticks * seconds_per_tick
                 event_abs = self._stream_abs_time
@@ -1575,8 +1550,6 @@ class FluxTrajectoryWindow(tk.Toplevel):
 
         if frame_type == WAVE_STREAM_TYPE_EVENT:
             self._process_event_payload(payload, count)
-        elif frame_type == WAVE_STREAM_TYPE_DTC_COMPACT:
-            self._process_dtc_compact_payload(payload, count)
         elif frame_type == WAVE_STREAM_TYPE_PWM:
             # 捕获环可能溢出（115200 链路慢于载波记录速率）。每丢一条记录都对应一段
             # 积分须推进的时间，否则轨道蠕动变形。固件上报丢帧数，用最近已知矢量以零阶
@@ -1613,27 +1586,6 @@ class FluxTrajectoryWindow(tk.Toplevel):
             if self._prev_edge_state is not None and dt_us > 0:
                 # 两个真实门极边沿之间的区间应用前一三相状态，按归一化单位积分其 alpha-beta
                 # 方向：Δψn = uαβ · dt / 2500 us。
-                v_alpha, v_beta = flux_voltage_vector(self._prev_edge_state)
-                self._flux_alpha += v_alpha * dt_us / NORMALIZED_FLUX_TIMEBASE_US
-                self._flux_beta += v_beta * dt_us / NORMALIZED_FLUX_TIMEBASE_US
-                if self._prev_edge_t is not None:
-                    self._traj.append((t, self._flux_alpha, self._flux_beta))
-            self._prev_edge_t = t
-            self._prev_edge_state = state
-
-    def _process_dtc_compact_payload(self, payload, count):
-        for delta_ticks8, state in _iter_dtc_compact_records(payload, count):
-            dt_us = delta_ticks8 * 8.0
-            seconds = dt_us * 1e-6
-            self._abs_time += seconds
-            t = self._abs_time
-            if self._pending_gap:
-                # 链路间断后首个边沿：跳过跨越丢失间隙的那一段歧义积分，随后恢复正常。
-                self._pending_gap = False
-                self._prev_edge_t = t
-                self._prev_edge_state = state
-                continue
-            if self._prev_edge_state is not None and dt_us > 0.0:
                 v_alpha, v_beta = flux_voltage_vector(self._prev_edge_state)
                 self._flux_alpha += v_alpha * dt_us / NORMALIZED_FLUX_TIMEBASE_US
                 self._flux_beta += v_beta * dt_us / NORMALIZED_FLUX_TIMEBASE_US
@@ -1811,26 +1763,14 @@ class FluxTrajectoryWindow(tk.Toplevel):
             source = "PWM 三相实测占空比 U/V/W（未反推）"
         else:
             source = "门极边沿 EVENT 三相完整状态"
-        mode_label = {0: "无输出", 1: "EVENT（门极）", 2: "PWM（占空比）"}.get(self._mode_code, "?")
-        ratio_note = ""
-        snapshot = getattr(self.app, "_latest_telemetry", None)
-        if snapshot is not None:
-            values = snapshot[0]
-            stamp = snapshot[1]
-            if len(values) >= 3 and (time.monotonic() - stamp) < 3.0:
-                try:
-                    mode_id = int(round(float(values[2])))
-                    modulation = float(values[1])
-                    if mode_id == 5 and math.isfinite(modulation):
-                        ratio_note = f"\nDTC 调制比 m={modulation:.3f}"
-                except (TypeError, ValueError, OverflowError):
-                    pass
+        mode_label = {0: "无输出", 1: "EVENT（门极）", 2: "PWM（占空比）",
+                      3: "三相电流"}.get(self._mode_code, "?")
         centre_note = ("自动居中=时间加权质心，仅整体平移、不改变形状；ψ=0 为真实重建原点"
                        if self._auto_center else "自动居中关闭：十字准线即真实 ψ=0 原点")
         info = ("ψn = ∫uαβ,n dt / 2500 µs（有效矢量归一化幅值=1）\n"
                 f"数据源：{source}\n"
                 f"数据流：{mode_label}   点数：{len(pts):,}（绘制 {len(poly) // 2:,}）\n"
-                f"峰值归一化半径：{max_r:.4f} n.u.{ratio_note}\n"
+                f"峰值归一化半径：{max_r:.4f} n.u.\n"
                 f"积分直流偏置 ψ0=({self._view_cx:.4f}, {self._view_cy:.4f}) n.u.  {centre_note}\n"
                 "仅显示归一化开关矢量积分轨迹，不代表 Wb 物理磁链；不使用 Vdc、Rs 或电流采样")
         canvas.create_text(margin + 4, margin + 4, text=info, anchor="nw",

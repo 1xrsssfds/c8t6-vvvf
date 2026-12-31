@@ -28,9 +28,9 @@ try:
         DYNAMIC_BANK_BASE, CSV_DISPLAY_TO_NAME,
         dynamic_table_names, cp_family_names, ep_family_names,
         is_cp_bank_id, is_ep_bank_id, is_ep_bank_name,
-        is_pending_display, strip_pending_tag,
-        dtc_shape_encode, dtc_shape_decode, dtc_edges_text,
-        DTC_EDGES_CIRCLE, DTC_EDGE_TEXT_CIRCLE,
+        is_pending_display, strip_pending_tag, is_removed_dynamic_table,
+        DTC_MODEL_LABELS, DTC_EDGES_CHOICES, DTC_BAND_HZ_X10_RANGE,
+        DTC_CLASSIC_MOD_LABELS, DTC_CLASSIC_MOD_CHOICES, DTC_JITTER_RANGE,
         FREQ_MAX_X10, CARRIER_MAX_X10, RANDOM_AMPLITUDE_MAX_X10,
         INTERVAL_SCALE, RANDOM_INTERVAL_MIN_US, RANDOM_INTERVAL_MAX_US,
     )
@@ -56,9 +56,9 @@ except ImportError:
         DYNAMIC_BANK_BASE, CSV_DISPLAY_TO_NAME,
         dynamic_table_names, cp_family_names, ep_family_names,
         is_cp_bank_id, is_ep_bank_id, is_ep_bank_name,
-        is_pending_display, strip_pending_tag,
-        dtc_shape_encode, dtc_shape_decode, dtc_edges_text,
-        DTC_EDGES_CIRCLE, DTC_EDGE_TEXT_CIRCLE,
+        is_pending_display, strip_pending_tag, is_removed_dynamic_table,
+        DTC_MODEL_LABELS, DTC_EDGES_CHOICES, DTC_BAND_HZ_X10_RANGE,
+        DTC_CLASSIC_MOD_LABELS, DTC_CLASSIC_MOD_CHOICES, DTC_JITTER_RANGE,
         FREQ_MAX_X10, CARRIER_MAX_X10, RANDOM_AMPLITUDE_MAX_X10,
         INTERVAL_SCALE, RANDOM_INTERVAL_MIN_US, RANDOM_INTERVAL_MAX_US,
     )
@@ -93,37 +93,24 @@ HFI_MAX_FREQUENCY_HZ = 48_000.0
 HFI_MIN_AMPLITUDE = 0.0
 HFI_MAX_AMPLITUDE = 2.0
 
-import dtc_geometry  # 上位机侧磁链轨迹几何生成（通用 12c+6 内折六边形族 / 圆）
+import dtc_geometry  # 上位机侧 DSC 磁链边界轨迹（18 态 / 6 态）
 
-# DTC 环宽参数与默认值（APK 环宽来源为固定宽度，过渡保持 0.3 s 低通与 0.1 s MODULATION 延迟）。
-#   FIXED_LOOP_WIDTH_MICROSECONDS = 1.1 us（与 APK 对齐；44.1 kHz 节拍）
-# APK 在 44.1 kHz 仿真步长上计算环宽，原始数值不能直接用于本 20 kHz 环。
-# 板卡 60 Hz 实测：0.5 us → 3912 Hz，8 us → 1838 Hz，20 us → 2058 Hz
-# （8 us 附近为平坦最低点，低于此值则为逐拍抖动，听感频率远高于 APK）。
-#     the APK).
-# loopWidthLowPassSeconds = 0.3 s（使能）；loopWidthDelaySeconds = 0.1 s（MODULATION）；
-# loopWidthSampleHoldEnabled = true；loopWidthUpdatesPerSecond = 4；
-# dtcLoopWidthCurveY1/Y2 = 1.1；dtcLoopWidthMPowX2 = 1.2（MAXIMUM_TRACKABLE_HEXAGON_FLUX_MI）
-#   FOLD                         = 10 deg  -> 十八边
-# DTC 字段表只描述"有哪些字段"以及选择器/开关的合法枚举，不携带参数值。
-# 每个数值都来自固件回读的 DTCFG/DTCGEONORM 块；固件行里没有该可选块时保持
-# 空值，下发时不附加该块，因此本机不会编造参数写回设备。
+# DTC 参数（DSC 核心，5 列 DTCFG）：滞环模型、磁链状态数、目标开关频率、
+# 调制比模式（V/f 自动 / 经典调制比）、滞环抖动强度；原 V/f 满调制基频选项
+# 替换为经典调制比模式选项，V/f 自动模式基频固定为 68 Hz。
+# 数值字段不携带默认值：只有从固件 DTCFG 回读或用户手工填满全部数值后才整块
+# 下发；固件行里没有 DTCFG 时保持空值、下发时不附加该块，本机不编造参数写回设备。
 DTC_DEFAULTS = {
-    "dtc_source": "FIXED_LOOP_WIDTH_MICROSECONDS", "dtc_width_us": "",
-    "dtc_smoothing": False, "dtc_lowpass": True, "dtc_sample_hold": True,
-    "dtc_delay_mode": "MODULATION", "dtc_delay_s": "",
-    "dtc_curve_enabled": False, "dtc_curve_y1": "", "dtc_curve_y2": "",
-    "dtc_curve_exp": "", "dtc_mpow_enabled": False, "dtc_mpow_a": "",
-    "dtc_mpow_x1": "", "dtc_mpow_x2": "", "dtc_mpow_y1": "",
-    "dtc_mpow_y2": "", "dtc_prewarm": False,
-    "dtc_fold_angle_deg": "", "dtc_flux_radius_norm": "",
-    "dtc_edges": "18", "dtc_ratio_limit_1f": False,
-    "dtc_flux_track_limit": "",
-    "dtc_lowpass_s": "", "dtc_updates_per_second": "",
-    "dtc_geometry_mode": "",
+    "dtc_model": DTC_MODEL_LABELS[0],
+    "dtc_edges": str(DTC_EDGES_CHOICES[0]),
+    "dtc_band_hz": "",
+    "dtc_classic_mod": DTC_CLASSIC_MOD_LABELS[0],
+    "dtc_jitter": "",
 }
-# DTCGEONORM field [7]，保留线协议布局，几何模式固定为 0。
-DTC_GEOMETRY_MODE_LABELS = ["固定边数"]
+# 下发时必须全部非空的数值字段（DTCFG 为定长 5 列）。
+DTC_NUMERIC_FIELDS = (
+    "dtc_band_hz", "dtc_jitter",
+)
 # SWAngle 计算型策略的两级选择与 EP 可选线协议字段 EDGE=<deg>（0..30°，仅 EP 生效）。
 # 它属于 SWAngle 频段，单独维护，不会被写进 DTC 参数行。
 SWA_DEFAULTS = {
@@ -132,220 +119,88 @@ SWA_DEFAULTS = {
     "swa_ep_edge_deg": "",
 }
 DTC_WIRE_SCALE = 1000
-# 磁链轨迹对下开放六边形/十八边形/圆形；圆形编码为线协议边数 1。
-DTC_EDGE_CHOICES = ("6", "18", DTC_EDGE_TEXT_CIRCLE)
+# 磁链状态数下拉候选：18 态（内折十八边形）/ 6 态（正六边形）。
+DTC_EDGE_CHOICES = tuple(str(edges) for edges in DTC_EDGES_CHOICES)
 
 
 def _dtc_protocol_fields(values):
-    """Serialize DTC-only controls. Integers keep the CSV protocol locale independent."""
-    # DTCFG 是定长 19 列，不能只发一部分：任何一列没从固件读到，就整块省略，
-    # 由固件按现有配置保留自身参数，本机不用默认值补齐。有值的 19 列全部
-    # 原样送回，避免回读-下发往返时丢掉设备上的设置。
-    _numeric = ("dtc_width_us", "dtc_delay_s", "dtc_curve_y1", "dtc_curve_y2",
-                "dtc_curve_exp", "dtc_mpow_a", "dtc_mpow_x1", "dtc_mpow_x2",
-                "dtc_mpow_y1", "dtc_mpow_y2")
+    """Serialize DTC-only controls as the fixed 5-column DTCFG block."""
     def _raw(key):
         v = values[key]
         return str(v.get() if hasattr(v, "get") else v).strip()
-    def _bool(key):
-        v = values[key]
-        return bool(v.get() if hasattr(v, "get") else v)
-    if any(not _raw(key) for key in _numeric):
+
+    # DTCFG 是定长 5 列：任一数值列没从固件读到或没填，就整块省略，由固件
+    # 按现有配置保留自身参数，本机不用默认值补齐。
+    if any(not _raw(key) for key in DTC_NUMERIC_FIELDS):
         return []
-    def number(key, label, scale=1000, low=0, high=10_000_000):
-        value = scaled(values[key].get() if hasattr(values[key], "get") else values[key], scale, label)
+    model_text = _raw("dtc_model")
+    if model_text not in DTC_MODEL_LABELS:
+        raise ValueError("DTC 滞环模型无效")
+    edges_text = _raw("dtc_edges")
+    if edges_text not in DTC_EDGE_CHOICES:
+        raise ValueError("DTC 磁链状态数只支持 18/6")
+
+    def fixed_point(key, label, scale, low, high):
+        value = scaled(_raw(key), scale, label)
         if not low <= value <= high:
             raise ValueError(f"{label} 超出允许范围")
         return value
-    source = {"FIXED_LOOP_WIDTH_MICROSECONDS": 0, "MODULATION": 1}.get(
-        values["dtc_source"].get() if hasattr(values["dtc_source"], "get") else values["dtc_source"])
-    delay_mode_value = values["dtc_delay_mode"].get() if hasattr(values["dtc_delay_mode"], "get") else values["dtc_delay_mode"]
-    delay_mode = {"OFF": 0, "FREQUENCY": 1, "MODULATION": 2, "BOTH": 3}.get(delay_mode_value)
-    if delay_mode is None and delay_mode_value == "FIXED_DELAY":
-        legacy_delay_enabled = values.get("dtc_variable_delay", False)
-        legacy_delay_enabled = legacy_delay_enabled.get() if hasattr(legacy_delay_enabled, "get") else legacy_delay_enabled
-        delay_mode = 3 if legacy_delay_enabled else 0
-    if source is None or delay_mode is None:
-        raise ValueError("DTC 环宽来源或延迟模式无效")
-    def flag(key):
-        v = values[key].get() if hasattr(values[key], "get") else values[key]
-        return "1" if bool(v) else "0"
-    def option(key):
-        v = values[key]
-        return v.get() if hasattr(v, "get") else v
-    width = number("dtc_width_us", "DTC 环宽微秒", 1000, 1, 100_000_000)
-    delay = number("dtc_delay_s", "DTC 延迟时间", 1000, 0, 600)
-    cy1 = number("dtc_curve_y1", "DTC 频率曲线 Y1", 1000, 0, 10_000_000)
-    cy2 = number("dtc_curve_y2", "DTC 频率曲线 Y2", 1000, 0, 10_000_000)
-    cexp = number("dtc_curve_exp", "DTC 频率曲线指数", 1000, 50, 8000)
-    ma = number("dtc_mpow_a", "DTC 调制比幂指数 A", 1000, 50, 8000)
-    mx1 = number("dtc_mpow_x1", "DTC 调制比曲线 X1", 1000, 0, 2000)
-    mx2 = number("dtc_mpow_x2", "DTC 调制比曲线 X2", 1000, 1, 2000)
-    my1 = number("dtc_mpow_y1", "DTC 调制比曲线 Y1", 1000, 0, 10_000_000)
-    my2 = number("dtc_mpow_y2", "DTC 调制比曲线 Y2", 1000, 0, 10_000_000)
-    if mx2 <= mx1:
-        raise ValueError("DTC 调制比曲线必须满足 X2 > X1")
-    # DTCFG 第 5 列为可变延迟选项位。默认 MODULATION 延迟（0.1 s）使能该位，
-    # 故由模式推导；固件要求该位与非 OFF 延迟模式同时满足才延迟环宽变化。
-    variable_delay = "1" if delay_mode != 0 else "0"
-    parts = ["DTCFG", str(source), str(width), flag("dtc_smoothing"), flag("dtc_lowpass"),
-             flag("dtc_sample_hold"), variable_delay, str(delay_mode), str(delay),
-             flag("dtc_curve_enabled"), str(cy1), str(cy2), str(cexp), flag("dtc_mpow_enabled"),
-             str(ma), str(mx1), str(mx2), str(my1), str(my2), flag("dtc_prewarm")]
-    # 几何块 fold/radius 是 DTCGEONORM 的起点，两项都读到才追加。其后的可选
-    # 字段必须按固件顺序连续追加：固件是按位置顺序解析的，跳过中间一项会让
-    # 后面的数字错列，因此在第一个没读到的字段处停止（读到的必然是前缀）。
-    if not (_raw("dtc_fold_angle_deg") and _raw("dtc_flux_radius_norm")):
-        return parts
-    geo = [str(number("dtc_fold_angle_deg", "DTC 折角 FOLD（度）", 1000, 1000, 20000)),
-           str(number("dtc_flux_radius_norm", "DTC 无量纲轨迹基准半径", 1000, 1, 4000))]
 
-    def _flux_track():
-        try:
-            value = int(_raw("dtc_flux_track_limit"))
-        except (TypeError, ValueError) as exc:
-            raise ValueError("DTC 频率降低标定 K 必须为整数") from exc
-        if not 1 <= value <= 100_000_000:
-            raise ValueError("DTC 频率降低标定 K 超出允许范围（1～100000000）")
-        return str(value)
-
-    def _updates():
-        try:
-            value = int(_raw("dtc_updates_per_second"))
-        except (TypeError, ValueError) as exc:
-            raise ValueError("DTC 环宽刷新频率必须为整数") from exc
-        if not 1 <= value <= 100:
-            raise ValueError("DTC 环宽刷新频率超出允许范围（1～100 Hz）")
-        return str(value)
-
-    def _geometry_mode():
-        label = option("dtc_geometry_mode")
-        if label not in DTC_GEOMETRY_MODE_LABELS:
-            raise ValueError("DTC 几何模式无效")
-        return str(DTC_GEOMETRY_MODE_LABELS.index(label))
-
-    tail = (
-        ("dtc_edges", lambda: str(dtc_shape_encode(option("dtc_edges"),
-                                                   _bool("dtc_ratio_limit_1f")))),
-        ("dtc_flux_track_limit", _flux_track),
-        ("dtc_lowpass_s", lambda: str(number("dtc_lowpass_s", "DTC 环宽低通时间", 1000, 0, 600))),
-        ("dtc_updates_per_second", _updates),
-        ("dtc_geometry_mode", _geometry_mode),
-    )
-    for key, build in tail:
-        if not _raw(key):
-            break
-        geo.append(build())
-    return parts + ["DTCGEONORM"] + geo
+    # 界面输入 Hz，线协议按 0.1 Hz 标度下发：0.1～5000 Hz -> 1～50000。
+    band_x10 = fixed_point(
+        "dtc_band_hz", "DTC 目标开关频率", 10, *DTC_BAND_HZ_X10_RANGE)
+    classic_text = _raw("dtc_classic_mod")
+    if classic_text not in DTC_CLASSIC_MOD_LABELS:
+        raise ValueError("DTC 调制比模式无效")
+    classic = DTC_CLASSIC_MOD_LABELS.index(classic_text)
+    jitter_x1000 = fixed_point(
+        "dtc_jitter", "DTC 抖动强度", 1000,
+        int(round(DTC_JITTER_RANGE[0] * 1000)),
+        int(round(DTC_JITTER_RANGE[1] * 1000)))
+    return [
+        "DTCFG",
+        str(DTC_MODEL_LABELS.index(model_text)),
+        str(edges_text),
+        str(band_x10),
+        str(classic),
+        str(jitter_x1000),
+    ]
 
 
 def _load_dtc_protocol_fields(fields, start, values):
-    """Load optional DTCFG; rows without it leave the DTC fields unread."""
+    """Load the fixed 5-column DTCFG block; rows without it leave DTC unread."""
     if start >= len(fields) or fields[start] != "DTCFG":
         return start
-    if len(fields) - start < 20:
+    if len(fields) - start < 6:
         raise ValueError("DTC 参数字段不完整")
-    t = fields[start + 1:start + 20]
+    t = fields[start + 1:start + 6]
     try:
         ints = [int(x) for x in t]
     except ValueError as exc:
         raise ValueError("DTC 参数字段必须为整数编码") from exc
-    if ints[0] not in (0, 1) or any(v not in (0, 1) for v in (ints[2], ints[3], ints[4], ints[5], ints[8], ints[12], ints[18])) or ints[6] not in (0, 1, 2, 3):
-        raise ValueError("DTC 枚举或布尔字段无效")
-    if not (1 <= ints[1] <= 100_000_000 and 0 <= ints[7] <= 600 and
-            0 <= ints[9] <= 10_000_000 and 0 <= ints[10] <= 10_000_000 and
-            50 <= ints[11] <= 8000 and 50 <= ints[13] <= 8000 and
-            0 <= ints[14] < ints[15] <= 2000 and
-            0 <= ints[16] <= 10_000_000 and 0 <= ints[17] <= 10_000_000):
+    if ints[0] not in (0, 1) or ints[1] not in DTC_EDGES_CHOICES:
+        raise ValueError("DTC 枚举字段无效")
+    band_x10 = ints[2]
+    classic = ints[3]
+    if classic > 1:
+        # 旧版固件行：第 4 列为满调制基频×10（48.0～85.0 Hz），第 3 列为
+        # 整数 Hz；按 V/f 自动（等效于固定 68 Hz 基频）兼容，频率换算到
+        # 0.1 Hz 标度。
+        if not (480 <= classic <= 850 and 250 <= band_x10 <= 750):
+            raise ValueError("DTC 参数超出范围")
+        band_x10 *= 10
+        classic = 0
+    if not (DTC_BAND_HZ_X10_RANGE[0] <= band_x10 <= DTC_BAND_HZ_X10_RANGE[1]
+            and classic in DTC_CLASSIC_MOD_CHOICES
+            and int(round(DTC_JITTER_RANGE[0] * 1000)) <= ints[4]
+            <= int(round(DTC_JITTER_RANGE[1] * 1000))):
         raise ValueError("DTC 参数超出范围")
-    values["dtc_source"].set("FIXED_LOOP_WIDTH_MICROSECONDS" if ints[0] == 0 else "MODULATION")
-    values["dtc_width_us"].set(f"{ints[1] / 1000:g}")
-    for key, idx in (("dtc_smoothing",2),("dtc_lowpass",3),("dtc_sample_hold",4)):
-        values[key].set(bool(ints[idx]))
-    # 兼容 FIXED_DELAY 加使能位格式，将其转换为延迟模式枚举。
-    delay_mode = ints[6]
-    if ints[5] and delay_mode == 0:
-        delay_mode = 3
-    if "dtc_variable_delay" in values:
-        values["dtc_variable_delay"].set(False)
-    values["dtc_delay_mode"].set(("OFF", "FREQUENCY", "MODULATION", "BOTH")[delay_mode])
-    values["dtc_delay_s"].set(f"{ints[7] / 1000:g}")
-    values["dtc_curve_enabled"].set(bool(ints[8]))
-    for key, idx in (("dtc_curve_y1",9),("dtc_curve_y2",10),("dtc_curve_exp",11),
-                     ("dtc_mpow_a",13),("dtc_mpow_x1",14),("dtc_mpow_x2",15),
-                     ("dtc_mpow_y1",16),("dtc_mpow_y2",17)):
-        values[key].set(f"{ints[idx] / 1000:g}")
-    values["dtc_mpow_enabled"].set(bool(ints[12]))
-    values["dtc_prewarm"].set(bool(ints[18]))
-    next_pos = start + 20
-    # 几何扩展是可选的：没回读到的字段保持空值，下发时按顺序只追加读到的
-    # 前缀，固件对缺省项保留自身参数，本机不用默认值填充。先清空上一次的
-    # 读数，避免设备改了几何后本机还留着旧值。
-    for key in ("dtc_fold_angle_deg", "dtc_flux_radius_norm", "dtc_edges",
-                "dtc_flux_track_limit", "dtc_lowpass_s", "dtc_updates_per_second",
-                "dtc_geometry_mode"):
-        if key in values:
-            values[key].set("")
-    if "dtc_ratio_limit_1f" in values:
-        values["dtc_ratio_limit_1f"].set(False)
-    if next_pos < len(fields) and fields[next_pos] in ("DTCGEONORM", "DTCGEO"):
-        if len(fields) - next_pos < 3:
-            raise ValueError("DTC 几何参数字段不完整")
-        geometry_tag = fields[next_pos]
-        try:
-            fold_mdeg, encoded_radius = map(int, fields[next_pos + 1:next_pos + 3])
-        except ValueError as exc:
-            raise ValueError("DTC 几何参数必须为整数编码") from exc
-        if geometry_tag == "DTCGEO":
-            # 线协议标定：800 拍对应 80 mWb 基准半径。
-            radius_norm_x1000 = (encoded_radius * 1000 + 400) // 800
-            radius_valid = 1 <= encoded_radius <= 3000
-        else:
-            radius_norm_x1000 = encoded_radius
-            radius_valid = 1 <= radius_norm_x1000 <= 4000
-        if not (1000 <= fold_mdeg <= 20000 and radius_valid and
-                1 <= radius_norm_x1000 <= 4000):
-            raise ValueError("DTC 几何参数超出范围")
-        values["dtc_fold_angle_deg"].set(f"{fold_mdeg / 1000:g}")
-        values["dtc_flux_radius_norm"].set(f"{radius_norm_x1000 / 1000:g}")
-        next_pos += 3
-        # 可选第 4 字段 shape = edges*2 + options。仅含 3 个字段的行在形状字段后结束，
-        # 后面紧跟 HFI 组；只有纯数字才属于 DTCGEONORM，其余留给外层解析。
-        edges_value = None
-        ratio_limit_value = None
-        if next_pos < len(fields) and fields[next_pos].isdigit():
-            edges, ratio_limit = dtc_shape_decode(int(fields[next_pos]))
-            edges_value = dtc_edges_text(edges) if edges in (6, 18, DTC_EDGES_CIRCLE) else "18"
-            ratio_limit_value = ratio_limit
-            next_pos += 1
-        # 可选第 5 字段：1/f 频率降低标定 K。仅含 4 个字段的行在上一字段后结束，
-        # 后面紧跟 HFI 组；只有纯数字才属于 DTCGEONORM，其余留给外层解析。
-        if next_pos < len(fields) and fields[next_pos].isdigit():
-            flux_track = int(fields[next_pos])
-            if not (1 <= flux_track <= 100_000_000):
-                raise ValueError("DTC 频率降低标定 K 超出允许范围")
-            values["dtc_flux_track_limit"].set(str(flux_track))
-            next_pos += 1
-        # 可选第 6～8 字段：环宽低通时间(ms)、调度刷新频率(Hz)、几何模式。
-        # 顺序固定，遇到非数字（HFI 组）即停止，兼容省略后续字段的行。
-        for key, low, high, conv in (
-            ("dtc_lowpass_s", 0, 600, lambda v: f"{v / 1000:g}"),
-            ("dtc_updates_per_second", 1, 100, str),
-            ("dtc_geometry_mode", 0, len(DTC_GEOMETRY_MODE_LABELS) - 1,
-             lambda v: DTC_GEOMETRY_MODE_LABELS[v]),
-        ):
-            if not (next_pos < len(fields) and fields[next_pos].isdigit()):
-                break
-            value = int(fields[next_pos])
-            if not (low <= value <= high):
-                raise ValueError(f"DTC {key} 超出允许范围（{low}～{high}）")
-            values[key].set(conv(value))
-            next_pos += 1
-        if edges_value is not None and "dtc_edges" in values:
-            values["dtc_edges"].set(edges_value)
-        if ratio_limit_value is not None and "dtc_ratio_limit_1f" in values:
-            values["dtc_ratio_limit_1f"].set(bool(ratio_limit_value))
-    return next_pos
+    values["dtc_model"].set(DTC_MODEL_LABELS[ints[0]])
+    values["dtc_edges"].set(str(ints[1]))
+    values["dtc_band_hz"].set(f"{band_x10 / 10:g}")
+    values["dtc_classic_mod"].set(DTC_CLASSIC_MOD_LABELS[classic])
+    values["dtc_jitter"].set(f"{ints[4] / 1000:g}")
+    return start + 6
 # 有符号 32 位协议字段，每调制单位 1e6 计数。
 RATIO_WIRE_MAX_SCALED = 2_147_483_000
 RATIO_WIRE_MAX = RATIO_WIRE_MAX_SCALED / RATIO_SCALE
@@ -356,7 +211,7 @@ RATIO_WIRE_MAX = RATIO_WIRE_MAX_SCALED / RATIO_SCALE
 # THI_SINE：sin(x)+sin(3x)/6，固件增益 2/√3，m=1 为满量程。
 # THI_TRIANGLE：sin(x)+tri(3x)/6，固件增益 74099/65536 = 1.130665。
 # 开关角：多边形模型定义域 0..4/pi = 1.27324。
-# DTC：APK MAXIMUM_DTC_MODULATION_INDEX = 1.233。
+# DTC：DSC 几何上限 18 态 1.233（80805/65536），6 态 1.273（83443/65536）。
 # 方波：满量程 m ≈ 4/pi = 1.273，固件豁免钳位。
 SQRT3 = 3.0 ** 0.5
 THI_SINE_GAIN = 2.0 / SQRT3          # 1.1547005
@@ -445,6 +300,27 @@ def _load_hfi_protocol_fields(fields, start, enabled_var, frequency_var, amplitu
     amplitude_proportional_var.set(amplitude_proportional == 1)
     return start + 6
 
+def _apply_async_1000hz_fallback(editor, lost_name=""):
+    """策略段引用的开关角表已删除：该段改为 ASYNC 固定载波 1000 Hz。
+
+    只切换模式与载波参数，不改绑其它开关角表；调制比、波形与 HFI 保持原值。
+    lost_name 为被删除的表名：有效时记录到 lost_table 并在详情顶部显示红色降级提示。
+    """
+    editor.mode_var.set(MODE_FROM_CODE["ASYNC"])
+    editor.carrier_mode.set(CARRIER_FROM_CODE["FIXED"])
+    editor.carrier_fixed.set("1000")
+    editor.carrier_start.set("1000")
+    editor.carrier_end.set("1000")
+    editor.carrier_exp.set("1")
+    editor.random_enabled.set(False)
+    editor.bank.set(ALT_BANK_AUTO)
+    name = str(lost_name or "").strip()
+    if name and name.upper() not in ("UNKNOWN", "AUTO"):
+        editor.lost_table.set(name)
+        # 仅提示变化时详情签名不变，强制整版重建以显示红色降级提示行。
+        editor._detail_built = False
+
+
 class CascadeTierEditor(ttk.Frame):
     """One dynamic child strategy inside a CASCADE parent segment."""
 
@@ -474,6 +350,8 @@ class CascadeTierEditor(ttk.Frame):
             else:
                 setattr(self, key, tk.StringVar(value=default))
         self.swa_bank_family = tk.StringVar(value=BANK_FAMILY_CSV)
+        # 引用的开关角表被删除时的红色提示文本；空串表示不显示。
+        self.lost_table = tk.StringVar(value="")
         self.random_enabled = tk.BooleanVar(value=False)
         self.random_range = tk.StringVar(value="")
         self.random_interval = tk.StringVar(value="")
@@ -543,8 +421,20 @@ class CascadeTierEditor(ttk.Frame):
 
     def _sync_bank_to_mode(self):
         names = self._bank_candidates()
-        if names and self.bank.get() not in names:
-            self.bank.set(names[0])
+        if not names:
+            return
+        current = str(self.bank.get() or "").strip()
+        if current in names:
+            return
+        for name in names:
+            if str(name).strip().upper() == current.upper():
+                return
+        if (MODE_LABELS.get(self.mode_var.get(), "ASYNC") == "SWAngle" and
+                (is_removed_dynamic_table(current) or current.upper() == "UNKNOWN")):
+            # 引用的开关角表已被删除：该子策略改为 ASYNC 固定 1000 Hz，不改绑其它表。
+            _apply_async_1000hz_fallback(self, current)
+            return
+        self.bank.set(names[0])
 
     def refresh_fields(self):
         self._sync_bank_to_mode()
@@ -552,6 +442,13 @@ class CascadeTierEditor(ttk.Frame):
             w.destroy()
         mode = MODE_LABELS.get(self.mode_var.get(), "ASYNC")
         row = 0
+        lost = self.lost_table.get().strip()
+        if lost:
+            ttk.Label(self.detail,
+                      text=f"开关角表 {lost} 已删除，本子策略已降级为 ASYNC 固定 1000 Hz",
+                      foreground="#d32f2f").grid(
+                row=row, column=0, columnspan=2, sticky="w", padx=3, pady=2)
+            row += 1
 
         def field(label, var, values=None, width=14):
             nonlocal row
@@ -620,6 +517,7 @@ class CascadeTierEditor(ttk.Frame):
             "hfi_amplitude": self.hfi_amplitude.get(),
             "hfi_harmonic_proportional": self.hfi_harmonic_proportional.get(),
             "hfi_amplitude_proportional": self.hfi_amplitude_proportional.get(),
+            "lost_table": self.lost_table.get(),
             APK_EXT_KEY: dict(self.extras),
         }
 
@@ -714,8 +612,13 @@ class CascadeTierEditor(ttk.Frame):
         self.carrier_fixed.set(unscale(fields[11], FREQ_SCALE))
         self.sync_ratio.set(fields[14])
         bank_wire = fields[15]
-        self.bank.set(bank_wire if bank_wire and bank_wire != "AUTO"
-                      else (ALT_BANKS[0] if ALT_BANKS else ""))
+        if bank_wire.upper() == "UNKNOWN" or is_removed_dynamic_table(bank_wire):
+            # 引用的开关角表已删除（或固件无法解析该 bank）：
+            # 该子策略改为 ASYNC 固定载波 1000 Hz，不改绑其它表。
+            _apply_async_1000hz_fallback(self, bank_wire)
+        else:
+            self.bank.set(bank_wire if bank_wire and bank_wire != "AUTO"
+                          else (ALT_BANKS[0] if ALT_BANKS else ""))
         self.random_enabled.set(fields[16] == "1")
         self.random_range.set(unscale(fields[17], FREQ_SCALE))
         self.random_interval.set(unscale(fields[18], INTERVAL_SCALE))
@@ -786,6 +689,8 @@ class SegmentEditor(ttk.Frame):
         self.square_pwm = tk.StringVar(value=SQUARE_PWM_FROM_CODE[SQUARE_PWM_DEFAULT])
         # 与级联层使用同一份生成目录，不写死 bank 索引。
         self.bank = tk.StringVar(value=(BANKS[-1] if BANKS else ""))
+        # 引用的开关角表被删除时的红色提示文本；空串表示不显示。
+        self.lost_table = tk.StringVar(value="")
         # 所有模式都须保留 DTC 控件，不只显示 DTC 段时存在：变更跟踪与 _add_dtc_fields()
         # 均无条件读取，控件仅在 DTC 段 packing；与 CascadeTierEditor.__init__ 一致。
         for key, default in DTC_DEFAULTS.items():
@@ -796,15 +701,15 @@ class SegmentEditor(ttk.Frame):
         for key, default in SWA_DEFAULTS.items():
             setattr(self, key, tk.StringVar(value=default))
         self.dtc_geometry_hint = tk.StringVar(value="")
-        # 磁链轨迹预览直接跟随 dtc_edges 实际下发值，不设独立形状选择。
+        # DSC 磁链边界预览跟随 dtc_edges 与相关 DTC 参数。
         self._dtc_preview_canvas = None
         self._dtc_preview_after_id = None
         self._sync_bank_to_mode()
         self._update_dtc_geometry_hint()
-        # DTC 预览只在 DTC 面板真正存在时绘制；批量回填会连续写十几个变量，
+        # DTC 预览只在 DTC 面板真正存在时绘制；批量回填会连续写多个变量，
         # 合并到一次空闲回调，避免每个 trace 都同步重画整张轨迹。
-        for var in (self.dtc_fold_angle_deg, self.dtc_flux_radius_norm,
-                    self.dtc_edges, self.dtc_ratio_limit_1f,
+        for var in (self.dtc_model, self.dtc_edges, self.dtc_band_hz,
+                    self.dtc_classic_mod, self.dtc_jitter,
                     self.freq_start, self.freq_end):
             var.trace_add("write", lambda *_: self._schedule_dtc_preview())
         common = ttk.LabelFrame(self, text="频段", padding=4)
@@ -943,7 +848,8 @@ class SegmentEditor(ttk.Frame):
         """bank 不在当前模式候选集时重置为该组第一项，避免跨模式残留旧选择。
 
         计算型名（CP/EP）与动态表名都按名称匹配候选集，不依赖 ALT_BANK_TO_ID
-        （它只收录动态表）；匹配不上才重置。
+        （它只收录动态表）；匹配不上才重置。若当前 bank 是已删除的动态表
+        （或固件回报 UNKNOWN），按约定改为 ASYNC 固定 1000 Hz 而不改绑其它表。
         """
         names = self._bank_candidates()
         if not names:
@@ -954,20 +860,20 @@ class SegmentEditor(ttk.Frame):
         for name in names:
             if str(name).strip().upper() == current.upper():
                 return
+        if (MODE_LABELS.get(self.mode_var.get(), "ASYNC") == "SWAngle" and
+                (is_removed_dynamic_table(current) or current.upper() == "UNKNOWN")):
+            _apply_async_1000hz_fallback(self, current)
+            return
         self.bank.set(names[0])
 
     def _dtc_edges_for_preview(self) -> tuple[int, str]:
-        """返回 (线协议边数编码, 说明)。6/18 为多边形，圆形编码为 1。"""
-        text = str(self.dtc_edges.get()).strip().upper()
-        if text in ("圆", "圆形", "CIRCLE") or text == str(DTC_EDGES_CIRCLE):
-            return DTC_EDGES_CIRCLE, "圆形磁链"
-        try:
-            edges = int(float(text))
-        except (TypeError, ValueError):
-            return 18, "按 18 边预览"
-        if edges not in (6, 18):
-            return 18, "边数只支持 6/18/圆，按 18 边预览"
-        return edges, f"固定{edges}边"
+        """返回 (磁链状态数 18/6, 说明)，与固件 DTCConfig_t.edges 一致。"""
+        text = str(self.dtc_edges.get()).strip()
+        if text == "6":
+            return 6, "6 态（正六边形磁链）"
+        if text == "18":
+            return 18, "18 态（内折十八边形磁链）"
+        return 18, "按 18 态预览"
 
     def _schedule_dtc_preview(self):
         if getattr(self, "_dtc_preview_after_id", None):
@@ -989,38 +895,24 @@ class SegmentEditor(ttk.Frame):
         self._draw_dtc_trajectory()
 
     def _update_dtc_geometry_hint(self):
-        try:
-            fold = float(self.dtc_fold_angle_deg.get())
-        except (TypeError, ValueError):
-            self.dtc_geometry_hint.set("FOLD 请输入 1～20°；POLYGON_K 将由 FOLD 自动计算。")
-            return
-        if not 1.0 <= fold <= 20.0:
-            self.dtc_geometry_hint.set("FOLD 允许范围为 1～20°；POLYGON_K = 1 − FOLD/60°。")
-            return
         edges, note = self._dtc_edges_for_preview()
-        k = 1.0 - fold / 60.0
-        extra = ""
-        if edges == DTC_EDGES_CIRCLE:
-            extra = " 圆形轨迹由固件 SVPWM 矢量合成，按 30 等分参考圆进入滞环 ISR，FOLD 不参与圆形构造。"
-        else:
-            fold_limit = dtc_geometry.max_fold_for_edges(edges)
-            if fold > fold_limit:
-                extra += f" FOLD 将被固件钳到 {fold_limit:.3f}° 以保持 {edges} 边可构造。"
+        model = str(self.dtc_model.get() or "").strip() or DTC_MODEL_LABELS[0]
+        band = str(self.dtc_band_hz.get()).strip() or "—"
+        classic = str(self.dtc_classic_mod.get()).strip() or DTC_CLASSIC_MOD_LABELS[0]
+        jitter = str(self.dtc_jitter.get()).strip() or "—"
         self.dtc_geometry_hint.set(
-            f"当前 POLYGON_K = {k:.6f}（K = 1 − FOLD/60°）；{note}。"
-            "固件按 FOLD + 边数用定点整数实时重建几何表并进入 DTC 滞环 ISR，"
-            "上位机预览与固件同构。"
-            "无量纲基准半径 R_n 只改变轨迹尺度，最终尺度为 R_n×调制比 m。"
-            "轨迹只开放六边形/十八边形/圆形，全频率按设置值重建，不做自动切换。"
-            "1/f 钳位为可选模式（默认关闭）。"
-            "运行中修改几何参数后，停止并重新启动 DTC 生效。" + extra)
+            f"DSC 核心：{model}，{note}（K = {dtc_geometry.DSC_K}）。"
+            f"目标开关频率 {band} Hz，调制比模式 {classic}，抖动强度 {jitter}。"
+            "固件按这组 DSC 参数在 20 kHz 控制节拍上运行 18 态/6 态磁链状态机，"
+            "上位机边界预览与固件 dsc_core_start() 入口分区同构。"
+            "运行中修改 DTC 参数后，停止并重新启动 DTC 生效。")
 
     def _draw_dtc_trajectory(self, canvas=None):
-        """在 DTC 面板内实时绘制通用 12c+6 内折六边形族磁链轨迹预览。
+        """在 DTC 面板内实时绘制 DSC 磁链边界预览（18 态 / 6 态）。
 
-        几何由 PC 端 dtc_geometry 生成，与固件 dtc.c::build_geometry() 同构；
-        固件会用同一组 FOLD + 边数在 ISR 中重建真实轨迹，不是仅上位机预览。
-        线协议只下发 DTCGEONORM 的 FOLD / 半径 / shape，不下发顶点表。
+        边界由 dtc_geometry.build_dsc_trajectory() 按固件 dsc_core_start()
+        的入口分区公式生成，与固件 18 态/6 态磁链状态机同构；线协议只下发
+        5 列 DTCFG，不下发顶点表。
         """
         if canvas is not None:
             self._dtc_preview_canvas = canvas
@@ -1032,47 +924,20 @@ class SegmentEditor(ttk.Frame):
         except (TypeError, tk.TclError):
             return
         canvas.delete("all")
-        cx, cy, R = w // 2, h // 2, min(w, h) // 2 - 18
+        cx, cy = w // 2, h // 2
+        # 单位圆参考（虚线），边界 6 态外接圆半径 2/√3≈1.1547，预留边距。
+        R = int(min(w, h) * 0.40)
 
-        # 参考圆（虚线）
-        canvas.create_oval(cx - R, cy - R, cx + R, cy + R, outline="#bbbbbb", dash=(3, 3))
-
+        canvas.create_oval(cx - R, cy - R, cx + R, cy + R,
+                           outline="#bbbbbb", dash=(3, 3))
         edges, note = self._dtc_edges_for_preview()
         try:
-            fold = float(self.dtc_fold_angle_deg.get())
-        except ValueError:
-            fold = 10.0
-        try:
-            radius = float(self.dtc_flux_radius_norm.get())
-        except ValueError:
-            radius = 1.0
-        # 预览严格跟随实际下发边数：圆形走 SVPWM 矢量合成轨迹，其余走 12c+6 内折族。
-        if edges == DTC_EDGES_CIRCLE:
-            kind, label = "CIRCLE", "圆形磁链(SVPWM 矢量合成)"
-        elif edges == 6:
-            kind, label = "HEX", "六边形(6边)"
-        else:
-            edges, label = 18, "内折十八边(DTC)"
-        if edges != DTC_EDGES_CIRCLE:
-            fold = min(fold, dtc_geometry.max_fold_for_edges(edges))
-        try:
-            # 预览以半径=1 绘制（避免 R>1 时溢出画布），真实半径在标题中标注。
-            if edges == DTC_EDGES_CIRCLE:
-                verts = dtc_geometry.build_flux_trajectory(kind, fold_deg=fold, radius=1.0)
-            else:
-                verts = dtc_geometry.build_flux_trajectory(edges=edges, fold_deg=fold, radius=1.0)
+            verts = dtc_geometry.build_dsc_trajectory(edges=edges)
         except Exception:
             verts = []
         vertex_count = len(verts)
-
         pts = []
-        seen = set()
         for vx, vy in verts:
-            # 去除相邻边共享的角点重复，避免画零长边、并精确计数。
-            key = (round(vx, 4), round(vy, 4))
-            if key in seen:
-                continue
-            seen.add(key)
             pts.append(cx + vx * R)
             pts.append(cy - vy * R)  # 画布 y 轴向下，取反
         if len(pts) >= 6:
@@ -1081,7 +946,7 @@ class SegmentEditor(ttk.Frame):
                 canvas.create_oval(pts[i] - 2, pts[i + 1] - 2,
                                    pts[i] + 2, pts[i + 1] + 2, fill="#1769aa")
         canvas.create_text(cx, h - 8,
-                           text=f"{label}（{vertex_count} 顶点，R={radius:.2f}）",
+                           text=f"{note}（{vertex_count} 顶点）",
                            fill="#333333")
 
     def set_editable(self, editable):
@@ -1142,51 +1007,41 @@ class SegmentEditor(ttk.Frame):
         row += 1
         ttk.Label(self.detail, foreground="#666666", text=(
             "各模式默认极限：SPWM/DPWM 1.000，THI_SINE 1.155，THI_TRIANGLE 1.131，"
-            "开关角/方波 1.273，DTC 1.233。"
+            "开关角/方波 1.273，DTC 18 态 1.233 / 6 态 1.273。"
             "THI 波形在固件内已归一化到峰值 1.0，下发时自动折算为原始 m（界面 1.155 → 固件 1.000）；"
             "起点/终点/固定值仍是固件原始 m（THI 填 1.000 即等效 1.155）。"),
             wraplength=900).grid(row=row, column=0, columnspan=2, sticky="w", padx=3, pady=2)
         return row + 1
 
     def _add_dtc_fields(self, row):
-        # 环宽数值与音调只由「DTC 高级参数」页的环宽—频率曲线决定，
-        # 本页不展示环宽来源/固定环宽/幂律曲线等入口；
-        # 对应字段仍参与 DTCFG 协议回读与回写，保持原有串口布局兼容。
+        # DTC 参数仅保留 5 项 DSC 核心参数：原 V/f 满调制基频选项替换为
+        # 经典调制比模式选项（V/f 自动模式基频固定 68 Hz）。
         ttk.Label(self.detail, foreground="#1f5fa9", text=(
-            "环宽与音调已统一到「DTC 高级参数」页的环宽—频率曲线中调整（可自由设定频率上限并光滑插值）。"),
+            "DSC 核心参数（5 列 DTCFG）：滞环模型、磁链状态数、"
+            "目标开关频率、调制比模式、滞环抖动强度。"),
             wraplength=900).grid(row=row, column=0, columnspan=4, sticky="w", padx=3, pady=2)
         row += 1
-        self.add_field(row, 0, "环宽平滑", self.dtc_smoothing, "check")
-        self.add_field(row, 1, "环宽低通", self.dtc_lowpass, "check")
+        self.add_field(row, 0, "滞环模型", self.dtc_model, "combo",
+                       DTC_MODEL_LABELS, 16)
+        self.add_field(row, 1, "磁链状态数（18 态/6 态）", self.dtc_edges, "combo",
+                       DTC_EDGE_CHOICES, width=16)
         row += 1
-        self.add_field(row, 0, "采样保持", self.dtc_sample_hold, "check")
-        self.add_field(row, 1, "延迟模式", self.dtc_delay_mode, "combo",
-                       ["OFF", "FREQUENCY", "MODULATION", "BOTH"], 18)
+        self.add_field(row, 0, "目标开关频率（Hz，0.1～5000，步进 0.1）", self.dtc_band_hz)
+        self.add_field(row, 1, "调制比模式", self.dtc_classic_mod, "combo",
+                       DTC_CLASSIC_MOD_LABELS, 16)
         row += 1
-        self.add_field(row, 0, "延迟时间 s", self.dtc_delay_s)
-        self.add_field(row, 1, "环宽低通时间 s", self.dtc_lowpass_s)
-        row += 1
-        self.add_field(row, 0, "环宽调度刷新 Hz（默认 4）", self.dtc_updates_per_second)
-        row += 1
-        self.add_field(row, 0, "几何模式", self.dtc_geometry_mode, "combo",
-                       DTC_GEOMETRY_MODE_LABELS, 30)
-        row += 1
-        self.add_field(row, 0, "磁链轨迹", self.dtc_edges, "combo",
-                       DTC_EDGE_CHOICES, width=18)
-        self.add_field(row, 1, "1/f 钳位（可选，默认关闭）", self.dtc_ratio_limit_1f, "check")
-        row += 1
-        self.add_field(row, 0, "1/f 降低拐点标定 K（拐点频率≈K/10000 Hz）", self.dtc_flux_track_limit)
-        self.add_field(row, 1, "内折折角 FOLD（°，1～20）", self.dtc_fold_angle_deg)
-        row += 1
-        self.add_field(row, 0, "无量纲轨迹基准半径 R（默认1.0 n.u.）", self.dtc_flux_radius_norm)
+        self.add_field(row, 0, "滞环抖动强度（0～1.6）", self.dtc_jitter)
         row += 1
         ttk.Label(self.detail, text=(
-            "磁链轨迹只提供六边形(6)/十八边形(18)/圆形(圆)，全频率按设置轨迹重建，不做自动切换。"),
+            "V/f 自动：按 68 Hz 满调制基频把调制比线性映射到几何上限；"
+            "经典调制比：使用本频段下方「调制比模式/调制比参数」计算 DTC 调制比。"
+            "18 态为内折十八边形磁链边界，6 态为正六边形；固件按 DSC 状态机直接切换电压矢量，"
+            "无载波。参数改变后需停止并重新启动 DTC 生效。"),
             wraplength=900).grid(row=row, column=0, columnspan=4, sticky="w", padx=3, pady=2)
         row += 1
 
-        # 磁链轨迹预览与固件 dtc.c 几何同构，直接跟随上方"磁链轨迹"实际下发值。
-        preview = ttk.LabelFrame(self.detail, text="磁链轨迹预览（跟随实际设置）", padding=4)
+        # 磁链边界预览按固件 dsc_core_start() 入口分区同构生成，跟随磁链状态数。
+        preview = ttk.LabelFrame(self.detail, text="DSC 磁链边界预览（跟随磁链状态数）", padding=4)
         preview.grid(row=row, column=0, columnspan=4, sticky="w", padx=3, pady=4)
         row += 1
         canvas = tk.Canvas(preview, width=320, height=240, bg="#ffffff",
@@ -1242,6 +1097,13 @@ class SegmentEditor(ttk.Frame):
             w.destroy()
         mode = MODE_LABELS.get(self.mode_var.get(), "ASYNC")
         row = 0
+        lost = self.lost_table.get().strip()
+        if lost:
+            ttk.Label(self.detail,
+                      text=f"开关角表 {lost} 已删除，本段已降级为 ASYNC 固定 1000 Hz",
+                      foreground="#d32f2f").grid(
+                row=row, column=0, columnspan=2, sticky="w", padx=3, pady=2)
+            row += 1
         if mode == "ASYNC":
             self.add_field(row, 0, "载波模式", self.carrier_mode, "combo", list(CARRIER_LABELS.keys()), 20)
             row += 1
@@ -1314,10 +1176,13 @@ class SegmentEditor(ttk.Frame):
             self.add_field(row, 0, "EP 边缘角 EDGE(0~30°)", self.swa_ep_edge_deg)
             row += 1
         elif mode == "DTC":
-            self.add_field(row, 0, "调制比模式", self.ratio_mode, "combo", list(RATIO_LABELS.keys()), 20)
-            row += 1
-            row = self._add_ratio_fields(row)
             row = self._add_dtc_fields(row)
+            # 经典调制比模式才显示并下发本段调制比参数块；V/f 自动模式不需要。
+            if str(self.dtc_classic_mod.get()).strip() == DTC_CLASSIC_MOD_LABELS[1]:
+                self.add_field(row, 0, "调制比模式", self.ratio_mode, "combo",
+                               list(RATIO_LABELS.keys()), 20)
+                row += 1
+                row = self._add_ratio_fields(row)
         elif mode == "SQUARE":
             # 两个开关：载波来源（同步倍频 / 独立频率）与"拓扑 + 续流方式"。
             # 后者三档：0/1 是 120° 浮空下的二极管续流与同步整流，2 为
@@ -1412,7 +1277,7 @@ class SegmentEditor(ttk.Frame):
                  "ratio_limit", "compensation", "random_enabled", "random_range", "random_interval",
                  "hfi_enabled", "hfi_frequency", "hfi_amplitude", "hfi_harmonic_proportional",
                  "hfi_amplitude_proportional", "sync_ratio", "bank", "square_chop",
-                 "square_pwm",
+                 "square_pwm", "lost_table",
                  *DTC_DEFAULTS.keys(), *SWA_DEFAULTS.keys())
         state = {name: getattr(self, name).get() for name in names}
         # 级联子表只在 CASCADE 模式下是有效状态：其他模式残留的 cascade_tiers
@@ -1569,10 +1434,6 @@ class SegmentEditor(ttk.Frame):
         fe = scaled(self.freq_end.get(), FREQ_SCALE, "频段终点")
         if fs < 0 or fe <= fs or fe > FREQ_MAX_X10:
             raise ValueError(f"频段 {self.index + 1} 必须满足 0 ≤ 起点 < 终点 ≤ 20000 Hz")
-        if mode == "DTC" and fe > 4000:
-            # 44.1 kHz 控制节拍下 18 条边按每边 6 拍算可撑到 408 Hz；再高会退化到
-            # 六边形（每半周 3 脉冲）。固件 DTC_MAX_FREQUENCY_X10 与之同值。
-            raise ValueError("DTC 基波频率上限为 400 Hz（44.1 kHz 控制节拍下 18 边几何的上限）")
         parts = [tag, str(self.index), wire_mode, str(fs), str(fe)]
         if mode == "ASYNC":
             cm = CARRIER_LABELS[self.carrier_mode.get()]
@@ -1620,15 +1481,13 @@ class SegmentEditor(ttk.Frame):
                     raise ValueError("EP 边缘角 EDGE 必须为 0～30°")
                 parts.append(f"EDGE={edge}")
         elif mode == "DTC":
-            offset = float(self.compensation.get())
-            if RATIO_LABELS.get(self.ratio_mode.get()) == "FIXED":
-                values = [float(self.ratio_fixed.get())]
-            else:
-                values = [float(self.ratio_start.get()), float(self.ratio_end.get())]
-            if any((value + offset) < 0.0 or (value + offset) > 2.0 for value in values):
-                raise ValueError("DTC 调制比（含补偿）必须在 0～2.0 之间")
-            self._append_ratio(parts)
-            parts += _dtc_protocol_fields(self._dtc_values())
+            dtc_fields = _dtc_protocol_fields(self._dtc_values())
+            parts += dtc_fields
+            # 经典调制比模式的行在 DTCFG 后附加本段调制比块；V/f 自动模式
+            # 省略该块，固件按固定 68 Hz 基频计算调制比。
+            if (dtc_fields
+                    and str(self.dtc_classic_mod.get()).strip() == DTC_CLASSIC_MOD_LABELS[1]):
+                self._append_ratio(parts)
         elif mode == "SQUARE":
             # 续流方式是紧跟模式名的纯数字字段，取值与 VESC pwm_mode 一致。
             parts.append(SQUARE_PWM_LABELS.get(self.square_pwm.get(), SQUARE_PWM_DEFAULT))
@@ -1659,6 +1518,16 @@ class SegmentEditor(ttk.Frame):
             self.hfi_amplitude.get(), self.hfi_harmonic_proportional.get(),
             self.hfi_amplitude_proportional.get(), mode=mode)
         return ",".join(parts)
+
+    def set_lost_table_warning(self, name):
+        """标注本段因开关角表被删除而降级为 ASYNC 固定 1000 Hz。
+
+        提示随编辑器状态导出/镜像，直到下次读取策略时按固件上报刷新。
+        """
+        self.lost_table.set(str(name or "").strip())
+        # 仅提示变化时详情签名不变，强制整版重建以显示/移除红色提示行。
+        self._detail_built = False
+        self.refresh_fields()
 
     def load_protocol_line(self, line):
         t = line.strip().split(",")
@@ -1700,34 +1569,47 @@ class SegmentEditor(ttk.Frame):
             bank_wire = t[pos]
             bank_id = bank_id_for_wire_name(bank_wire)
             bank_name = bank_wire if bank_wire != "AUTO" else ""
-            # 回读时按 bank 反推 UI 分组：CP 计算型 → 中间60°调制，
-            # EP 计算型 → 折角调制，动态表 → 开关角调制。
-            if is_cp_bank_id(bank_id):
-                self.mode_var.set(MODE_FROM_CODE["MID60"])
-                bank_name = bank_name or computed_bank_name(bank_id) or ""
-            elif is_ep_bank_id(bank_id):
-                self.mode_var.set(MODE_FROM_CODE["FOLD"])
-                bank_name = bank_name or computed_bank_name(bank_id) or ""
-            else:
-                self.mode_var.set(MODE_FROM_CODE["SWAngle"])
-            self.bank.set(bank_name or (ALT_BANKS[0] if ALT_BANKS else ""))
-            pos += 1
-            pos = self._load_ratio(t, pos)
-            if pos < len(t) and t[pos].startswith("EDGE="):
-                try:
-                    edge = int(t[pos][5:])
-                except ValueError as exc:
-                    raise ValueError("EP 边缘角 EDGE 字段无效") from exc
-                if not 0 <= edge <= 30:
-                    raise ValueError("EP 边缘角 EDGE 必须为 0～30°")
-                self.swa_ep_edge_deg.set(str(edge))
+            if bank_wire.upper() == "UNKNOWN" or is_removed_dynamic_table(bank_wire):
+                # 引用的开关角表已删除（或固件无法解析该 bank）：
+                # 该分段改为 ASYNC 固定载波 1000 Hz，不改绑其它表。
+                _apply_async_1000hz_fallback(self, bank_wire)
                 pos += 1
-            self._sync_bank_to_mode()
+                pos = self._load_ratio(t, pos)
+                if pos < len(t) and t[pos].startswith("EDGE="):
+                    pos += 1
+                self._sync_bank_to_mode()
+            else:
+                # 回读时按 bank 反推 UI 分组：CP 计算型 → 中间60°调制，
+                # EP 计算型 → 折角调制，动态表 → 开关角调制。
+                if is_cp_bank_id(bank_id):
+                    self.mode_var.set(MODE_FROM_CODE["MID60"])
+                    bank_name = bank_name or computed_bank_name(bank_id) or ""
+                elif is_ep_bank_id(bank_id):
+                    self.mode_var.set(MODE_FROM_CODE["FOLD"])
+                    bank_name = bank_name or computed_bank_name(bank_id) or ""
+                else:
+                    self.mode_var.set(MODE_FROM_CODE["SWAngle"])
+                self.bank.set(bank_name or (ALT_BANKS[0] if ALT_BANKS else ""))
+                pos += 1
+                pos = self._load_ratio(t, pos)
+                if pos < len(t) and t[pos].startswith("EDGE="):
+                    try:
+                        edge = int(t[pos][5:])
+                    except ValueError as exc:
+                        raise ValueError("EP 边缘角 EDGE 字段无效") from exc
+                    if not 0 <= edge <= 30:
+                        raise ValueError("EP 边缘角 EDGE 必须为 0～30°")
+                    self.swa_ep_edge_deg.set(str(edge))
+                    pos += 1
+                self._sync_bank_to_mode()
         elif mode == "CASCADE":
             pos = self._load_ratio(t, pos)
         elif mode == "DTC":
-            pos = self._load_ratio(t, pos)
             pos = _load_dtc_protocol_fields(t, pos, self._dtc_values())
+            # 经典调制比模式的行在 DTCFG 后带调制比块；V/f 自动模式没有该块。
+            if (pos < len(t) and t[pos] in RATIO_FROM_CODE
+                    and str(self.dtc_classic_mod.get()).strip() == DTC_CLASSIC_MOD_LABELS[1]):
+                pos = self._load_ratio(t, pos)
         elif mode == "SQUARE":
             # 紧跟模式名的是续流方式名（DIODE/SYNC_RECT/THREE_PHASE）。
             # 行中没有这个字段时按默认续流处理；名字以字母开头，
@@ -2119,8 +2001,8 @@ class StrategyPlotFrame(ttk.Frame):
 # APK 调度 JSON 互操作
 # Android 应用以 {"id","name","accelSchedule":{"bands":[...]},"decelSchedule":{...}} 保存调制调度，
 # 每段以 startHz 锚定，下一段 startHz 即本段终点。以下辅助函数在该结构与
-# SegmentEditor 状态字典之间转换。DTC 过渡默认值与固件一致：固定 0.5 us 环宽、
-# 0.3 s 低通、0.1 s MODULATION 延迟、采样保持、每秒 4 次环宽更新。
+# SegmentEditor 状态字典之间转换。APK 调度格式不含 DTC 参数，DTC 的 5 列
+# DTCFG 由 c8t6Ext 扩展对象原样保存。
 import uuid
 
 APK_KIND_TO_MODE = {
@@ -2145,8 +2027,7 @@ APK_WAVEFORM_TO_NAME = {
     "DPWM3": "DPWM3",
 }
 APK_NAME_TO_WAVEFORM = {name: key for key, name in APK_WAVEFORM_TO_NAME.items()}
-# APK 调度开放末端，最后一段不保存终止频率。400 Hz 为固件 DTC 上限
-# （18 边沿 × 6 拍 @ 44.1 kHz），也是最后一段最稳妥的默认值。
+# APK 调度开放末端，最后一段不保存终止频率；400 Hz 为最后一段的默认末端值。
 APK_LAST_BAND_END_HZ = 400.0
 APK_CHM_MODULATION_LIMIT = 1.246
 
@@ -2196,13 +2077,8 @@ APK_EXT_STATE_FIELDS = (
     "hfi_frequency", "hfi_amplitude",
     "hfi_harmonic_proportional", "hfi_amplitude_proportional",
     "swa_ep_edge_deg",
-    "dtc_source", "dtc_width_us", "dtc_smoothing", "dtc_lowpass",
-    "dtc_sample_hold", "dtc_delay_mode", "dtc_delay_s",
-    "dtc_mpow_enabled", "dtc_mpow_a", "dtc_mpow_x1", "dtc_mpow_x2",
-    "dtc_mpow_y1", "dtc_mpow_y2", "dtc_prewarm",
-    "dtc_fold_angle_deg", "dtc_flux_radius_norm", "dtc_edges",
-    "dtc_ratio_limit_1f", "dtc_flux_track_limit",
-    "dtc_lowpass_s", "dtc_updates_per_second", "dtc_geometry_mode",
+    "dtc_model", "dtc_edges", "dtc_band_hz",
+    "dtc_classic_mod", "dtc_jitter",
 )
 # APK 原生但无编辑器控件的字段：原样保留源值。
 APK_EXT_PASSTHROUGH_FIELDS = (
@@ -2379,10 +2255,6 @@ def apk_band_to_state(band, freq_start, freq_end):
         "sync_ratio": str(max(2, int(_apk_num(band, "syncDivider", 15)))),
         "bank": _apk_bank_for_pulse(_apk_num(band, "chmPulse", 0),
                                     _apk_num(band, "chmAltIndex", 0)),
-        "dtc_curve_enabled": _apk_bool(band, "useDTCLoopWidthPow"),
-        "dtc_curve_y1": _apk_fmt(_apk_num(band, "dtcLoopWidthPowY1", 1.1)),
-        "dtc_curve_y2": _apk_fmt(_apk_num(band, "dtcLoopWidthPowY2", 1.1)),
-        "dtc_curve_exp": _apk_fmt(_apk_num(band, "dtcLoopWidthPowA", 1.0)),
         "cascade_tiers": _apk_cascade_tiers(band),
     })
     # 对 APK 结构无法表达的字段（CP/EP 标识、EDGE、DTC 调度、HFI 等），
@@ -2506,10 +2378,6 @@ def _apk_band_from_state(state, index=0):
         "asyncCarrierPowY1": y1,
         "asyncCarrierPowY2": y2,
         "asyncCarrierPowA": a,
-        "useDTCLoopWidthPow": bool(state.get("dtc_curve_enabled", False)),
-        "dtcLoopWidthPowY1": _apk_num(state, "dtc_curve_y1", 1.1),
-        "dtcLoopWidthPowY2": _apk_num(state, "dtc_curve_y2", 1.1),
-        "dtcLoopWidthPowA": _apk_num(state, "dtc_curve_exp", 1.0),
         "useCustomCascade": mode == "CASCADE",
         "useRandomCarrier": bool(state.get("random_enabled", False)),
         "bandRandomCarrierRange": _apk_num(state, "random_range", 100.0),

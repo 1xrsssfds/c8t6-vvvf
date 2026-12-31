@@ -84,6 +84,8 @@ const uint32_t g_app_flash_base = FLASH_BASE + BOOT_SIZE;
 #define BOOT_APP_HEALTHY        0x5A5AUL  /* App 启动成功 */
 #define BOOT_APP_PENDING        0xA5A5UL  /* 跳转 App 前，待 App 确认 */
 #define BOOT_FAIL_LIMIT         3U            /* App 曾健康时允许的连续重试次数上限 */
+#define BOOT_HANDSHAKE_WINDOW_MS 400U         /* 复位后串口监听窗口，捕获上位机进入请求 */
+#define BOOT_PAGE_REWRITE_MAX   3U            /* 同一页连续重写上限，防止写爆 Flash */
 
 /* IWDG 与 FPEC 参数见 boot_hw.h。 */
 
@@ -145,6 +147,9 @@ static bool s_updating;
 static SwaCatalog_t s_cat;
 static uint32_t s_cat_slot = 0xFFFFFFFFUL;
 static uint16_t s_cat_seq;
+static bool s_stay_requested;
+static uint32_t s_rewrite_base = 0xFFFFFFFFUL;
+static uint8_t s_rewrite_count;
 
 static void USART2_PutByte(uint8_t byte)
 {
@@ -359,14 +364,10 @@ static uint32_t Boot_ProgramEnd(void)
     return Boot_AlignUp(s_app_base + meta.fw_size, s_page_size);
 }
 
-/* 新旧区间覆盖的 Flash 页是否相交：页是擦除最小单位，共享页即互相破坏。 */
-static bool Boot_PagesOverlap(uint32_t a, uint32_t asz, uint32_t b, uint32_t bsz)
+/* 新旧区间按字节是否相交：表与策略允许共享擦除页，只禁止区间重叠。 */
+static bool Boot_RangesOverlap(uint32_t a, uint32_t asz, uint32_t b, uint32_t bsz)
 {
-    uint32_t a0 = a & ~(s_page_size - 1U);
-    uint32_t a1 = Boot_AlignUp(a + asz, s_page_size);
-    uint32_t b0 = b & ~(s_page_size - 1U);
-    uint32_t b1 = Boot_AlignUp(b + bsz, s_page_size);
-    return a0 < b1 && b0 < a1;
+    return a < b + bsz && b < a + asz;
 }
 
 static bool Boot_CatalogPagesBusy(uint32_t addr, uint32_t size, uint16_t skip_idx,
@@ -375,9 +376,9 @@ static bool Boot_CatalogPagesBusy(uint32_t addr, uint32_t size, uint16_t skip_id
     for (uint16_t i = 0U; i < s_cat.header.count; ++i) {
         const SwaCatEntry_t *e = &s_cat.entries[i];
         if (i == skip_idx || e->size == 0U) continue;
-        /* 同名表允许覆写旧区间，其他表所在页一律避让。 */
+        /* 同名表允许覆写旧区间，其他表区间一律避让；同页不同区间允许共享。 */
         if (same_name != NULL && strncmp(e->name, same_name, SWA_NAME_LEN) == 0) continue;
-        if (Boot_PagesOverlap(addr, size, e->addr, e->size)) return true;
+        if (Boot_RangesOverlap(addr, size, e->addr, e->size)) return true;
     }
     return false;
 }
@@ -512,30 +513,22 @@ static uint32_t Boot_SessionResumeOffset(const BootSession_t *s)
     return s->size;
 }
 
-/* 按页内容差异提交：目标字节与已编程字节有差异时先整页擦除，相同内容跳过编程。 */
+/* 按页内容差异提交：整页缓冲保留同页其它表/策略数据，仅覆盖本表写入范围；
+ * 目标字节与已编程字节一致时跳过擦写；有差异时由擦除函数按需擦除
+ * （已擦页免擦），再整页写入并标记提交。 */
 static bool Boot_CommitPage(void)
 {
     uint32_t addr;
-    uint32_t i;
     uint32_t first;
-    const uint8_t *flash;
-    uint8_t diff = 0U;
 
     if (s_page_base == 0xFFFFFFFFUL) return true;
     addr = s_page_base;
-    for (i = s_page_filled; i < s_page_size; ++i) s_page_buf[i] = 0xFFU;
 
-    flash = (const uint8_t *)addr;
-    for (i = 0U; i < s_page_size; ++i) {
-        if (flash[i] != s_page_buf[i]) {
-            diff |= 1U;
-            if (flash[i] != 0xFFU) diff |= 2U;   /* F1 半字只可编程一次 */
+    if (memcmp((const void *)addr, s_page_buf, s_page_size) != 0) {
+        if (!Boot_FlashErasePage(addr) ||
+            !Boot_FlashWriteBytes(addr, s_page_buf, s_page_size)) {
+            return false;
         }
-    }
-
-    if (diff != 0U) {
-        if (((diff & 2U) != 0U) && !Boot_FlashErasePage(addr)) return false;
-        if (!Boot_FlashWriteBytes(addr, s_page_buf, s_page_size)) return false;
     }
     first = s_target_base & ~(s_page_size - 1U);
     if (s_page_base < first ||
@@ -570,7 +563,7 @@ static void Boot_CatLoad(void)
 static void Boot_FallbackEndInit(void)
 {
     uint32_t top = s_data_end;
-    uint32_t a, end;
+    uint32_t a;
 
     for (uint16_t i = 0U; i < s_cat.header.count; ++i) {
         const SwaCatEntry_t *e = &s_cat.entries[i];
@@ -579,20 +572,12 @@ static void Boot_FallbackEndInit(void)
             top = e->addr;
         }
     }
-    a = top & ~3U;
-    while (a > s_app_base) {
-        if (*(const volatile uint32_t *)(a - 4U) != 0xFFFFFFFFUL) {
-            end = a;
-            while (end > s_app_base && *(const volatile uint8_t *)(end - 1U) == 0xFFU) {
-                end--;
-            }
-            end = Boot_AlignUp(end, s_page_size);
-            s_fallback_end = (end > s_data_end) ? s_data_end : end;
-            return;
-        }
-        a -= 4U;
+    a = top;
+    while (a > s_app_base && *(const volatile uint8_t *)(a - 1U) == 0xFFU) {
+        a--;
     }
-    s_fallback_end = s_app_base;
+    a = Boot_AlignUp(a, s_page_size);
+    s_fallback_end = (a > s_data_end) ? s_data_end : a;
 }
 
 /* 目录页内容与内存目录一致时无需重写。 */
@@ -675,9 +660,7 @@ static void Boot_SendReply(uint8_t subcmd, uint8_t status, uint8_t info,
     payload[1] = FW_UPDATE_ACK;
     payload[2] = status;
     payload[3] = info;
-    if (extra != 0U || subcmd == CMD_STATUS || subcmd == CMD_DATA ||
-        subcmd == CMD_PROGRESS || subcmd == CMD_FINISH ||
-        subcmd == CMD_SWA_START || subcmd == CMD_SWA_DATA) {
+    if (extra != 0U || (((0x0CACUL >> subcmd) & 1U) != 0U)) {
         payload[len++] = (uint8_t)(extra & 0xFFU);
         payload[len++] = (uint8_t)((extra >> 8U) & 0xFFU);
         payload[len++] = (uint8_t)((extra >> 16U) & 0xFFU);
@@ -689,28 +672,21 @@ static void Boot_SendReply(uint8_t subcmd, uint8_t status, uint8_t info,
     Boot_SendFrame(payload, len);
 }
 
+/* 终端命令应答帧：首字节为 VESC PRINT，后接 ASCII 文本。 */
+static const char s_hello_frame[] = "\x15" "HELLO,VESC_VVVF,BOOTLOADER\n";
+static const char s_boot_frame[] = "\x15" "BOOT,BOOTLOADER\n";
+
 /* 应答 HELLO / BOOT,UPDATE 终端命令，bootloader 运行期间提供串口连接能力；
  * 0x51 固件更新命令可直接写入镜像。
+ * 启动窗口内收到 BOOT,UPDATE 时置位停留请求，保证上位机可主动进入升级模式。
  */
 static void Boot_HandleTerminal(const uint8_t *cmd, uint16_t len)
 {
-    static const char hello_reply[] = "HELLO,VESC_VVVF,BOOTLOADER\n";
-    static const char boot_reply[] = "BOOT,BOOTLOADER\n";
-    uint16_t n = len;
-    const uint8_t *p = cmd;
-
-    while (n > 0U && (p[0] == ' ' || p[0] == '\r' || p[0] == '\n')) { ++p; --n; }
-    while (n > 0U && (p[n - 1U] == ' ' || p[n - 1U] == '\r' || p[n - 1U] == '\n')) --n;
-    if (n == 5U && memcmp(p, "HELLO", 5U) == 0) {
-        uint8_t frame[1U + sizeof(hello_reply) - 1U];
-        frame[0] = VESC_COMM_PRINT;
-        memcpy(frame + 1U, hello_reply, sizeof(hello_reply) - 1U);
-        Boot_SendFrame(frame, (uint16_t)sizeof(frame));
-    } else if (n == 11U && memcmp(p, "BOOT,UPDATE", 11U) == 0) {
-        uint8_t frame[1U + sizeof(boot_reply) - 1U];
-        frame[0] = VESC_COMM_PRINT;
-        memcpy(frame + 1U, boot_reply, sizeof(boot_reply) - 1U);
-        Boot_SendFrame(frame, (uint16_t)sizeof(frame));
+    if (len == 5U && memcmp(cmd, "HELLO", 5U) == 0) {
+        Boot_SendFrame((const uint8_t *)s_hello_frame, sizeof(s_hello_frame) - 1U);
+    } else if (len == 11U && memcmp(cmd, "BOOT,UPDATE", 11U) == 0) {
+        s_stay_requested = true;
+        Boot_SendFrame((const uint8_t *)s_boot_frame, sizeof(s_boot_frame) - 1U);
     }
 }
 
@@ -746,7 +722,6 @@ static uint8_t Boot_SessionStart(uint32_t target, uint32_t base, uint32_t size,
     } else {
         /* 直接初始化静态会话，不占用栈上的 376 字节副本。 */
         s_session_valid = false;
-        memset(&s_session, 0U, sizeof(s_session));
         for (uint16_t bi = 0U; bi < SESSION_PAGE_MAX; ++bi) {
             s_session.done[bi] = 0xFFFFU;   /* 全部未提交（擦除态） */
         }
@@ -779,15 +754,18 @@ static uint32_t Boot_PageImageOffset(uint32_t page_base)
     return (page_base <= first) ? 0U : (page_base - s_target_base);
 }
 
-/* 通用数据写入：固件/策略与开关角表共用按绝对页边界提交的逻辑。 */
+/* 通用数据写入：固件/策略与开关角表共用按绝对页边界提交的逻辑。
+ * offset < 写入游标 表示回写已提交页（上位机逐页回读校验后的重写），
+ * 重写完成后游标保持不变，同一页连续重写次数受 BOOT_PAGE_REWRITE_MAX 限制。
+ */
 static void Boot_HandleData(const uint8_t *payload, uint16_t len, uint8_t sub)
 {
-    uint32_t offset, abs, page_base, in_page, n;
+    uint32_t offset, abs, page_base, in_page, n, saved;
     uint8_t e_invalid = (sub == CMD_SWA_DATA) ? 18U : 4U;
     uint8_t e_cursor = (sub == CMD_SWA_DATA) ? 19U : 5U;
     uint8_t e_commit = (sub == CMD_SWA_DATA) ? 20U : 6U;
 
-    if (!s_updating || !s_session_valid || len < 10U ||
+    if (!s_updating || !s_session_valid || len < 7U ||
         (sub == CMD_SWA_DATA ?
          (s_session.target != SWA_TARGET_TABLE) :
          (s_session.target != SWA_TARGET_APP &&
@@ -798,7 +776,7 @@ static void Boot_HandleData(const uint8_t *payload, uint16_t len, uint8_t sub)
     offset = Boot_GetU32LE(payload + 2U);
     n = (uint32_t)(len - 6U);
     /* 写入上界按目标区绝对地址判定，策略区基址高于 app_base。 */
-    if (offset != s_write_cursor || offset + n > s_session.size ||
+    if (offset > s_write_cursor || offset + n > s_session.size ||
         s_target_base + offset + n > s_data_end) {
         Boot_SendReply(sub, 1U, e_cursor, s_write_cursor, NULL, 0U);
         return;
@@ -807,7 +785,26 @@ static void Boot_HandleData(const uint8_t *payload, uint16_t len, uint8_t sub)
     page_base = abs & ~(s_page_size - 1U);
     in_page = abs - page_base;
     if (n > s_page_size - in_page) n = s_page_size - in_page;
-    if (page_base != s_page_base) {
+    saved = s_write_cursor;
+    if (offset < s_write_cursor) {
+        if (offset == Boot_PageImageOffset(page_base)) {
+            if (page_base != s_rewrite_base) {
+                s_rewrite_base = page_base;
+                s_rewrite_count = 0U;
+            }
+            if (s_rewrite_count >= BOOT_PAGE_REWRITE_MAX ||
+                (s_page_base != 0xFFFFFFFFUL && s_page_base != page_base)) {
+                Boot_SendReply(sub, 1U, 40U, saved, NULL, 0U);
+                return;
+            }
+            s_page_base = page_base;
+            s_page_filled = 0U;
+            memcpy(s_page_buf, (const void *)page_base, s_page_size);
+        } else if (s_page_base != page_base) {
+            Boot_SendReply(sub, 1U, e_cursor, saved, NULL, 0U);
+            return;
+        }
+    } else if (page_base != s_page_base) {
         if (s_page_base != 0xFFFFFFFFUL && !Boot_CommitPage()) {
             s_write_cursor = Boot_PageImageOffset(s_page_base);
             Boot_SendReply(sub, 1U, e_commit, s_write_cursor, NULL, 0U);
@@ -815,17 +812,18 @@ static void Boot_HandleData(const uint8_t *payload, uint16_t len, uint8_t sub)
         }
         s_page_base = page_base;
         s_page_filled = 0U;
-        memset(s_page_buf, 0xFF, s_page_size);
+        memcpy(s_page_buf, (const void *)page_base, s_page_size);
     }
     memcpy(s_page_buf + in_page, payload + 6U, n);
     s_page_filled = in_page + n;
-    s_write_cursor = offset + n;
-    if (s_page_filled == s_page_size || s_write_cursor == s_session.size) {
+    if (offset >= saved) s_write_cursor = offset + n;
+    if (s_page_filled == s_page_size || offset + n == s_session.size) {
         if (!Boot_CommitPage()) {
-            s_write_cursor = Boot_PageImageOffset(s_page_base);
+            if (offset >= saved) s_write_cursor = Boot_PageImageOffset(s_page_base);
             Boot_SendReply(sub, 1U, e_commit, s_write_cursor, NULL, 0U);
             return;
         }
+        if (offset < saved) s_rewrite_count++;
     }
     Boot_SendReply(sub, 0U, 0U, s_write_cursor, NULL, 0U);
 }
@@ -957,6 +955,15 @@ static void Boot_HandleCommand(const uint8_t *payload, uint16_t len)
         s_updating = false;
         s_page_base = 0xFFFFFFFFUL;
         s_page_filled = 0U;
+        s_rewrite_base = 0xFFFFFFFFUL;
+        s_rewrite_count = 0U;
+        /* 放弃会话须擦除会话页，避免残留未完成标记使后续每次复位都停在 bootloader。 */
+        if (s_session_valid && !Boot_FlashErasePage(s_session_page)) {
+            Boot_SendReply(sub, 1U, 39U, 0U, NULL, 0U);
+            return;
+        }
+        s_session_valid = false;
+        s_active_slot = 0xFFFFFFFFUL;
         Boot_SendReply(sub, 0U, 0U, 0U, NULL, 0U);
         return;
     case CMD_SWA_INFO: {
@@ -992,7 +999,7 @@ static void Boot_HandleCommand(const uint8_t *payload, uint16_t len)
     case CMD_SWA_READ: {
         uint32_t addr;
         uint16_t n;
-        uint8_t buf[200];
+        uint8_t buf[216];
         if (len < 6U) {
             Boot_SendReply(sub, 1U, 13U, 0U, NULL, 0U);
             return;
@@ -1148,7 +1155,7 @@ static void Boot_HandleCommand(const uint8_t *payload, uint16_t len)
                 }
                 if (e->size != 0U &&
                     (e->addr >= s_data_end || e->size > s_data_end - e->addr ||
-                     Boot_PagesOverlap(addr, size, e->addr, e->size))) {
+                     Boot_RangesOverlap(addr, size, e->addr, e->size))) {
                     Boot_SendReply(sub, 1U, 36U, 0U, NULL, 0U);
                     return;
                 }
@@ -1281,6 +1288,31 @@ static void Boot_FrameParser(uint8_t byte)
     }
 }
 
+/* 复位后短暂监听串口：仅识别 BOOT,UPDATE 原始字节请求并停留升级；
+ * HELLO 等其它数据不拦截，避免正常连接或上电复位被误留在 bootloader。
+ */
+static void Boot_HandshakeWindow(void)
+{
+    static const char pattern[11] = "BOOT,UPDATE";
+    uint32_t start = HAL_GetTick();
+    uint8_t matched = 0U;
+    uint8_t byte;
+
+    while (!s_stay_requested &&
+           (uint32_t)(HAL_GetTick() - start) < BOOT_HANDSHAKE_WINDOW_MS) {
+        Boot_IwdgRefresh();
+        if (!USART2_GetByte(&byte)) continue;
+        if (byte == (uint8_t)pattern[matched]) {
+            if (++matched == 11U) {
+                s_stay_requested = true;
+                Boot_SendFrame((const uint8_t *)s_boot_frame, sizeof(s_boot_frame) - 1U);
+            }
+        } else {
+            matched = (byte == (uint8_t)pattern[0]) ? 1U : 0U;
+        }
+    }
+}
+
 int main(void)
 {
     BootMeta_t meta;
@@ -1309,15 +1341,25 @@ int main(void)
     /* 复位原因只读取一次，随后清标志，避免污染 App 的复位源判断。 */
     reset_flags = BootHw_ResetFlagsReadAndClear();
 
-    Boot_Usart2Init(boot_baud);
+    Boot_Usart2Init(USART2_BAUDRATE);
     __enable_irq();
 
     BootMeta_Read(&meta);
     s_session_valid = Boot_SessionLoad();
     session_pending = s_session_valid &&
+                      s_session.target == SWA_TARGET_APP &&
                       (s_session.size != meta.fw_size ||
                        s_session.crc32 != meta.fw_crc32) &&
                       (Boot_SessionResumeOffset(&s_session) < s_session.size);
+
+    /* 启动握手窗口固定 115200：上位机持续发送 BOOT,UPDATE 即可在任何复位后
+       捕获并停留升级；窗口内未请求时恢复备份波特率，按原判定启动 App。 */
+    Boot_HandshakeWindow();
+    if (s_stay_requested) {
+        boot_baud = USART2_BAUDRATE;
+    } else if (boot_baud != USART2_BAUDRATE) {
+        Boot_Usart2Init(boot_baud);
+    }
 
     /* 启动判定（双向喂狗握手）：
      *   - 显式升级请求或未完成会话：驻留 bootloader；
@@ -1345,8 +1387,8 @@ int main(void)
         upgrade_requested = false;
     }
 
-    if (upgrade_requested || session_pending) {
-        /* 显式升级或续传会话：停在 bootloader，等待串口命令。 */
+    if (upgrade_requested || session_pending || s_stay_requested) {
+        /* 显式升级、未完成固件会话或上位机进入请求：停在 bootloader，等待串口命令。 */
     } else if (hardware_reset || debugger_attached) {
         BOOT_HW_FAIL_WRITE(0U);
         Boot_JumpToApp();

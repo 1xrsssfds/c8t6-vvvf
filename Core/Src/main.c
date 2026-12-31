@@ -487,9 +487,7 @@ static void Engine_EnterDTC(const ModulationConfig_t *cfg)
 
     /* 已在运行的 DTC 实例只更新指令，保持相位与时基；状态机重访同一策略行时不重启。 */
     if (g_engine_state == ENGINE_DTC && DTC_IsRunning()) {
-        DTC_SetCommand(g_freq_x10,
-            (uint16_t)((cfg->modulation_ratio_scaled + 500L) / 1000L),
-            g_phase_reverse, &cfg->dtc);
+        DTC_SetCommand(g_freq_x10, g_phase_reverse, &cfg->dtc, cfg->modulation_ratio_scaled);
         return;
     }
 
@@ -515,9 +513,7 @@ static void Engine_EnterDTC(const ModulationConfig_t *cfg)
       参考角表示逆序，交接前将捕获相位关于零镜像，以保持同一物理电角度。 */
     if (phase_valid && g_phase_reverse) phase_q32 = 0U - phase_q32;
 
-    DTC_SetCommand(g_freq_x10,
-        (uint16_t)((cfg->modulation_ratio_scaled + 500L) / 1000L),
-        g_phase_reverse, &cfg->dtc);
+    DTC_SetCommand(g_freq_x10, g_phase_reverse, &cfg->dtc, cfg->modulation_ratio_scaled);
 
     /* 有运行中的源引擎时做相位连续的交接启动；从停止状态直接进入 DTC 时
      * 没有可交接的相位，按软件零相位启动，避免只改模式却不运行。 */
@@ -1184,110 +1180,44 @@ static bool UART_AppendHfiSettings(char *line, size_t cap, size_t *position,
         harmonic_proportional ? 1U : 0U, amplitude_proportional ? 1U : 0U);
 }
 
-/* DTCFG 列到 DTCConfig_t.ref[] 索引的映射；0xFF 表示非参数列
-   （来源、环宽、选项位、延迟模式、预热），解析与回显共用同一张 19 列表。 */
-static const uint8_t dtc_col_param[19] = {
-    0xFFU, 0xFFU, 0xFFU, 0xFFU, 0xFFU, 0xFFU, 0xFFU, DTC_P_DELAY_MS,
-    0xFFU, DTC_P_CURVE_Y1, DTC_P_CURVE_Y2, DTC_P_CURVE_EXP,
-    0xFFU, DTC_P_MPOW_A, DTC_P_MPOW_X1, DTC_P_MPOW_X2,
-    DTC_P_MPOW_Y1, DTC_P_MPOW_Y2, 0xFFU};
-/* 按 DTCFG 列索引的选项位映射，0 表示非标志列；
-   解析与回显共用一张 19 项表，省去两张 7 项表与一个循环。 */
-static const uint8_t dtc_flag_bit[19] = {
-    0U, 0U, DTC_CFG_SMOOTHING, DTC_CFG_LOW_PASS, DTC_CFG_SAMPLE_HOLD,
-    DTC_CFG_VARIABLE_DELAY, 0U, 0U, DTC_CFG_CURVE_ENABLE, 0U, 0U, 0U,
-    DTC_CFG_MPOW_ENABLE, 0U, 0U, 0U, 0U, 0U, DTC_CFG_PREWARM};
-/* 下限均可存入单字节；仅第 1 列（环宽）需要 1e8 上限，故上限用 16 位。 */
-static const uint8_t dtc_min8[19] = {0U, 1U, 0U, 0U, 0U, 0U, 0U, 0U, 0U, 0U,
-                                     0U, 50U, 0U, 50U, 0U, 1U, 0U, 0U, 0U};
-static const uint16_t dtc_max16[19] = {1U, 0U, 1U, 1U, 1U, 1U, 3U, 600U,
-                                       1U, 65535U, 65535U, 8000U, 1U, 8000U,
-                                       2000U, 2000U, 65535U, 65535U, 1U};
-/* 可选 DTCGEONORM 尾部：[4] K、[5] 低通 ms、[6] 更新率/s、[7] 模式。 */
-static const uint8_t dtc_ext_min[4] = {1U, 0U, 1U, 0U};
-static const uint16_t dtc_ext_max[4] = {0U, 600U, 100U, 2U};
+/* DTCFG 块列定义：model, edges, band_hz(0.1 Hz), classic_mod, jitter_x1000，
+   与 HTML 暴露的 5 项 DSC 参数一一对应；目标开关频率范围 0.1..5000 Hz。 */
+#define UART_DTCFG_COLUMNS 5U
 
 static bool UART_ParseDtcConfig(char *fields[], size_t count, size_t *position,
                                   DTCConfig_t *config)
 {
-    /* 19 列 DTCFG 均为实际 REF 设置，在此校验并存入 DTCConfig_t，
-      由 dtc.c 的环宽调度器逐项使用。 */
-    long v[19];
-    uint8_t options = 0U;
+    long v[UART_DTCFG_COLUMNS];
     if (fields == NULL || position == NULL || config == NULL) return false;
     DTC_GetDefaultConfig(config);
     if (*position >= count || strcmp(fields[*position], "DTCFG") != 0) {
         return true;
     }
-    if (count - *position < 20U) return false;
+    if (count - *position < UART_DTCFG_COLUMNS + 1U) return false;
     (*position)++;
-    for (uint8_t i = 0U; i < 19U; ++i) {
-        long hi = (i == 1U) ? 100000000L : (long)dtc_max16[i];
-        if (!UART_ParseLong(fields[*position + i], (long)dtc_min8[i], hi, &v[i]))
-            return false;
-        if (dtc_col_param[i] != 0xFFU)
-            config->ref[dtc_col_param[i]] = (uint16_t)v[i];
-        if (dtc_flag_bit[i] != 0U && v[i] != 0L) options |= dtc_flag_bit[i];
+    if (!UART_ParseLong(fields[*position + 0U], 0L, 1L, &v[0]) ||
+        !UART_ParseLong(fields[*position + 1U], 6L, 18L, &v[1]) ||
+        !UART_ParseLong(fields[*position + 2U], (long)DTC_BAND_HZ_X10_MIN,
+                        (long)DTC_BAND_HZ_X10_MAX, &v[2]) ||
+        !UART_ParseLong(fields[*position + 3U], 0L, 850L, &v[3]) ||
+        !UART_ParseLong(fields[*position + 4U], 0L, 1600L, &v[4])) {
+        return false;
     }
-    if (v[15] <= v[14]) return false; /* M-power 的 X2 必须大于 X1。 */
-    config->flags = (uint8_t)(options |
-                    (config->flags & DTC_CFG_RATIO_LIMIT_1F));
-    config->source = (DTCLoopWidthSource_t)v[0];
-    config->loop_width_us_x1000 = (uint32_t)v[1];
-    config->delay_mode = (uint8_t)v[6];
-    *position += 19U;
-
-    if (*position < count && strcmp(fields[*position], "DTCGEONORM") == 0) {
-        long fold_mdeg, radius_encoded;
-        if (count - *position < 3U ||
-            !UART_ParseLong(fields[*position + 1U], 1000L, 20000L, &fold_mdeg) ||
-            !UART_ParseLong(fields[*position + 2U], 1L, 4000L, &radius_encoded)) {
-            return false;
-        }
-        config->fold_angle_mdeg = (uint16_t)fold_mdeg;
-        config->flux_radius_norm_x1000 = (uint16_t)radius_encoded;
-        config->geometry_version = DTC_GEOM_CODE(1U);
-        *position += 3U;
-        if (count - *position >= 1U) {
-            long shape;
-            long edges;
-            if (!UART_ParseLong(fields[*position], 0L, 65535L, &shape)) {
-                return true;
-            }
-            edges = shape >> 1;
-            if (edges == (long)DTC_EDGES_AUTO) {
-                config->geometry_version = DTC_GEOM_CODE_AUTO();
-            } else if (edges == (long)DTC_EDGES_CIRCLE) {
-                config->geometry_version = DTC_GEOM_CODE_CIRCLE();
-            } else if (edges >= 6L && ((edges - 6L) % 12L) == 0L) {
-                long folds = (edges - 6L) / 12L;
-                if (folds > (long)DTC_MAX_FOLDS) folds = (long)DTC_MAX_FOLDS;
-                config->geometry_version = DTC_GEOM_CODE((uint8_t)folds);
-            }
-            if ((shape & 1L) != 0L) config->flags |= DTC_CFG_RATIO_LIMIT_1F;
-            else config->flags &= (uint8_t)~DTC_CFG_RATIO_LIMIT_1F;
-            *position += 1U;
-            /* 可选尾部依次为：[4] 上位机可设的 1/f 钳位分子 K、[5] 低通 ms、
-               [6] 更新率/s、[7] 几何模式。只含前面字段的行在形状字段后结束，
-               非数字标签（HFI 组）结束扩展并保持 DTC_CONFIG_DEFAULT。 */
-            long ext[4] = {
-                (long)config->flux_track_limit_milli_x10,
-                (long)config->lowpass_ms,
-                (long)config->updates_per_second,
-                (long)config->geometry_mode};
-            for (uint8_t i = 0U; i < 4U; ++i) {
-                long hi = (i == 0U) ? 100000000L : (long)dtc_ext_max[i];
-                if (count - *position < 1U ||
-                    !UART_ParseLong(fields[*position], (long)dtc_ext_min[i],
-                                    hi, &ext[i])) break;
-                *position += 1U;
-            }
-            config->flux_track_limit_milli_x10 = (uint32_t)ext[0];
-            config->lowpass_ms = (uint16_t)ext[1];
-            config->updates_per_second = (uint16_t)ext[2];
-            config->geometry_mode = (uint8_t)ext[3];
-        }
+    if (v[1] != 6L && v[1] != 18L) return false;
+    if (v[3] > 1L) {
+        /* 旧版第 4 列是满调制基频×10（48.0..85.0 Hz），第 3 列是整数 Hz：
+           按 V/f 自动映射（classic_mod=0），频率换算到 0.1 Hz 标度。 */
+        if (v[3] < 480L || v[3] > 850L) return false;
+        if (v[2] < 250L || v[2] > 750L) return false;
+        v[2] *= 10L;
+        v[3] = 0L;
     }
+    config->model = (uint8_t)v[0];
+    config->edges = (uint8_t)v[1];
+    config->band_hz = (uint16_t)v[2];
+    config->classic_mod = (uint8_t)v[3];
+    config->jitter_x1000 = (uint16_t)v[4];
+    *position += UART_DTCFG_COLUMNS;
     return true;
 }
 
@@ -1447,8 +1377,12 @@ static bool UART_ParseSegment(char *fields[], size_t count,
         }
     } else if(strcmp(mode,"DTC")==0) {
         parameter->mode=MOD_DTC;
-        if(!UART_ParseRatio(fields,count,&pos,parameter) ||
-           !UART_ParseDtcConfig(fields,count,&pos,&parameter->dtc)) return false;
+        if(!UART_ParseDtcConfig(fields,count,&pos,&parameter->dtc)) return false;
+        /* 经典调制比模式使用本段调制比块（与其它模式同格式）；V/f 自动模式
+           的短行省略该块时保持缺省零值，由固件按 68 Hz 基频计算调制比。 */
+        if (pos < count && UART_IsRatioModeToken(fields[pos])) {
+            if (!UART_ParseRatio(fields, count, &pos, parameter)) return false;
+        }
         parameter->high_frequency_injection_enabled = false;
     } else if(strcmp(mode,"SQUARE")==0) {
         /*
@@ -1738,36 +1672,12 @@ static bool UART_AppendRatio(char *line,size_t cap,size_t *pos,const ModifiyPara
 static bool UART_AppendDtcConfig(char *line, size_t cap, size_t *position,
                                    const DTCConfig_t *config)
 {
-    /* 按上位机配置原样回显：19 列 DTCFG 与 DTCGEONORM 调度扩展
-      在 PC/Android 之间完整往返。 */
     if (line == NULL || position == NULL || config == NULL) return false;
-    unsigned long cols[19];
-    /* 复用解析侧列映射：0/1/6 为三个标量设置，dtc_col_param 填充
-      9 个 ref[] 值，dtc_flag_col 填充 7 个选项位。 */
-    cols[0] = config->source;
-    cols[1] = config->loop_width_us_x1000;
-    cols[6] = config->delay_mode;
-    for (uint8_t i = 0U; i < 19U; ++i) {
-        if (dtc_flag_bit[i] != 0U)
-            cols[i] = (config->flags & dtc_flag_bit[i]) ? 1U : 0U;
-        else if (dtc_col_param[i] != 0xFFU)
-            cols[i] = config->ref[dtc_col_param[i]];
-    }
-    if (!UART_AppendFormat(line, cap, position, ",DTCFG")) return false;
-    for (uint8_t i = 0U; i < 19U; ++i) {
-        if (!UART_AppendFormat(line, cap, position, ",%lu", cols[i])) return false;
-    }
-    return UART_AppendFormat(line, cap, position, ",DTCGEONORM,%lu,%lu,%lu,%lu,%lu,%lu,%lu",
-        (unsigned long)config->fold_angle_mdeg,
-        (unsigned long)config->flux_radius_norm_x1000,
-        (unsigned long)(((uint16_t)(DTC_GEOM_IS_AUTO(config->geometry_version) ?
-                       (uint16_t)DTC_EDGES_AUTO :
-                       DTC_GEOM_EDGES(config->geometry_version)) << 1U) |
-                       ((config->flags & DTC_CFG_RATIO_LIMIT_1F) ? 1U : 0U)),
-        (unsigned long)config->flux_track_limit_milli_x10,
-        (unsigned long)config->lowpass_ms,
-        (unsigned long)config->updates_per_second,
-        (unsigned long)config->geometry_mode);
+    return UART_AppendFormat(line, cap, position,
+        ",DTCFG,%u,%u,%u,%u,%u",
+        (unsigned)config->model, (unsigned)config->edges,
+        (unsigned)config->band_hz, (unsigned)config->classic_mod,
+        (unsigned)config->jitter_x1000);
 }
 
 static bool UART_FormatNamedSegment(const char *tag,uint16_t index,const ModifiyParameter_t *p,char *line,size_t cap)
@@ -1788,8 +1698,11 @@ static bool UART_FormatNamedSegment(const char *tag,uint16_t index,const Modifiy
     } else if(p->mode==MOD_Switchangle) {
         if(!UART_AppendFormat(line,cap,&pos,",%s,",UART_SwitchAngleBankName(p->switchangle_bank)) || !UART_AppendRatio(line,cap,&pos,p)) return false;
     } else if(p->mode==MOD_DTC) {
-        if(!UART_AppendFormat(line,cap,&pos,",") || !UART_AppendRatio(line,cap,&pos,p) ||
-           !UART_AppendDtcConfig(line,cap,&pos,&p->dtc)) return false;
+        if(!UART_AppendDtcConfig(line,cap,&pos,&p->dtc)) return false;
+        /* 经典调制比模式的行在 DTCFG 后附加本段调制比块，与解析端对称；
+           V/f 自动模式沿用不带调制比块的短行。 */
+        if(p->dtc.classic_mod!=0U &&
+           (!UART_AppendFormat(line,cap,&pos,",") || !UART_AppendRatio(line,cap,&pos,p))) return false;
     } else if(p->mode==MOD_CASCADE) {
         if(!UART_AppendFormat(line,cap,&pos,",") || !UART_AppendRatio(line,cap,&pos,p)) return false;
     } else if(p->mode==MOD_SQUARE) {
@@ -2259,46 +2172,6 @@ static void UART_NormalizeCommandToken(char *token)
     }
 }
 
-/* DTCADV：读写全部全局 DTC 高级参数。数字索引使校验集中在 dtc.c，
-   避免为每个条目单独增加命令分支。 */
-static void C8T6_NOINLINE UART_HandleDtcAdvanced(char *fields[], size_t count)
-{
-    if (count == 2U && strcmp(fields[1], "RESET") == 0) {
-        DTC_AdvancedReset();
-        (void)UART_QueueLine("OK,DTCADV,RESET");
-        return;
-    }
-    if (count == 2U && strcmp(fields[1], "GET") == 0) {
-        size_t pos = 0U;
-        if (!UART_AppendFormat(s_uart_tx_frame, sizeof(s_uart_tx_frame), &pos,
-                               "DTCADV")) {
-            (void)UART_QueueLine("ERR,DTCADV,FORMAT");
-            return;
-        }
-        for (uint8_t i = 0U; i < DTC_ADV_COUNT; ++i) {
-            if (!UART_AppendFormat(s_uart_tx_frame, sizeof(s_uart_tx_frame), &pos,
-                                   ",%u", (unsigned)DTC_AdvancedGet(i))) {
-                (void)UART_QueueLine("ERR,DTCADV,FORMAT");
-                return;
-            }
-        }
-        (void)UART_QueueLine(s_uart_tx_frame);
-        return;
-    }
-    if (count == 4U && strcmp(fields[1], "SET") == 0) {
-        long index, value;
-        if (!UART_ParseLong(fields[2], 0L, (long)DTC_ADV_COUNT - 1L, &index) ||
-            !UART_ParseLong(fields[3], 0L, 65535L, &value) ||
-            !DTC_AdvancedSet((uint8_t)index, (uint16_t)value)) {
-            (void)UART_QueueLine("ERR,DTCADV,RANGE");
-            return;
-        }
-        (void)UART_QueueFormat("OK,DTCADV,%ld", index);
-        return;
-    }
-    (void)UART_QueueLine("ERR,DTCADV,FORMAT");
-}
-
 /* 命令与子命令关键字表。一次按长度查找替代长 strcmp 链，
    所有 ASCII 与 VESC Terminal 命令及应答保持逐字节一致。 */
 typedef enum
@@ -2307,13 +2180,13 @@ typedef enum
     UCMD_PARAM, UCMD_FREQ, UCMD_RATIO, UCMD_MOD, UCMD_CURRENT,
     UCMD_CSENSE, UCMD_FAULT, UCMD_ENC, UCMD_BUS, UCMD_STATE,
     UCMD_DIR, UCMD_GAIN, UCMD_DEADTIME, UCMD_CARRIER,
-    UCMD_VOFA, UCMD_CAPTURE, UCMD_DTCADV, UCMD_COUNT
+    UCMD_VOFA, UCMD_CAPTURE, UCMD_COUNT
 } UartCmdId_t;
 
 static const char * const s_uart_cmd_names[UCMD_COUNT] = {
     "PING", "INIT", "HELLO", "BAUD", "STRATEGY", "PARAM", "FREQ", "RATIO",
     "MOD", "CURRENT", "CSENSE", "FAULT", "ENC", "BUS", "STATE", "DIR",
-    "GAIN", "DEADTIME", "CARRIER", "VOFA", "CAPTURE", "DTCADV"
+    "GAIN", "DEADTIME", "CARRIER", "VOFA", "CAPTURE"
 };
 
 typedef enum
@@ -2382,15 +2255,35 @@ static void UART_HandleModFlashCommand(char *fields[], size_t count)
     if (strcmp(fields[2], "INFO") == 0) {
         uint8_t valid = 0U;
         uint16_t seq = 0U;
-        uint32_t size = 0U, crc32 = 0U;
+        uint32_t size = 0U;
         if (count != 3U) {
             (void)UART_QueueLine("ERR,MOD,FLASH");
             return;
         }
-        ModifiyFlash_Info(&valid, &seq, &size, &crc32);
-        (void)UART_QueueFormat("MOD,FLASH,%u,%u,%lu,%08lX",
+        ModifiyFlash_Info(&valid, &seq, &size);
+        (void)UART_QueueFormat("MOD,FLASH,%u,%u,%lu",
                                (unsigned)valid, (unsigned)seq,
-                               (unsigned long)size, (unsigned long)crc32);
+                               (unsigned long)size);
+        return;
+    }
+    if (strcmp(fields[2], "LOST") == 0) {
+        /* 表丢失降级清单：首行给出条目数，随后逐条上报
+           MOD,FLASH,LOST,<加减速0/1>,<段类型0/1>,<序号>,<被删表名>。 */
+        const ModFlashLostEntry_t *lost = NULL;
+        uint16_t n, i;
+        if (count != 3U) {
+            (void)UART_QueueLine("ERR,MOD,FLASH");
+            return;
+        }
+        n = ModifiyFlash_GetLostEntries(&lost);
+        (void)UART_QueueFormat("MOD,FLASH,LOST,%u", (unsigned)n);
+        for (i = 0U; i < n; ++i) {
+            (void)UART_QueueFormat("MOD,FLASH,LOST,%u,%u,%u,%s",
+                                   (unsigned)lost[i].deceleration,
+                                   (unsigned)lost[i].tier,
+                                   (unsigned)lost[i].index,
+                                   lost[i].name);
+        }
         return;
     }
     if (strcmp(fields[2], "GET") == 0) {
@@ -2424,7 +2317,6 @@ static void UART_HandleModFlashCommand(char *fields[], size_t count)
         return;
     }
     if (strcmp(fields[2], "SAVE") == 0) {
-        uint32_t crc32 = 0U;
         uint32_t needed, slot;
         if (count != 3U) {
             (void)UART_QueueLine("ERR,MOD,FLASH");
@@ -2443,8 +2335,7 @@ static void UART_HandleModFlashCommand(char *fields[], size_t count)
             (void)UART_QueueLine("ERR,MOD,FLASH,SAVE");
             return;
         }
-        ModifiyFlash_Info(NULL, NULL, NULL, &crc32);
-        (void)UART_QueueFormat("OK,MOD,FLASH,SAVE,%08lX", (unsigned long)crc32);
+        (void)UART_QueueLine("OK,MOD,FLASH,SAVE");
         return;
     }
     if (strcmp(fields[2], "ERASE") == 0) {
@@ -2735,11 +2626,6 @@ static void UART_HandleCommand(char *line)
         (void)UART_QueueLine("ERR,CAPTURE_FORMAT");
         return;
     }
-    if (cmd == UCMD_DTCADV && count >= 2U) {
-        UART_HandleDtcAdvanced(fields, count);
-        return;
-    }
-
     /* 遥测期间控制命令仍然有效。PC 在 UDP 转发前将数值 FireWater 行
        与文本应答分流。 */
 
@@ -3198,6 +3084,7 @@ static void UART_HandleCommand(char *line)
                 if (DTC_IsRunning()) {
                     stream_mode = WAVE_CAPTURE_SWITCHANGLE_PHASE;
                     phase_q32 = DTC_GetPhaseQ32();
+                    state_mask = DTC_GetSwitchState();
                 } else if (SwitchAngle_IsRunning()) {
                     stream_mode = WAVE_CAPTURE_SWITCHANGLE_PHASE;
                     phase_q32 = SwitchAngle_GetPhaseQ32();
@@ -4269,7 +4156,19 @@ int main(void)
     /* 优先加载已固化的策略镜像；无效时由分配算法在预留区内固化默认策略。 */
     if (!ModifiyFlash_Init()) {
         (void)ModifiyFlash_Save();
+    } else if (BootMeta_FwUpdatedPending() &&
+               BootMeta_StrategyAddr() != BootMeta_ProgramEnd()) {
+        /* 固件更新后把策略镜像搬到紧邻固件末端的对应区间：
+           镜像已加载进参数表，擦除旧槽后在新位置重写。 */
+        if (ModifiyFlash_Erase()) {
+            (void)ModifiyFlash_Save();
+            /* 表区下界随策略位置变化，按新布局重新放置内嵌表。 */
+            (void)SwaProvision_Run();
+            SwitchAngle_Init();
+        }
     }
+    /* 一次性布局整理完成，清除固件更新标志；其它时候不再搬移或重建。 */
+    (void)BootMeta_ClearFwUpdated();
     SPWM_Init();
     DTC_Init();
 

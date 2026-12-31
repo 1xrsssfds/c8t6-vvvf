@@ -18,6 +18,11 @@ import kotlin.math.sqrt
 object C8Protocol {
 
     const val HELLO = "HELLO,C8T6_VVVF,READY"
+    /** 固件当前应答（VESC 命名兼容）；旧固件与文档仍为 C8T6_VVVF。 */
+    const val HELLO_VESC = "HELLO,VESC_VVVF,READY"
+
+    /** 两种 HELLO 前缀均视为固件就绪；bootloader 的 BOOTLOADER 应答不匹配。 */
+    fun isHello(line: String): Boolean = line == HELLO || line == HELLO_VESC
     val BAUD_RATES = listOf(9600, 19200, 38400, 57600, 115200, 230400, 460800, 921600)
     const val DEFAULT_BAUD = 115200
 
@@ -71,11 +76,10 @@ object C8Protocol {
     const val WAVE_STREAM_MAGIC_1 = 0x5A
     const val WAVE_STREAM_TYPE_PWM = 1
     const val WAVE_STREAM_TYPE_EVENT = 2
-    const val WAVE_STREAM_TYPE_DTC_COMPACT = 3
     const val WAVE_STREAM_TYPE_CURRENT = 4
     const val WAVE_STREAM_TYPE_RESET = 0x7F
 
-    /** Wire sizes in bytes; the DTC compact frame is variable length. */
+    /** Wire sizes in bytes. */
     private const val FRAME_HEADER_SIZE = 8
     private const val FRAME_CRC_SIZE = 2
     private const val PWM_RECORD_SIZE = 5
@@ -83,7 +87,6 @@ object C8Protocol {
     private const val CURRENT_RECORD_SIZE = 8
     private const val MAX_PWM_COUNT = 32
     private const val MAX_EVENT_COUNT = 64
-    private const val MAX_COMPACT_COUNT = 64
     private const val MAX_CURRENT_COUNT = 16
     private const val MAX_PENDING_BYTES = 8192
     private const val KEEP_BYTES = 4096
@@ -108,6 +111,37 @@ object C8Protocol {
             }
         }
         return crc
+    }
+
+    /** CRC-16/XMODEM，初始值 0，与固件 Vesc_Crc16 一致。 */
+    fun vescCrc16(data: ByteArray, offset: Int = 0, length: Int = data.size - offset): Int {
+        var crc = 0
+        for (index in offset until offset + length) {
+            crc = crc xor ((data[index].toInt() and 0xFF) shl 8)
+            repeat(8) {
+                crc = if ((crc and 0x8000) != 0) ((crc shl 1) xor 0x1021) and 0xFFFF
+                else (crc shl 1) and 0xFFFF
+            }
+        }
+        return crc
+    }
+
+    /** 固件只接受 VESC COMM_TERMINAL_CMD(0x14) 文本帧；桥接路径仍发文本行由 PC 封装。 */
+    fun vescTerminalFrame(command: String): ByteArray {
+        val body = command.toByteArray(Charsets.US_ASCII)
+        require(body.size <= 254) { "VESC 终端命令过长" }
+        val payload = ByteArray(body.size + 1)
+        payload[0] = 0x14
+        System.arraycopy(body, 0, payload, 1, body.size)
+        val crc = vescCrc16(payload)
+        val frame = ByteArray(payload.size + 5)
+        frame[0] = 0x02
+        frame[1] = payload.size.toByte()
+        System.arraycopy(payload, 0, frame, 2, payload.size)
+        frame[2 + payload.size] = ((crc shr 8) and 0xFF).toByte()
+        frame[3 + payload.size] = (crc and 0xFF).toByte()
+        frame[4 + payload.size] = 0x03
+        return frame
     }
 
     /** Incremental mixed ASCII/binary decoder with byte-level resynchronisation. */
@@ -147,6 +181,21 @@ object C8Protocol {
                         next == WAVE_STREAM_MAGIC_1 -> pos++
                         else -> { asciiLine.write(current); pos++ }
                     }
+                    continue
+                }
+                if (current == 0x02 || current == 0x03) {
+                    val frameSize = parseVescFrame(bytes, pos, onLine, onWave)
+                    if (frameSize == 0) {
+                        // VESC 帧尚未收齐：保留剩余字节到下一次 feed。
+                        break
+                    }
+                    if (frameSize > 0) {
+                        if (asciiLine.size() > 0) asciiLine.reset()
+                        pos += frameSize
+                        continue
+                    }
+                    // 非法帧头：丢弃该字节继续重同步。
+                    pos++
                     continue
                 }
                 if (current == '\n'.toInt() || current == '\r'.toInt()) {
@@ -208,6 +257,61 @@ object C8Protocol {
             return true
         }
 
+        /** 解析一条 VESC 帧；返回帧总长，0 表示数据不足，-1 表示非法。 */
+        private fun parseVescFrame(bytes: ByteArray, pos: Int,
+                                   onLine: (String) -> Unit,
+                                   onWave: (WavePacket) -> Unit): Int {
+            val first = bytes[pos].toInt() and 0xFF
+            val headerSize: Int
+            val payloadSize: Int
+            if (first == 0x02) {
+                if (pos + 2 > bytes.size) return 0
+                headerSize = 2
+                payloadSize = bytes[pos + 1].toInt() and 0xFF
+                if (payloadSize == 0) return -1
+            } else {
+                if (pos + 3 > bytes.size) return 0
+                headerSize = 3
+                payloadSize = ((bytes[pos + 1].toInt() and 0xFF) shl 8) or
+                    (bytes[pos + 2].toInt() and 0xFF)
+                if (payloadSize < 255 || payloadSize > MAX_ASCII_BYTES) return -1
+            }
+            val total = headerSize + payloadSize + 3
+            if (pos + total > bytes.size) return 0
+            val crcOffset = pos + headerSize + payloadSize
+            val expected = ((bytes[crcOffset].toInt() and 0xFF) shl 8) or
+                (bytes[crcOffset + 1].toInt() and 0xFF)
+            if (vescCrc16(bytes, pos + headerSize, payloadSize) != expected) return -1
+            if ((bytes[crcOffset + 2].toInt() and 0xFF) != 0x03) return -1
+            val command = bytes[pos + headerSize].toInt() and 0xFF
+            if (command == 0x15) {
+                // COMM_PRINT：载荷为 ASCII 文本，可能一次携带多行。
+                val text = String(bytes, pos + headerSize + 1, payloadSize - 1,
+                    Charsets.US_ASCII)
+                for (raw in text.split('\n', '\r')) {
+                    val line = raw.trim()
+                    if (line.isNotEmpty()) onLine(line)
+                }
+            } else if (command == 0x24 && payloadSize > 1) {
+                // COMM_CUSTOM_APP_DATA：内层为 A5 5A 波形帧，复用现有解析。
+                val inner = bytes.copyOfRange(pos + headerSize + 1, crcOffset)
+                var innerPos = 0
+                while (innerPos + 2 <= inner.size) {
+                    if ((inner[innerPos].toInt() and 0xFF) == WAVE_STREAM_MAGIC_0 &&
+                        (inner[innerPos + 1].toInt() and 0xFF) == WAVE_STREAM_MAGIC_1) {
+                        val size = consumeFrameSize(inner, innerPos)
+                        if (size != null && innerPos + size <= inner.size) {
+                            consumeFrame(inner, innerPos, onWave)
+                            innerPos += size
+                            continue
+                        }
+                    }
+                    innerPos++
+                }
+            }
+            return total
+        }
+
         private fun u16(data: ByteArray, offset: Int): Int =
             (data[offset].toInt() and 0xFF) or ((data[offset + 1].toInt() and 0xFF) shl 8)
 
@@ -217,21 +321,7 @@ object C8Protocol {
             WAVE_STREAM_TYPE_EVENT -> if (count in 1..MAX_EVENT_COUNT) count * EVENT_RECORD_SIZE else null
             WAVE_STREAM_TYPE_CURRENT -> if (count in 1..MAX_CURRENT_COUNT) count * CURRENT_RECORD_SIZE else null
             WAVE_STREAM_TYPE_RESET -> if (count == 1) 1 else null
-            WAVE_STREAM_TYPE_DTC_COMPACT -> compactPayloadSize(bytes, pos, count)
             else -> null
-        }
-
-        private fun compactPayloadSize(bytes: ByteArray, pos: Int, count: Int): Int? {
-            if (count !in 1..MAX_COMPACT_COUNT) return null
-            var cursor = pos + FRAME_HEADER_SIZE
-            repeat(count) {
-                if (cursor >= bytes.size) return null
-                val deltaCode = (bytes[cursor].toInt() ushr 3) and 0x1F
-                val size = if (deltaCode == 31) 3 else 1
-                if (cursor + size > bytes.size) return null
-                cursor += size
-            }
-            return cursor - (pos + FRAME_HEADER_SIZE)
         }
 
         /** Keep the last 4 KiB and re-anchor on the newest plausible frame magic. */
@@ -248,34 +338,6 @@ object C8Protocol {
             asciiLine.reset()
             return bytes.copyOfRange(start, bytes.size)
         }
-    }
-
-    /**
-     * Compact type-3 DTC record: 5-bit delta in 8 µs units plus a 3-bit gate
-     * state; code 31 escapes to a little-endian uint16 delta. The PC host
-     * decodes the same record format.
-     */
-    data class DtcCompactRecord(val deltaTicks8us: Int, val state: Int)
-
-    fun decodeDtcCompactRecords(payload: ByteArray, count: Int): List<DtcCompactRecord> {
-        val records = ArrayList<DtcCompactRecord>(count)
-        var offset = 0
-        repeat(count) {
-            if (offset >= payload.size) throw IllegalArgumentException("DTC compact payload truncated")
-            val header = payload[offset].toInt() and 0xFF
-            offset++
-            val deltaCode = (header ushr 3) and 0x1F
-            val state = header and 0x07
-            val delta = if (deltaCode == 31) {
-                if (offset + 2 > payload.size) throw IllegalArgumentException("DTC extended record truncated")
-                val value = u16(payload, offset)
-                offset += 2
-                value
-            } else deltaCode
-            records.add(DtcCompactRecord(delta, state))
-        }
-        require(offset == payload.size) { "DTC compact payload has trailing bytes" }
-        return records
     }
 
     private fun u16(data: ByteArray, offset: Int): Int =

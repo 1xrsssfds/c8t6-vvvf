@@ -480,7 +480,7 @@ void WaveCapture_PwmService(uint32_t phase_q32, uint32_t cycles_now)
     s_stream_prev_pwm_valid = true;
 }
 
-/* 相位服务基线失效阈值：44.1 kHz DTC 控制拍（以及开关角边沿/前台监视）
+/* 相位服务基线失效阈值：20 kHz DTC 控制拍（以及开关角边沿/前台监视）
  * 调用 EVENT 相位服务。间隔超过半个内核时钟周期说明源已停止或暂停，
  * 此时直接重新锚定。 */
 static uint32_t stream_phase_rearm_cycles(void)

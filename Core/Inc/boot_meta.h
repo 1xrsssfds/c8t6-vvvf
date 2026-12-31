@@ -18,6 +18,9 @@
 #define BOOT_SYSTEM_PAGES        4U            /* cfg/cat/meta/session 各一页 */
 /* 策略区按页擦除直达表区，预留一页覆盖默认策略镜像（896 B）。 */
 #define BOOT_STRATEGY_RESERVE_BYTES 1024U
+/* meta reserved 标志：二值表示固件是否刚更新（串口更新或 SWD 烧录后修复）。
+   1 = 待整理（App 首次启动执行一次性布局整理），0 = 正常；不使用递增计数。 */
+#define BOOT_META_FLAG_FW_UPDATED 1UL
 
 /* 板载 Flash 地址区间：容量 = 终止地址 - 起始地址。 */
 #define BOOT_FLASH_START_ADDR    0x08000000UL
@@ -55,10 +58,14 @@ bool BootMeta_PageCrcOk(const BootMeta_t *meta);
 bool BootMeta_FirmwareValid(const BootMeta_t *meta);
 /* 擦页重写 meta；写入顺序：数据字段先、crc32 最后。 */
 bool BootMeta_Write(const BootMeta_t *meta);
-/* 在现有 meta 上更新固件记录，策略记录原样保留。 */
+/* 在现有 meta 上更新固件记录，策略记录原样保留；写入即置「固件刚更新」标志。 */
 bool BootMeta_WriteFirmware(uint32_t fw_size, uint32_t fw_crc32, uint32_t version);
 /* 更新策略记录（addr/size/crc32，size=0 表示清除）；其余字段保留。 */
 bool BootMeta_WriteStrategy(uint32_t addr, uint32_t size, uint32_t crc32);
+/* reserved 是否带「固件刚更新」标志（仅页 CRC 有效时成立）。 */
+bool BootMeta_FwUpdatedPending(void);
+/* 清除「固件刚更新」标志并回写 meta；标志未置位时不写 Flash。 */
+bool BootMeta_ClearFwUpdated(void);
 
 /* ---- 运行时分区推导 ---- */
 /* meta 记录的固件镜像字节数；页无效或无固件时为 0。 */

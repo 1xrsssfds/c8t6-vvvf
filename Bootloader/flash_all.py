@@ -39,8 +39,8 @@ def hex_addresses(path):
 
 
 def app_base_from_main():
-    """从 main.c 解析 App 起始地址。"""
-    path = os.path.join(ROOT, "Core", "Src", "main.c")
+    """从 device_config.c 解析 App 起始地址。"""
+    path = os.path.join(ROOT, "Core", "Src", "device_config.c")
     with open(path, "r", encoding="utf-8", errors="replace") as fp:
         text = fp.read()
     match = re.search(
@@ -48,7 +48,7 @@ def app_base_from_main():
         text,
     )
     if not match:
-        raise RuntimeError("main.c 中未找到 APP_FLASH_BASE 定义")
+        raise RuntimeError("device_config.c 中未找到 APP_FLASH_BASE 定义")
     return FLASH_BASE + int(match.group(1), 16)
 
 
@@ -70,7 +70,7 @@ def check_images():
         raise RuntimeError("App 镜像内嵌 bootloader 的起始地址异常")
     if max(app) >= FLASH_END:
         raise RuntimeError("固件镜像超出 Flash")
-    print(f"App 起始地址：0x{app_base:08X}（main.c）")
+    print(f"App 起始地址：0x{app_base:08X}（device_config.c）")
     print(f"bootloader: 0x{min(boot):08X}–0x{max(boot):08X}（{len(boot)} B）")
     print(f"固件:       0x{min(app):08X}–0x{max(app):08X}（{len(app)} B，含 bootloader）")
 
@@ -83,6 +83,8 @@ def find_tool(patterns, names):
         r"D:\ST",
         r"C:\Program Files\SEGGER\JLink",
         r"D:\Program Files\SEGGER\JLink",
+        r"C:\Program Files\STMicroelectronics",
+        r"C:\Program Files (x86)\STMicroelectronics",
         os.path.join(os.path.expanduser("~"), ".vscode", "extensions"),
     ]
     for root in roots:
@@ -157,6 +159,24 @@ def flash_stlink():
             proc.terminate()
 
 
+def reset_run():
+    """SWD 连接后系统复位并运行应用，不写入镜像。
+
+    用于调试会话终止后核心保持 halt、固件不再运行的场景：
+    复位后设备立即恢复串口应答。
+    """
+    stlink = find_tool(["**/ST-LINK_CLI.exe"], {"st-link_cli.exe"})
+    if stlink:
+        return run([stlink, "-c", "SWD", "-Rst", "-Run"])
+    cli = find_tool(
+        ["**/STM32_Programmer_CLI.exe"],
+        {"stm32_programmer_cli.exe"},
+    )
+    if cli:
+        return run([cli, "-c", "port=SWD", "-rst"])
+    raise RuntimeError("未找到 ST-LINK_CLI 或 STM32_Programmer_CLI")
+
+
 def flash_jlink():
     """J-Link 烧录。"""
     exe = find_tool(
@@ -204,7 +224,11 @@ def main():
                         default="auto")
     parser.add_argument("--interface", default="stlink",
                         help="OpenOCD 接口：stlink、jlink 等")
+    parser.add_argument("--reset-run", action="store_true",
+                        help="不写镜像，仅 SWD 复位并运行（调试会话结束后恢复运行）")
     args = parser.parse_args()
+    if args.reset_run:
+        return reset_run()
     check_images()
     if args.tool == "auto":
         for name, fn in (("stlink", flash_stlink), ("jlink", flash_jlink),
