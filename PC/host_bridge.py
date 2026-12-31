@@ -327,7 +327,11 @@ class HostBridge:
                 continue
             except OSError:
                 break
-            conn.settimeout(0.5)
+            # 不对连接设短超时：socket 超时同时作用于 sendall，参数表回读或
+            # 波形帧突发时 0.5 s 发包超时会被误判为断线而踢掉客户端。
+            # 读写线程退出由对端关闭/stop() 的 shutdown+close 唤醒；关闭
+            # Nagle 避免遥测与 base64 波形小包被延迟确认拖慢。
+            conn.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
             out_q: queue.Queue = queue.Queue(maxsize=256)
             with self._lock:
                 self._clients.add(conn)
@@ -359,6 +363,9 @@ class HostBridge:
                 if not data:
                     break
                 buffer += data
+                if len(buffer) > 8192 and b"\n" not in buffer:
+                    # 非法客户端只发无换行数据时防止缓存无限增长。
+                    buffer = b""
                 while b"\n" in buffer:
                     raw, buffer = buffer.split(b"\n", 1)
                     command = raw.decode("ascii", errors="ignore").strip().strip("\r")
@@ -508,7 +515,7 @@ class VescTcpBridge:
                 continue
             except OSError:
                 break
-            conn.settimeout(0.5)
+            conn.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
             with self._lock:
                 self._clients.add(conn)
             self.app.log(f"[INFO] VESC Tool 已接入：{addr[0]}:{addr[1]}（只读）")

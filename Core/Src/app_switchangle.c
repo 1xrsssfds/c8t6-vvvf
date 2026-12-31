@@ -176,8 +176,9 @@ static volatile bool        s_phase_reverse = false;
 
 /* A 相边沿表 */
 static QEv_t                s_aev[SWA_MAX_EVENTS];
-/* s_aev 仅在 build_phase_plan() 移位到暂存数组期间读取，循环内 sn == i，
-   可原地覆盖；build_a_generic() 同样按 aev_n <= i 排空 tmp[]。共用省 264 B SRAM。 */
+/* 移相暂存与 A 相源表共用存储：build_phase_plan() 把当前表整体平移 120 度
+   并原地排序，按 A、B、C 顺序构建时 B 相由 A 相表移相得到、C 相再由 B 相表
+   移相得到，全程只需一份边沿表。每次 build_set() 入口都会先重建 A 相表。 */
 #define s_qtmp s_aev
 static uint8_t              a_init_state = 0;
 static uint8_t              aev_n = 0;
@@ -831,15 +832,9 @@ static void build_phase_plan(SwPhasePlan_t *pl, uint8_t ph, uint32_t period)
         return;
     }
 
-    uint32_t shift;
-
-    if (ph == 0U) {
-        shift = 0U;
-    } else if (ph == 1U) {
-        shift = ELECTRICAL_PHASE_Q32_120;
-    } else {
-        shift = ELECTRICAL_PHASE_Q32_240;
-    }
+    /* A 相直接使用 A 相边沿表；B、C 相按 A、B、C 的顺序连续构建，
+       每次在前一次结果上整体平移 120 度，因此源表可原地复用。 */
+    const uint32_t shift = (ph == 0U) ? 0U : ELECTRICAL_PHASE_Q32_120;
 
     uint32_t t0 = 0U - shift;
     uint8_t st = a_init_state;
@@ -1009,6 +1004,8 @@ static void build_set(SwPlanSet_t *set, const PolyModel_t *mo, uint16_t m_q16, u
         build_a_generic(mo, m_q16, eps_q);
     }
 
+    /* 必须按 A、B、C 顺序构建：B 相在 A 相表上平移 120 度，
+       C 相在已移相的 B 相表上再平移 120 度。 */
     for (uint8_t p = 0U; p < 3U; p++) {
         build_phase_plan(&set->plan[p], p, period);
     }

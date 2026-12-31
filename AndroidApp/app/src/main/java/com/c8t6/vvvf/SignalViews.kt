@@ -259,10 +259,10 @@ class CurrentWaveformView(context: Context) : View(context) {
     }
 }
 
-/** 采集缺口哨兵电平：丢帧 / 流复位后的确认不连续点。 */
-internal const val SCOPE_GAP_LEVEL = Int.MIN_VALUE
+/** 采集缺口哨兵电平：丢帧 / 流复位后的确认不连续点（有效电平范围 [-1, 1]）。 */
+internal const val SCOPE_GAP_LEVEL = -2.0
 
-data class ScopePoint(val time: Double, val level: Int)
+data class ScopePoint(val time: Double, val level: Double)
 data class ScopeMarker(val time: Double, val level: Int)
 data class ScopeExportRow(
     val mode: String, val time: Double, val dutyU: Int, val dutyV: Int,
@@ -348,7 +348,7 @@ class ScopeAcquisition {
     private val exportRows = ArrayDeque<ScopeExportRow>()
     private var absTime = 0.0
     private var origin = 0.0
-    private var level = 0
+    private var level = 0.0
     private var lastSequence: Int? = null
     private var lastDropped: Int? = null
     private var streamModeCode = 0
@@ -397,9 +397,9 @@ class ScopeAcquisition {
 
     @Synchronized
     fun clearCapture(clearExport: Boolean) {
-        absTime = 0.0; origin = 0.0; level = 0
+        absTime = 0.0; origin = 0.0; level = 0.0
         lastSequence = null; lastDropped = null
-        trace.clear(); trace.add(ScopePoint(0.0, 0))
+        trace.clear(); trace.add(ScopePoint(0.0, 0.0))
         markers.clear(); triggerStart = null; triggerLevel = 0
         fluxAlpha = 0.0; fluxBeta = 0.0
         prevEdgeState = null; prevEdgeT = null; fluxTraj.clear()
@@ -439,11 +439,11 @@ class ScopeAcquisition {
             if (reportedMode == 0) {
                 // 固件报告“无激活采集引擎/无输出”：清空轨迹与标记，从零电平基线开始。
                 trace.clear()
-                trace.add(ScopePoint(max(0.0, absTime - origin), 0))
+                trace.add(ScopePoint(max(0.0, absTime - origin), 0.0))
                 markers.clear()
                 triggerStart = null
                 triggerLevel = 0
-                level = 0
+                level = 0.0
             } else {
                 // 模式（重新）启动标记为波形不连续点；磁链轨迹与导出行保留。
                 markGap()
@@ -488,11 +488,41 @@ class ScopeAcquisition {
         lastSampleTime = max(0.0, absTime - origin)
     }
 
+    /* 方波 120° 浮空 EVENT 编码：state bit3 置位时 bits0..2 为六步扇区码，
+       续流零矢量为 0x0F；浮空相端电压为母线中点，归一化端电压 ±0.5/0。 */
+    private val square120Roles = arrayOf(
+        intArrayOf(1, -1, 0), intArrayOf(1, 0, -1), intArrayOf(0, 1, -1),
+        intArrayOf(-1, 1, 0), intArrayOf(-1, 0, 1), intArrayOf(0, -1, 1)
+    )
+    private val square120SectorByCode = intArrayOf(7, 0, 2, 1, 4, 5, 3, 7)
+
+    /** 3 bit 桥臂状态或方波 120° 浮空编码对应的归一化 U-V 线电压。 */
+    private fun eventStateLineLevel(state: Int): Double {
+        if (state and 0x08 != 0) {
+            val sector = square120SectorByCode[state and 0x07]
+            if (sector >= 6) return 0.0
+            val roles = square120Roles[sector]
+            return 0.5 * (roles[0] - roles[1])
+        }
+        val s = state and 0x07
+        return ((s and 1) - ((s ushr 1) and 1)).toDouble()
+    }
+
     /** 3 bit 桥臂状态对应的单位幅值 α-β 有源矢量方向。 */
     private fun fluxVoltageVector(state: Int): Pair<Double, Double> {
-        val va = if (state and 0x01 != 0) 0.5 else -0.5
-        val vb = if (state and 0x02 != 0) 0.5 else -0.5
-        val vc = if (state and 0x04 != 0) 0.5 else -0.5
+        val va: Double
+        val vb: Double
+        val vc: Double
+        if (state and 0x08 != 0) {
+            val sector = square120SectorByCode[state and 0x07]
+            if (sector >= 6) return 0.0 to 0.0
+            val roles = square120Roles[sector]
+            va = 0.5 * roles[0]; vb = 0.5 * roles[1]; vc = 0.5 * roles[2]
+        } else {
+            va = if (state and 0x01 != 0) 0.5 else -0.5
+            vb = if (state and 0x02 != 0) 0.5 else -0.5
+            vc = if (state and 0x04 != 0) 0.5 else -0.5
+        }
         val vAlpha = (2.0 / 3.0) * (va - 0.5 * vb - 0.5 * vc)
         val vBeta = (vb - vc) / Math.sqrt(3.0)
         return 1.5 * vAlpha to 1.5 * vBeta
@@ -508,8 +538,8 @@ class ScopeAcquisition {
         return 1.5 * vAlpha to 1.5 * vBeta
     }
 
-    private fun addLevel(time: Double, newLevel: Int) {
-        val v = newLevel.coerceIn(-1, 1)
+    private fun addLevel(time: Double, newLevel: Double) {
+        val v = newLevel.coerceIn(-1.0, 1.0)
         if (trace.isEmpty() || trace.peekLast().level != v) {
             trace.addLast(ScopePoint(max(0.0, time - origin), v))
         }
@@ -536,7 +566,7 @@ class ScopeAcquisition {
             var u = if (du > 0) 1 else 0
             var v = if (dv > 0) 1 else 0
             if (marker) addMarker(start - origin, u - v)
-            addLevel(start, u - v)
+            addLevel(start, (u - v).toDouble())
 
             val period = periodUs / 1_000_000.0
             val edges = mutableListOf<Triple<Double, Int, Int>>()
@@ -559,7 +589,7 @@ class ScopeAcquisition {
                     if (e.second == 0) u = e.third else v = e.third
                     idx++
                 }
-                addLevel(start + t, u - v)
+                addLevel(start + t, (u - v).toDouble())
             }
             exportRows.addLast(ScopeExportRow(
                 "PWM", start - origin, du, dv, dw, periodUs,
@@ -581,11 +611,11 @@ class ScopeAcquisition {
                 ((packet.payload[i * 2 + 1].toInt() and 0xFF) shl 8)
             val deltaTicks = (word ushr 5) and 0x07FF
             val marker = (word and 0x0010) != 0
-            val state = word and 0x07
+            val state = word and 0x0F
             absTime += deltaTicks * eventTickCycles / coreClockHz
             val dtUs = deltaTicks * eventTickCycles / coreClockHz * 1_000_000.0
-            val newLevel = (state and 1) - ((state ushr 1) and 1)
-            if (marker) addMarker(absTime - origin, newLevel)
+            val newLevel = eventStateLineLevel(state)
+            if (marker) addMarker(absTime - origin, if (newLevel > 0.0) 1 else if (newLevel < 0.0) -1 else 0)
             addLevel(absTime, newLevel)
             // 两条真实门极边之间应用的是「上一个」桥臂状态。
             if (prevEdgeState != null && dtUs > 0.0) {
@@ -619,7 +649,7 @@ class ScopeAcquisition {
             } else deltaCode
             absTime += deltaTicks8 * 8e-6
             val dtUs = deltaTicks8 * 8.0
-            val newLevel = (state and 1) - ((state ushr 1) and 1)
+            val newLevel = ((state and 1) - ((state ushr 1) and 1)).toDouble()
             addLevel(absTime, newLevel)
             if (prevEdgeState != null && dtUs > 0.0) {
                 val (fva, fvb) = fluxVoltageVector(prevEdgeState!!)
@@ -696,7 +726,7 @@ class ScopeAcquisition {
 /** U-V 开关波形示波器：按 U-V 过零点锁相，缺口以虚线标注。 */
 class UvScopeView(context: Context) : View(context) {
     var snapshot: ScopeSnapshot = ScopeSnapshot(
-        listOf(ScopePoint(0.0, 0)), emptyList(), 0.0, "无输出 / 0 电平", false, 100
+        listOf(ScopePoint(0.0, 0.0)), emptyList(), 0.0, "无输出 / 0 电平", false, 100
     )
         set(value) {
             // 新流或丢序列复位会把采集时间归零；作废保持的窗口，避免新波形
@@ -764,12 +794,12 @@ class UvScopeView(context: Context) : View(context) {
         }
 
         fun xFor(t: Double) = left + (right - left) * ((t - viewStart) / windowS).coerceIn(0.0, 1.0).toFloat()
-        fun yFor(l: Int) = if (l > 0) yHigh else if (l < 0) yLow else yMid
+        fun yFor(l: Double) = yMid + l.coerceIn(-1.0, 1.0).toFloat() * (yHigh - yMid)
 
         val trace = snap.points
         val gapXs = mutableListOf<Float>()
         run {
-            var level = 0
+            var level = 0.0
             var known = false
             trace.forEach { point ->
                 if (point.level != SCOPE_GAP_LEVEL && point.time <= viewStart + 1e-12) {
@@ -777,7 +807,7 @@ class UvScopeView(context: Context) : View(context) {
                     known = true
                 }
             }
-            if (!known && anchor != null) level = triggerViewLevel
+            if (!known && anchor != null) level = triggerViewLevel.toDouble()
 
             val path = Path()
             path.moveTo(left, yFor(level))

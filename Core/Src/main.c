@@ -3205,6 +3205,7 @@ static void UART_HandleCommand(char *line)
                     phase_q32 = SPWM_GetActiveDutyPhaseQ32();
                     if (stream_cfg != NULL && stream_cfg->mode == MOD_SQUARE) {
                         stream_mode = WAVE_CAPTURE_SWITCHANGLE_PHASE;
+                        state_mask = SPWM_CaptureEventState();
                     } else {
                         stream_mode = WAVE_CAPTURE_PWM;
                     }
@@ -4386,6 +4387,29 @@ int main(void)
                     const uint8_t actual_mask = (uint8_t)((GPIOA->IDR >> 8U) & 0x07U);
                     const uint32_t sample_cycles = DWT->CYCCNT;
                     WaveCapture_PhaseService(phase_q32, actual_mask, sample_cycles);
+                }
+            }
+        }
+
+        /* 方波模式没有专用边沿中断生产者：斩波沿发生在载波内部的比较时刻，
+           TIM1 更新中断只能给出载波边界样本。前台以 50 us 固定周期读取三相
+           六路门极引脚（含浮空相信息）与 SPWM 有效占空相位，复用 EVENT 相位服务；
+           仅状态变化产生事件字，长平台期由填充字维持时间轴。采样周期须明显小于
+           载波周期，否则斩波脉冲会混叠；超出链路带宽时由捕获环丢弃计数兜底。 */
+        {
+            static uint32_t last_square_watch_cycles = 0U;
+            const uint32_t square_now = DWT->CYCCNT;
+            const uint32_t square_period_cycles = TimingClock_CoreHz() / 20000U;
+            if ((uint32_t)(square_now - last_square_watch_cycles) >= square_period_cycles) {
+                last_square_watch_cycles = square_now;
+                const ModulationConfig_t *square_cfg = Modifiy_GetConfig();
+                if (SPWM_IsRunning() && square_cfg != NULL &&
+                    square_cfg->mode == MOD_SQUARE &&
+                    WaveCapture_StreamActive() &&
+                    WaveCapture_StreamMode() == WAVE_CAPTURE_SWITCHANGLE_PHASE) {
+                    const uint8_t square_state = SPWM_CaptureEventState();
+                    WaveCapture_PhaseService(SPWM_GetActiveDutyPhaseQ32(),
+                                             square_state, square_now);
                 }
             }
         }

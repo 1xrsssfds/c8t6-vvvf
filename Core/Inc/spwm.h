@@ -53,6 +53,10 @@ bool SPWM_StartFromHandover(uint32_t phase_q32, uint8_t state_mask,
 /* 当前载波到下一次比较边沿的剩余时间，单位 DWT 核心周期。 */
 bool SPWM_GetNextEdgeCoreCycles(uint32_t *remaining_core_cycles);
 uint8_t SPWM_GetOutputState(void);
+/* 方波 EVENT 流状态：直接读取六路门极引脚的实际电平。
+   120° 浮空拓扑把六步扇区编码为 bit3|二值矢量码，续流/死区编码为 bit3|7；
+   180° 三桥臂拓扑返回三位上管电平。 */
+uint8_t SPWM_CaptureEventState(void);
 void SPWM_GetPhaseAndOutputState(uint32_t *phase_q32, uint8_t *state_mask,
                                  uint32_t *cycle_anchor);
 uint8_t SPWM_GetPreparedStateMismatch(uint32_t phase_q32,

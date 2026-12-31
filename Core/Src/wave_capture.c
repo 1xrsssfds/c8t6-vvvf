@@ -10,8 +10,10 @@
 
 /* EVENT 记录为 16 位字：1 us 增量、周期相位标记位与 U/V/W 桥臂状态。
    长间隔以同状态心跳字切分，保证 11 位增量不丢失时间。 */
-/* 事件字携带 3 位桥臂状态（U/V/W），供上位机重建任意调制下的磁链。
-   16 位布局：delta(11) | marker(1) | state(3)。 */
+/* 事件字携带 4 位状态（bits0..3），供上位机重建任意调制下的磁链。
+   16 位布局：delta(11) | marker(1) | state(4)。
+   bits0..2 为 U/V/W 上管电平；bit3 置位表示方波 120° 浮空拓扑的扇区编码。 */
+#define EVENT_STATE_MASK       0x0FU
 #define EVENT_MAX_DELTA_TICKS  2047U
 
 /* EVENT 与 PWM 采集互斥，共用一块 SRAM：事件字或 256 组三相 PWM 采样。 */
@@ -174,7 +176,7 @@ static bool stream_push_event_word(uint16_t delta_ticks, uint8_t state_mask,
     }
     if (delta_ticks > EVENT_MAX_DELTA_TICKS) delta_ticks = EVENT_MAX_DELTA_TICKS;
     word = (uint16_t)(((delta_ticks & 0x7FFU) << 5U) | (marker ? 0x0010U : 0U) |
-                      (state_mask & 0x07U));
+                      (state_mask & EVENT_STATE_MASK));
     s_events[(uint16_t)((head & STREAM_EVENT_MASK) * 2U)] = (uint8_t)(word & 0xFFU);
     s_events[(uint16_t)((head & STREAM_EVENT_MASK) * 2U + 1U)] = (uint8_t)(word >> 8U);
     __DMB();
@@ -211,11 +213,11 @@ static bool stream_event_at(uint32_t cycles_now, uint8_t state_mask, bool marker
 /* 真实边沿丢弃须计入 s_stream_dropped 供上位机标记采集缺口；
    重锚时基同时锁存新状态，避免高载波率下反复重试同一跳变。 */
         s_stream_last_event_cycles = cycles_now;
-        s_stream_last_state = (uint8_t)(state_mask & 0x07U);
+        s_stream_last_state = (uint8_t)(state_mask & EVENT_STATE_MASK);
         return false;
     }
     s_stream_last_event_cycles = cycles_now;
-    s_stream_last_state = (uint8_t)(state_mask & 0x07U);
+    s_stream_last_state = (uint8_t)(state_mask & EVENT_STATE_MASK);
     return true;
 }
 
@@ -240,7 +242,7 @@ bool WaveCapture_StreamStart(WaveCaptureMode_t mode, uint32_t phase_q32,
     s_stream_prev_phase = phase_q32;
     s_stream_prev_phase_cycles = DWT->CYCCNT;
     s_stream_last_event_cycles = DWT->CYCCNT;
-    s_stream_last_state = (uint8_t)(state_mask & 0x07U);
+    s_stream_last_state = (uint8_t)(state_mask & EVENT_STATE_MASK);
     s_stream_active = true;
     s_stream_marker_enabled = (mode == WAVE_CAPTURE_SWITCHANGLE_PHASE);
     if (mode == WAVE_CAPTURE_PWM) {
@@ -314,7 +316,7 @@ void WaveCapture_StreamSetMode(WaveCaptureMode_t mode, uint32_t phase_q32,
         s_stream_prev_phase = phase_q32;
         s_stream_prev_phase_cycles = cycles_now;
         s_stream_last_event_cycles = cycles_now;
-        s_stream_last_state = (uint8_t)(state_mask & 0x07U);
+        s_stream_last_state = (uint8_t)(state_mask & EVENT_STATE_MASK);
         if (mode == WAVE_CAPTURE_PWM) {
             uint32_t timer_hz = TimingClock_TIM1Hz();
             s_pwm_us_per_count_q24 = (timer_hz != 0U) ?
@@ -493,7 +495,7 @@ static void stream_phase_service_locked(uint32_t phase_q32, uint8_t state_mask,
     uint32_t previous_phase;
     uint32_t previous_cycles;
     uint32_t elapsed_cycles;
-    uint8_t state_uv = (uint8_t)(state_mask & 0x07U);
+    uint8_t state_uv = (uint8_t)(state_mask & EVENT_STATE_MASK);
 
     if (!s_stream_active || s_stream_mode != WAVE_CAPTURE_SWITCHANGLE_PHASE) return;
     previous_phase = s_stream_prev_phase;

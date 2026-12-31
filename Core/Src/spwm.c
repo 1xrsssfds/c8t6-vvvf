@@ -1330,6 +1330,37 @@ uint32_t SPWM_CapturePhaseAndHold(uint8_t *state_mask, uint32_t *cycle_anchor)
     return phase;
 }
 
+/* 120° 浮空拓扑中浮空相两路门极均关断，三相不能再用三位二值电平表示。
+   由 PA8..10（上管门极 TIM1_CH1..3）与 PB13..15（下管门极 TIM1_CH1N..3N）
+   的实际电平还原到六步扇区，并按 B[sector]={1,3,2,6,4,5} 写入低三位：
+   该映射与同扇区二值有源矢量同方向，旧版只解三位状态的接收端仍能得到
+   正六边形；bit3 置位标识该编码，新接收端据此按 120° 浮空模型精确积分。 */
+static uint8_t square_floating_event_state(uint8_t high_mask, uint8_t low_mask)
+{
+    uint8_t code = 0x07U;
+    if (high_mask == 0x01U) {
+        if (low_mask == 0x02U) code = 0x01U;      /* 扇区 0：U+ V- W浮空 */
+        else if (low_mask == 0x04U) code = 0x03U; /* 扇区 1：U+ W- V浮空 */
+    } else if (high_mask == 0x02U) {
+        if (low_mask == 0x04U) code = 0x02U;      /* 扇区 2：V+ W- U浮空 */
+        else if (low_mask == 0x01U) code = 0x06U; /* 扇区 3：V+ U- W浮空 */
+    } else if (high_mask == 0x04U) {
+        if (low_mask == 0x01U) code = 0x04U;      /* 扇区 4：W+ U- V浮空 */
+        else if (low_mask == 0x02U) code = 0x05U; /* 扇区 5：W+ V- U浮空 */
+    }
+    return (uint8_t)(0x08U | code);
+}
+
+uint8_t SPWM_CaptureEventState(void)
+{
+    const uint8_t high_mask = (uint8_t)((GPIOA->IDR >> 8U) & 0x07U);
+    if (!s_active_square_floating) {
+        return high_mask;
+    }
+    const uint8_t low_mask = (uint8_t)((GPIOB->IDR >> 13U) & 0x07U);
+    return square_floating_event_state(high_mask, low_mask);
+}
+
 uint8_t SPWM_GetOutputState(void)
 {
     uint16_t cnt = (uint16_t)TIM1->CNT;

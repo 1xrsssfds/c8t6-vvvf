@@ -2435,6 +2435,7 @@ class MainActivity : Activity() {
     // PC 桥接传输：PC 持有串口，本机通过 TCP 使用完全相同的 ASCII 协议。
     private fun connectBridge(host: String, port: Int, automatic: Boolean) {
         if (connected || activityClosing) return
+        if (!automatic) suppressAutoReconnect = false
         reconnectTask?.let { mainHandler.removeCallbacks(it) }
         reconnectTask = null
         responseLines.clear(); decoder.reset(); helloReady = false
@@ -2475,7 +2476,11 @@ class MainActivity : Activity() {
             try {
                 val input = sock.getInputStream()
                 while (readerRunning && !sock.isClosed) {
-                    val n = input.read(buffer)
+                    val n = try {
+                        input.read(buffer)
+                    } catch (_: java.net.SocketTimeoutException) {
+                        continue
+                    }
                     if (n < 0) break
                     textBuffer.append(String(buffer, 0, n, StandardCharsets.US_ASCII))
                     var newline = textBuffer.indexOf('\n')
@@ -2506,6 +2511,7 @@ class MainActivity : Activity() {
                         }
                         newline = textBuffer.indexOf('\n')
                     }
+                    if (textBuffer.length > 65536) textBuffer.setLength(0)
                 }
                 if (readerRunning) onTransportLost(IOException("PC 桥接已断开"))
             } catch (error: Exception) {

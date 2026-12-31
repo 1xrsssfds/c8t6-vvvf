@@ -30,6 +30,7 @@ class BridgeSerial:
         self._sock: socket.socket | None = None
         self._rx = bytearray()
         self._lock = threading.Lock()
+        self._write_lock = threading.Lock()
         self._closed = threading.Event()
 
         sock = socket.create_connection((host, port), timeout=connect_timeout)
@@ -62,9 +63,11 @@ class BridgeSerial:
             time.sleep(min(0.005, remaining))
 
     def write(self, data: bytes) -> int:
-        if self._sock is None or not self.is_open:
+        sock = self._sock
+        if sock is None or not self.is_open:
             raise OSError("桥接串口未连接")
-        self._sock.sendall(bytes(data))
+        with self._write_lock:
+            sock.sendall(bytes(data))
         return len(data)
 
     def flush(self) -> None:

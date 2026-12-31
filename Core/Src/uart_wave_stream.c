@@ -221,12 +221,14 @@ void UART_WaveStream_UpdateMode(void)
         const ModulationConfig_t *cfg = Modifiy_GetConfig();
         phase_q32 = SPWM_GetActiveDutyPhaseQ32();
         if (cfg != NULL && cfg->mode == MOD_SQUARE) {
-            /* 方波：开关序列由上位机按 BLHeli 换向表重建
-               （PC/square_wave_model.py），MCU 只生成 PWM，故上报 NONE，
-               流模式不占用帧通道。 */
-            mode = WAVE_CAPTURE_NONE;
+            /* 方波：固件直接流送三相桥臂实际状态，与开关角/DTC 共用
+               EVENT 采集链；120° 浮空拓扑的状态编码由 SPWM_CaptureEventState()
+               给出，上位机统一从流解码 U-V 与磁链。相位与标记基准取 SPWM
+               有效占空相位（与 CAPTURE,STREAM,START 的上报一致）。 */
+            mode = WAVE_CAPTURE_SWITCHANGLE_PHASE;
+            state_mask = SPWM_CaptureEventState();
             align_uv = false;
-            WaveCapture_SetMarkerEnabled(false);
+            WaveCapture_SetMarkerEnabled(true);
         } else {
             mode = WAVE_CAPTURE_PWM;
             align_uv = (cfg != NULL);

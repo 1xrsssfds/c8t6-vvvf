@@ -6,6 +6,7 @@ import java.net.InetSocketAddress
 import java.net.ServerSocket
 import java.net.Socket
 import java.net.SocketException
+import java.net.SocketTimeoutException
 import java.util.Collections
 import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.atomic.AtomicBoolean
@@ -82,6 +83,8 @@ class ReverseBridgeServer(
                     outputs[client] = client.getOutputStream()
                     log("[反向桥接] PC 已接入：${client.inetAddress.hostAddress}:${client.port}")
                     Thread({ clientLoop(client) }, "C8T6-ReverseBridge-Client").start()
+                } catch (_: SocketTimeoutException) {
+                    continue
                 } catch (_: SocketException) {
                     if (!running.get()) break
                 } catch (e: Exception) {
@@ -102,6 +105,8 @@ class ReverseBridgeServer(
             while (running.get() && !client.isClosed) {
                 val count = try {
                     input.read(buffer)
+                } catch (_: SocketTimeoutException) {
+                    continue
                 } catch (_: SocketException) {
                     break
                 }

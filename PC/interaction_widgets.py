@@ -555,9 +555,10 @@ class WaveformWindow(tk.Toplevel):
         self._stream_data_seen = True
         self._stream_last_sample_rel = max(self._stream_last_sample_rel, relative_time)
 
-    def _note_stream_phase_marker(self, marker_time: float, start_level: int):
+    def _note_stream_phase_marker(self, marker_time: float, start_level: float):
         marker_time = max(0.0, float(marker_time))
-        self._stream_phase_markers.append((marker_time, max(-1, min(1, int(start_level)))))
+        level = 1 if start_level > 0 else (-1 if start_level < 0 else 0)
+        self._stream_phase_markers.append((marker_time, level))
 
     def _process_stream_packet(self, packet):
         frame_type, seq, count, dropped, payload = packet
@@ -639,7 +640,7 @@ class WaveformWindow(tk.Toplevel):
                 for index in range(count):
                     packed = payload[index * 2] | (payload[index * 2 + 1] << 8)
                     events.append(((packed >> 5) & 0x07FF,
-                                   packed & 0x07,
+                                   packed & 0x0F,
                                    bool(packed & 0x0010),
                                    self.event_tick_cycles / self.core_clock_hz))
             else:
@@ -649,10 +650,10 @@ class WaveformWindow(tk.Toplevel):
             for delta_ticks, state, marker, seconds_per_tick in events:
                 self._stream_abs_time += delta_ticks * seconds_per_tick
                 event_abs = self._stream_abs_time
-                # 单相 U-V 线电压：bit0 = U 相端电平，bit1 = V 相端电平。
-                # 和其它所有策略保持同一口径——画一条 U 相对 V 相的有符号
-                # 电压差，+1 表示 U 端高于 V 端，-1 表示低于，0 表示持平。
-                level = (state & 1) - ((state >> 1) & 1)
+                # 单相 U-V 线电压：二值状态 bit0/bit1 为上管电平，相减即
+                # 有符号线电压差；方波 120° 浮空状态由 state 映射得到
+                # ±1/±0.5/0 五档（浮空相端电压取母线中点）。
+                level = event_state_line_level(state)
                 if marker:
                     self._stream_mcu_marker_seen = True
                 self._append_stream_level(event_abs, level)
@@ -906,16 +907,11 @@ class WaveformWindow(tk.Toplevel):
         self._model_key = None
 
     def _square_view_active(self) -> bool:
-        if not self.continuous:
-            return False
-        snapshot = getattr(self.app, "_latest_telemetry", None)
-        if snapshot is None or len(snapshot[0]) != 10:
-            return False
-        try:
-            mode_id = int(round(snapshot[0][2]))
-        except (TypeError, ValueError):
-            return False
-        return mode_id == 3          # 遥测上报的 MOD_SQUARE
+        # 固件已在 MOD_SQUARE 下直接流送三相桥臂 EVENT 波形流
+        # （uart_wave_stream.c / main.c 前台 50 us 采样服务），
+        # 本机换向表重构（SquareWaveModel）不再启用：波形与磁链
+        # 一律走实时流解码路径，避免本机模型与真实捕获不一致。
+        return False
 
     def _refresh_square_model(self) -> bool:
         """Rebuild the gate traces and hand them to the acquisition buffer.
@@ -1198,6 +1194,36 @@ NORMALIZED_FLUX_TIMEBASE_US = 2500.0
 FIXED_FLUX_RANGE = 2.0
 
 
+# 方波 120° 浮空 EVENT 状态扩展：state 位 bit3 置位表示 bits0..2 为六步扇区码。
+# 固件按下表扇区顺序编码（Core/Src/spwm.c 的 states[6][3]）：
+#   0:U+V-W浮空 1:U+W-V浮空 2:V+W-U浮空 3:V+U-W浮空 4:W+U-V浮空 5:W+V-U浮空
+# 浮空相端电压取母线中点（门极全关断），归一化端电压为 +0.5 / -0.5 / 0；
+# 低三位采用与同扇区二值矢量同向的编码，兼容只解析三位状态的旧接收端。
+SQUARE120_STATE_FLAG = 0x08
+SQUARE120_ROLES = (
+    (1, -1, 0),   # 0: U+ V- W浮空
+    (1, 0, -1),   # 1: U+ W- V浮空
+    (0, 1, -1),   # 2: V+ W- U浮空
+    (-1, 1, 0),   # 3: V+ U- W浮空
+    (-1, 0, 1),   # 4: W+ U- V浮空
+    (0, -1, 1),   # 5: W+ V- U浮空
+)
+# 低三位二值矢量码 -> 扇区；7 为续流零矢量（bit3 置位的 0x0F）。
+SQUARE120_SECTOR_BY_CODE = (7, 0, 2, 1, 4, 5, 3, 7)
+
+
+def event_state_line_level(state):
+    """EVENT 状态对应的归一化 U-V 线电压（方波浮空相带 ±0.5 平台）。"""
+    if state & SQUARE120_STATE_FLAG:
+        sector = SQUARE120_SECTOR_BY_CODE[state & 0x07]
+        if sector >= 6:
+            return 0.0
+        role_u, role_v, _role_w = SQUARE120_ROLES[sector]
+        return 0.5 * (role_u - role_v)
+    s = state & 0x07
+    return float((s & 1) - ((s >> 1) & 1))
+
+
 def flux_voltage_vector(state):
     """Return a unit-magnitude alpha-beta active-vector direction.
 
@@ -1205,10 +1231,20 @@ def flux_voltage_vector(state):
     vector of an active two-level bridge state has magnitude 2/3; multiplying
     by 3/2 removes the unknown DC-link magnitude and leaves only direction.
     Both zero states return (0, 0).
+
+    方波 120° 浮空编码（bit3 置位）按浮空相端电压为母线中点计算：
+    导通相 ±0.5、浮空相 0，六步有源矢量模长 √3/2，续流码返回 (0, 0)。
     """
-    va = 0.5 if (state & 0x01) else -0.5
-    vb = 0.5 if (state & 0x02) else -0.5
-    vc = 0.5 if (state & 0x04) else -0.5
+    if state & SQUARE120_STATE_FLAG:
+        sector = SQUARE120_SECTOR_BY_CODE[state & 0x07]
+        if sector >= 6:
+            return 0.0, 0.0
+        role_u, role_v, role_w = SQUARE120_ROLES[sector]
+        va, vb, vc = 0.5 * role_u, 0.5 * role_v, 0.5 * role_w
+    else:
+        va = 0.5 if (state & 0x01) else -0.5
+        vb = 0.5 if (state & 0x02) else -0.5
+        vc = 0.5 if (state & 0x04) else -0.5
     v_alpha = (2.0 / 3.0) * (va - 0.5 * vb - 0.5 * vc)
     v_beta = (vb - vc) / math.sqrt(3.0)
     return 1.5 * v_alpha, 1.5 * v_beta
@@ -1560,7 +1596,7 @@ class FluxTrajectoryWindow(tk.Toplevel):
         for index in range(count):
             packed = payload[index * 2] | (payload[index * 2 + 1] << 8)
             delta_ticks = (packed >> 5) & 0x07FF
-            state = packed & 0x07
+            state = packed & 0x0F
             # 用 CAPTURE,STREAM,START 上报的固件时基（core_clock_hz, event_tick_cycles）
             # 将 EVENT 拍换算为微秒。
             seconds = delta_ticks * self._event_tick_cycles / self._core_clock_hz
