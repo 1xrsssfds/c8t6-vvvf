@@ -23,6 +23,7 @@ venv/
 .kotlin/
 local.properties
 *.apk
+!AndroidApp/app-debug.apk
 *.ap_
 .cxx/
 
