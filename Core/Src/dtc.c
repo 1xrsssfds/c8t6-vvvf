@@ -380,7 +380,7 @@ void dsc_core_prepare(DscCoreCfg *cfg, const DscCoreParams *p)
     }
 
     /* 40 ms 开关频率窗口上下限（6*f 的 Q16）。band_hz 为 0.1 Hz 单位，
-       窗口全范围取目标的 ±20%（宽）/ ±8%（紧），不再保留配方窗口守卫。 */
+       窗口全范围取目标的 ±20%（宽）/ ±8%（紧）。 */
     if (p->model == DSC_CORE_MODEL_WIDE) {
         uint32_t fhi_q16 = (uint32_t)(((uint64_t)p->band_hz * DSC_BAND_WIDE_UP + 5U) / 10U);
         uint32_t flo_q16 = (uint32_t)(((uint64_t)p->band_hz * DSC_BAND_WIDE_DN + 5U) / 10U);
@@ -388,7 +388,7 @@ void dsc_core_prepare(DscCoreCfg *cfg, const DscCoreParams *p)
         cfg->thr_lo6_q16 = 6U * flo_q16;
 
         /* H = pi * max(30, baseFreq) * psi / (4 * fPeakZero)，baseFreq 为内部
-           常量 DSC_H_BASE_FREQ_X10（68.0 Hz，HTML 默认值），不对外暴露。 */
+           常量 DSC_H_BASE_FREQ_X10（68.0 Hz），不对外暴露。 */
         uint32_t base_hz_q16 = (DSC_H_BASE_FREQ_X10 * 65536U + 5U) / 10U;
         int32_t band_eff = (int32_t)p->band_hz - (int32_t)(base_sw_order * 300U);
         if (band_eff < 600) band_eff = 600;
@@ -717,7 +717,7 @@ void DTC_GetDefaultConfig(DTCConfig_t *out)
     if (out != NULL) *out = defaults;
 }
 
-/* 仅固化 HTML 之外的运行门限，不向上位机暴露可调项。 */
+/* 内部固化的运行门限，不向上位机暴露可调项。 */
 #define DTC_MUTE_FREQ_X10       5U     /* 静音频率 0.5 Hz */
 #define DTC_MUTE_MOD_Q16        1311U  /* 静音调制比 0.020，Q16 */
 #define DTC_SOFTSTART_MS        5U     /* 软启动 5 ms */
