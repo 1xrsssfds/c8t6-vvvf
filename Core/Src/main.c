@@ -1180,10 +1180,9 @@ static bool UART_AppendHfiSettings(char *line, size_t cap, size_t *position,
         harmonic_proportional ? 1U : 0U, amplitude_proportional ? 1U : 0U);
 }
 
-/* DTCFG 块列定义：model, edges, band_hz(0.1 Hz), jitter_x1000，
-   与 HTML 暴露的 DSC 可调量一一对应；目标开关频率范围 0.1..5000.0 Hz
-   （5000.0 Hz 为 20 kHz 控制拍下的物理可达成上限）。指令调制比 m 一律
-   取自本段调制比块，DTC 段恒携带调制比块。 */
+/* DTCFG 块列定义：model, edges, band_hz(0.1 Hz), jitter_x1000；
+   目标开关频率范围 0.1..5000.0 Hz（5000.0 Hz 为 20 kHz 控制拍下的
+   物理可达成上限）。指令调制比 m 取自本段调制比块，DTC 段恒携带调制比块。 */
 #define UART_DTCFG_COLUMNS 4U
 
 static bool UART_ParseDtcConfig(char *fields[], size_t count, size_t *position,
