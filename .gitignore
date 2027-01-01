@@ -47,3 +47,7 @@ poly_switchangle/from_swangle/
 # 保留工程配置
 !.settings/
 !.vscode/
+
+# 本地分析报告（一致性核对等），不入库
+theory/*核对报告*.md
+theory/*分析报告*.md
