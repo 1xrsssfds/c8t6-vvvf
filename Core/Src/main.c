@@ -1180,9 +1180,11 @@ static bool UART_AppendHfiSettings(char *line, size_t cap, size_t *position,
         harmonic_proportional ? 1U : 0U, amplitude_proportional ? 1U : 0U);
 }
 
-/* DTCFG 块列定义：model, edges, band_hz(0.1 Hz), classic_mod, jitter_x1000，
-   与 HTML 暴露的 5 项 DSC 参数一一对应；目标开关频率范围 0.1..5000 Hz。 */
-#define UART_DTCFG_COLUMNS 5U
+/* DTCFG 块列定义：model, edges, band_hz(0.1 Hz), jitter_x1000，
+   与 HTML 暴露的 DSC 可调量一一对应；目标开关频率范围 0.1..5000.0 Hz
+   （5000.0 Hz 为 20 kHz 控制拍下的物理可达成上限）。指令调制比 m 一律
+   取自本段调制比块，DTC 段恒携带调制比块。 */
+#define UART_DTCFG_COLUMNS 4U
 
 static bool UART_ParseDtcConfig(char *fields[], size_t count, size_t *position,
                                   DTCConfig_t *config)
@@ -1199,24 +1201,14 @@ static bool UART_ParseDtcConfig(char *fields[], size_t count, size_t *position,
         !UART_ParseLong(fields[*position + 1U], 6L, 18L, &v[1]) ||
         !UART_ParseLong(fields[*position + 2U], (long)DTC_BAND_HZ_X10_MIN,
                         (long)DTC_BAND_HZ_X10_MAX, &v[2]) ||
-        !UART_ParseLong(fields[*position + 3U], 0L, 850L, &v[3]) ||
-        !UART_ParseLong(fields[*position + 4U], 0L, 1600L, &v[4])) {
+        !UART_ParseLong(fields[*position + 3U], 0L, 1600L, &v[3])) {
         return false;
     }
     if (v[1] != 6L && v[1] != 18L) return false;
-    if (v[3] > 1L) {
-        /* 旧版第 4 列是满调制基频×10（48.0..85.0 Hz），第 3 列是整数 Hz：
-           按 V/f 自动映射（classic_mod=0），频率换算到 0.1 Hz 标度。 */
-        if (v[3] < 480L || v[3] > 850L) return false;
-        if (v[2] < 250L || v[2] > 750L) return false;
-        v[2] *= 10L;
-        v[3] = 0L;
-    }
     config->model = (uint8_t)v[0];
     config->edges = (uint8_t)v[1];
     config->band_hz = (uint16_t)v[2];
-    config->classic_mod = (uint8_t)v[3];
-    config->jitter_x1000 = (uint16_t)v[4];
+    config->jitter_x1000 = (uint16_t)v[3];
     *position += UART_DTCFG_COLUMNS;
     return true;
 }
@@ -1378,8 +1370,7 @@ static bool UART_ParseSegment(char *fields[], size_t count,
     } else if(strcmp(mode,"DTC")==0) {
         parameter->mode=MOD_DTC;
         if(!UART_ParseDtcConfig(fields,count,&pos,&parameter->dtc)) return false;
-        /* 经典调制比模式使用本段调制比块（与其它模式同格式）；V/f 自动模式
-           的短行省略该块时保持缺省零值，由固件按 68 Hz 基频计算调制比。 */
+        /* DTC 段的指令调制比 m 恒由本段调制比块给出（与其它模式同格式）。 */
         if (pos < count && UART_IsRatioModeToken(fields[pos])) {
             if (!UART_ParseRatio(fields, count, &pos, parameter)) return false;
         }
@@ -1674,10 +1665,9 @@ static bool UART_AppendDtcConfig(char *line, size_t cap, size_t *position,
 {
     if (line == NULL || position == NULL || config == NULL) return false;
     return UART_AppendFormat(line, cap, position,
-        ",DTCFG,%u,%u,%u,%u,%u",
+        ",DTCFG,%u,%u,%u,%u",
         (unsigned)config->model, (unsigned)config->edges,
-        (unsigned)config->band_hz, (unsigned)config->classic_mod,
-        (unsigned)config->jitter_x1000);
+        (unsigned)config->band_hz, (unsigned)config->jitter_x1000);
 }
 
 static bool UART_FormatNamedSegment(const char *tag,uint16_t index,const ModifiyParameter_t *p,char *line,size_t cap)
@@ -1698,11 +1688,9 @@ static bool UART_FormatNamedSegment(const char *tag,uint16_t index,const Modifiy
     } else if(p->mode==MOD_Switchangle) {
         if(!UART_AppendFormat(line,cap,&pos,",%s,",UART_SwitchAngleBankName(p->switchangle_bank)) || !UART_AppendRatio(line,cap,&pos,p)) return false;
     } else if(p->mode==MOD_DTC) {
-        if(!UART_AppendDtcConfig(line,cap,&pos,&p->dtc)) return false;
-        /* 经典调制比模式的行在 DTCFG 后附加本段调制比块，与解析端对称；
-           V/f 自动模式沿用不带调制比块的短行。 */
-        if(p->dtc.classic_mod!=0U &&
-           (!UART_AppendFormat(line,cap,&pos,",") || !UART_AppendRatio(line,cap,&pos,p))) return false;
+        /* DTC 段的指令调制比 m 恒由本段调制比块给出，DTCFG 后必带调制比块。 */
+        if(!UART_AppendDtcConfig(line,cap,&pos,&p->dtc) ||
+           !UART_AppendFormat(line,cap,&pos,",") || !UART_AppendRatio(line,cap,&pos,p)) return false;
     } else if(p->mode==MOD_CASCADE) {
         if(!UART_AppendFormat(line,cap,&pos,",") || !UART_AppendRatio(line,cap,&pos,p)) return false;
     } else if(p->mode==MOD_SQUARE) {

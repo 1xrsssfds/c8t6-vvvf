@@ -30,7 +30,7 @@ try:
         is_cp_bank_id, is_ep_bank_id, is_ep_bank_name,
         is_pending_display, strip_pending_tag, is_removed_dynamic_table,
         DTC_MODEL_LABELS, DTC_EDGES_CHOICES, DTC_BAND_HZ_X10_RANGE,
-        DTC_CLASSIC_MOD_LABELS, DTC_CLASSIC_MOD_CHOICES, DTC_JITTER_RANGE,
+        DTC_JITTER_RANGE,
         FREQ_MAX_X10, CARRIER_MAX_X10, RANDOM_AMPLITUDE_MAX_X10,
         INTERVAL_SCALE, RANDOM_INTERVAL_MIN_US, RANDOM_INTERVAL_MAX_US,
     )
@@ -58,7 +58,7 @@ except ImportError:
         is_cp_bank_id, is_ep_bank_id, is_ep_bank_name,
         is_pending_display, strip_pending_tag, is_removed_dynamic_table,
         DTC_MODEL_LABELS, DTC_EDGES_CHOICES, DTC_BAND_HZ_X10_RANGE,
-        DTC_CLASSIC_MOD_LABELS, DTC_CLASSIC_MOD_CHOICES, DTC_JITTER_RANGE,
+        DTC_JITTER_RANGE,
         FREQ_MAX_X10, CARRIER_MAX_X10, RANDOM_AMPLITUDE_MAX_X10,
         INTERVAL_SCALE, RANDOM_INTERVAL_MIN_US, RANDOM_INTERVAL_MAX_US,
     )
@@ -95,19 +95,19 @@ HFI_MAX_AMPLITUDE = 2.0
 
 import dtc_geometry  # 上位机侧 DSC 磁链边界轨迹（18 态 / 6 态）
 
-# DTC 参数（DSC 核心，5 列 DTCFG）：滞环模型、磁链状态数、目标开关频率、
-# 调制比模式（V/f 自动 / 经典调制比）、滞环抖动强度；原 V/f 满调制基频选项
-# 替换为经典调制比模式选项，V/f 自动模式基频固定为 68 Hz。
+# DTC 参数（DSC 核心，4 列 DTCFG）：滞环模型、磁链状态数、目标开关频率、
+# 滞环抖动强度；调制比一律使用本段「调制比模式/调制比参数」控件的曲线输出，
+# 原 V/f 满调制基频与调制比模式选项已移除（宽滞环 H 公式基准频率固化为固件
+# 内部常量 68 Hz，不再对外暴露）。
 # 数值字段不携带默认值：只有从固件 DTCFG 回读或用户手工填满全部数值后才整块
 # 下发；固件行里没有 DTCFG 时保持空值、下发时不附加该块，本机不编造参数写回设备。
 DTC_DEFAULTS = {
     "dtc_model": DTC_MODEL_LABELS[0],
     "dtc_edges": str(DTC_EDGES_CHOICES[0]),
     "dtc_band_hz": "",
-    "dtc_classic_mod": DTC_CLASSIC_MOD_LABELS[0],
     "dtc_jitter": "",
 }
-# 下发时必须全部非空的数值字段（DTCFG 为定长 5 列）。
+# 下发时必须全部非空的数值字段（DTCFG 为定长 4 列）。
 DTC_NUMERIC_FIELDS = (
     "dtc_band_hz", "dtc_jitter",
 )
@@ -124,12 +124,12 @@ DTC_EDGE_CHOICES = tuple(str(edges) for edges in DTC_EDGES_CHOICES)
 
 
 def _dtc_protocol_fields(values):
-    """Serialize DTC-only controls as the fixed 5-column DTCFG block."""
+    """Serialize DTC-only controls as the fixed 4-column DTCFG block."""
     def _raw(key):
         v = values[key]
         return str(v.get() if hasattr(v, "get") else v).strip()
 
-    # DTCFG 是定长 5 列：任一数值列没从固件读到或没填，就整块省略，由固件
+    # DTCFG 是定长 4 列：任一数值列没从固件读到或没填，就整块省略，由固件
     # 按现有配置保留自身参数，本机不用默认值补齐。
     if any(not _raw(key) for key in DTC_NUMERIC_FIELDS):
         return []
@@ -149,10 +149,6 @@ def _dtc_protocol_fields(values):
     # 界面输入 Hz，线协议按 0.1 Hz 标度下发：0.1～5000 Hz -> 1～50000。
     band_x10 = fixed_point(
         "dtc_band_hz", "DTC 目标开关频率", 10, *DTC_BAND_HZ_X10_RANGE)
-    classic_text = _raw("dtc_classic_mod")
-    if classic_text not in DTC_CLASSIC_MOD_LABELS:
-        raise ValueError("DTC 调制比模式无效")
-    classic = DTC_CLASSIC_MOD_LABELS.index(classic_text)
     jitter_x1000 = fixed_point(
         "dtc_jitter", "DTC 抖动强度", 1000,
         int(round(DTC_JITTER_RANGE[0] * 1000)),
@@ -162,18 +158,39 @@ def _dtc_protocol_fields(values):
         str(DTC_MODEL_LABELS.index(model_text)),
         str(edges_text),
         str(band_x10),
-        str(classic),
         str(jitter_x1000),
     ]
 
 
 def _load_dtc_protocol_fields(fields, start, values):
-    """Load the fixed 5-column DTCFG block; rows without it leave DTC unread."""
+    """Load the DTCFG block; rows without it leave DTC unread.
+
+    新协议为 4 列数值（model, edges, band_x10, jitter_x1000），其后必附本段
+    调制比块；兼容旧协议 5 列（第 5 列为调制比模式列，band 为 0.1 Hz 标度；
+    更早的满调制基频变体 band 为整数 Hz、第 4 列为基频×10），旧格式按
+    V/f 自动等效解析。
+    """
     if start >= len(fields) or fields[start] != "DTCFG":
         return start
-    if len(fields) - start < 6:
+    if len(fields) - start < 5:
         raise ValueError("DTC 参数字段不完整")
-    t = fields[start + 1:start + 6]
+    # 协议代际判定：新格式 DTCFG 后只有 4 个数值列（索引 start+1 ..
+    # start+4），第 5 个令牌（索引 start+5）必为调制比块首列 FIXED/AUTO；
+    # 旧格式有 5 个数值列，start+4 是调制比模式列（0/1 或旧版满调制基频
+    # ×10）、start+5 是抖动列（数字）。start+5 为数字即判为旧格式；旧版
+    # band 为整数 Hz 的更早格式在下方按满调制基频列换算。
+    legacy = False
+    if len(fields) - start >= 6 and fields[start + 5].lstrip("+-").isdigit():
+        band = int(fields[start + 3])
+        classic = int(fields[start + 4])
+        legacy = True
+        if classic not in (0, 1) and not (480 <= classic <= 850
+                                          and 250 <= band <= 750):
+            # 第 4 列既不像 classic 也不像旧版基频：不是旧格式行，
+            # 交回新格式校验（越界时会在下方抛错）。
+            legacy = False
+    count = 5 if legacy else 4
+    t = fields[start + 1:start + 1 + count]
     try:
         ints = [int(x) for x in t]
     except ValueError as exc:
@@ -181,26 +198,23 @@ def _load_dtc_protocol_fields(fields, start, values):
     if ints[0] not in (0, 1) or ints[1] not in DTC_EDGES_CHOICES:
         raise ValueError("DTC 枚举字段无效")
     band_x10 = ints[2]
-    classic = ints[3]
-    if classic > 1:
+    jitter = ints[count - 1]
+    if legacy and ints[3] > 1:
         # 旧版固件行：第 4 列为满调制基频×10（48.0～85.0 Hz），第 3 列为
         # 整数 Hz；按 V/f 自动（等效于固定 68 Hz 基频）兼容，频率换算到
         # 0.1 Hz 标度。
-        if not (480 <= classic <= 850 and 250 <= band_x10 <= 750):
+        if not (480 <= ints[3] <= 850 and 250 <= band_x10 <= 750):
             raise ValueError("DTC 参数超出范围")
         band_x10 *= 10
-        classic = 0
     if not (DTC_BAND_HZ_X10_RANGE[0] <= band_x10 <= DTC_BAND_HZ_X10_RANGE[1]
-            and classic in DTC_CLASSIC_MOD_CHOICES
-            and int(round(DTC_JITTER_RANGE[0] * 1000)) <= ints[4]
+            and int(round(DTC_JITTER_RANGE[0] * 1000)) <= jitter
             <= int(round(DTC_JITTER_RANGE[1] * 1000))):
         raise ValueError("DTC 参数超出范围")
     values["dtc_model"].set(DTC_MODEL_LABELS[ints[0]])
     values["dtc_edges"].set(str(ints[1]))
     values["dtc_band_hz"].set(f"{band_x10 / 10:g}")
-    values["dtc_classic_mod"].set(DTC_CLASSIC_MOD_LABELS[classic])
-    values["dtc_jitter"].set(f"{ints[4] / 1000:g}")
-    return start + 6
+    values["dtc_jitter"].set(f"{jitter / 1000:g}")
+    return start + 1 + count
 # 有符号 32 位协议字段，每调制单位 1e6 计数。
 RATIO_WIRE_MAX_SCALED = 2_147_483_000
 RATIO_WIRE_MAX = RATIO_WIRE_MAX_SCALED / RATIO_SCALE
@@ -709,7 +723,7 @@ class SegmentEditor(ttk.Frame):
         # DTC 预览只在 DTC 面板真正存在时绘制；批量回填会连续写多个变量，
         # 合并到一次空闲回调，避免每个 trace 都同步重画整张轨迹。
         for var in (self.dtc_model, self.dtc_edges, self.dtc_band_hz,
-                    self.dtc_classic_mod, self.dtc_jitter,
+                    self.dtc_jitter,
                     self.freq_start, self.freq_end):
             var.trace_add("write", lambda *_: self._schedule_dtc_preview())
         common = ttk.LabelFrame(self, text="频段", padding=4)
@@ -898,11 +912,10 @@ class SegmentEditor(ttk.Frame):
         edges, note = self._dtc_edges_for_preview()
         model = str(self.dtc_model.get() or "").strip() or DTC_MODEL_LABELS[0]
         band = str(self.dtc_band_hz.get()).strip() or "—"
-        classic = str(self.dtc_classic_mod.get()).strip() or DTC_CLASSIC_MOD_LABELS[0]
         jitter = str(self.dtc_jitter.get()).strip() or "—"
         self.dtc_geometry_hint.set(
             f"DSC 核心：{model}，{note}（K = {dtc_geometry.DSC_K}）。"
-            f"目标开关频率 {band} Hz，调制比模式 {classic}，抖动强度 {jitter}。"
+            f"目标开关频率 {band} Hz，抖动强度 {jitter}。"
             "固件按这组 DSC 参数在 20 kHz 控制节拍上运行 18 态/6 态磁链状态机，"
             "上位机边界预览与固件 dsc_core_start() 入口分区同构。"
             "运行中修改 DTC 参数后，停止并重新启动 DTC 生效。")
@@ -912,7 +925,7 @@ class SegmentEditor(ttk.Frame):
 
         边界由 dtc_geometry.build_dsc_trajectory() 按固件 dsc_core_start()
         的入口分区公式生成，与固件 18 态/6 态磁链状态机同构；线协议只下发
-        5 列 DTCFG，不下发顶点表。
+        4 列 DTCFG，不下发顶点表。
         """
         if canvas is not None:
             self._dtc_preview_canvas = canvas
@@ -1014,11 +1027,11 @@ class SegmentEditor(ttk.Frame):
         return row + 1
 
     def _add_dtc_fields(self, row):
-        # DTC 参数仅保留 5 项 DSC 核心参数：原 V/f 满调制基频选项替换为
-        # 经典调制比模式选项（V/f 自动模式基频固定 68 Hz）。
+        # DTC 参数保留 4 项 DSC 核心参数；调制比一律由下方「调制比模式/
+        # 调制比参数」控件的曲线输出提供（原 V/f 满调制基频选项已移除）。
         ttk.Label(self.detail, foreground="#1f5fa9", text=(
-            "DSC 核心参数（5 列 DTCFG）：滞环模型、磁链状态数、"
-            "目标开关频率、调制比模式、滞环抖动强度。"),
+            "DSC 核心参数（4 列 DTCFG）：滞环模型、磁链状态数、"
+            "目标开关频率、滞环抖动强度。"),
             wraplength=900).grid(row=row, column=0, columnspan=4, sticky="w", padx=3, pady=2)
         row += 1
         self.add_field(row, 0, "滞环模型", self.dtc_model, "combo",
@@ -1027,14 +1040,11 @@ class SegmentEditor(ttk.Frame):
                        DTC_EDGE_CHOICES, width=16)
         row += 1
         self.add_field(row, 0, "目标开关频率（Hz，0.1～5000，步进 0.1）", self.dtc_band_hz)
-        self.add_field(row, 1, "调制比模式", self.dtc_classic_mod, "combo",
-                       DTC_CLASSIC_MOD_LABELS, 16)
         row += 1
         self.add_field(row, 0, "滞环抖动强度（0～1.6）", self.dtc_jitter)
         row += 1
         ttk.Label(self.detail, text=(
-            "V/f 自动：按 68 Hz 满调制基频把调制比线性映射到几何上限；"
-            "经典调制比：使用本频段下方「调制比模式/调制比参数」计算 DTC 调制比。"
+            "DTC 调制比取自本频段下方「调制比模式/调制比参数」曲线。"
             "18 态为内折十八边形磁链边界，6 态为正六边形；固件按 DSC 状态机直接切换电压矢量，"
             "无载波。参数改变后需停止并重新启动 DTC 生效。"),
             wraplength=900).grid(row=row, column=0, columnspan=4, sticky="w", padx=3, pady=2)
@@ -1177,12 +1187,11 @@ class SegmentEditor(ttk.Frame):
             row += 1
         elif mode == "DTC":
             row = self._add_dtc_fields(row)
-            # 经典调制比模式才显示并下发本段调制比参数块；V/f 自动模式不需要。
-            if str(self.dtc_classic_mod.get()).strip() == DTC_CLASSIC_MOD_LABELS[1]:
-                self.add_field(row, 0, "调制比模式", self.ratio_mode, "combo",
-                               list(RATIO_LABELS.keys()), 20)
-                row += 1
-                row = self._add_ratio_fields(row)
+            # DTC 调制比一律使用本段调制比曲线，恒显示调制比参数块。
+            self.add_field(row, 0, "调制比模式", self.ratio_mode, "combo",
+                           list(RATIO_LABELS.keys()), 20)
+            row += 1
+            row = self._add_ratio_fields(row)
         elif mode == "SQUARE":
             # 两个开关：载波来源（同步倍频 / 独立频率）与"拓扑 + 续流方式"。
             # 后者三档：0/1 是 120° 浮空下的二极管续流与同步整流，2 为
@@ -1483,10 +1492,8 @@ class SegmentEditor(ttk.Frame):
         elif mode == "DTC":
             dtc_fields = _dtc_protocol_fields(self._dtc_values())
             parts += dtc_fields
-            # 经典调制比模式的行在 DTCFG 后附加本段调制比块；V/f 自动模式
-            # 省略该块，固件按固定 68 Hz 基频计算调制比。
-            if (dtc_fields
-                    and str(self.dtc_classic_mod.get()).strip() == DTC_CLASSIC_MOD_LABELS[1]):
+            # DTC 调制比一律取本段调制比曲线：DTCFG 后恒附加调制比块。
+            if dtc_fields:
                 self._append_ratio(parts)
         elif mode == "SQUARE":
             # 续流方式是紧跟模式名的纯数字字段，取值与 VESC pwm_mode 一致。
@@ -1606,9 +1613,9 @@ class SegmentEditor(ttk.Frame):
             pos = self._load_ratio(t, pos)
         elif mode == "DTC":
             pos = _load_dtc_protocol_fields(t, pos, self._dtc_values())
-            # 经典调制比模式的行在 DTCFG 后带调制比块；V/f 自动模式没有该块。
-            if (pos < len(t) and t[pos] in RATIO_FROM_CODE
-                    and str(self.dtc_classic_mod.get()).strip() == DTC_CLASSIC_MOD_LABELS[1]):
+            # 新协议 DTCFG 后恒带调制比块；旧协议行可能没有（V/f 自动等效），
+            # 按调制比块首列令牌（FIXED/AUTO）判定。
+            if pos < len(t) and t[pos] in RATIO_FROM_CODE:
                 pos = self._load_ratio(t, pos)
         elif mode == "SQUARE":
             # 紧跟模式名的是续流方式名（DIODE/SYNC_RECT/THREE_PHASE）。
@@ -2001,7 +2008,7 @@ class StrategyPlotFrame(ttk.Frame):
 # APK 调度 JSON 互操作
 # Android 应用以 {"id","name","accelSchedule":{"bands":[...]},"decelSchedule":{...}} 保存调制调度，
 # 每段以 startHz 锚定，下一段 startHz 即本段终点。以下辅助函数在该结构与
-# SegmentEditor 状态字典之间转换。APK 调度格式不含 DTC 参数，DTC 的 5 列
+# SegmentEditor 状态字典之间转换。APK 调度格式不含 DTC 参数，DTC 的 4 列
 # DTCFG 由 c8t6Ext 扩展对象原样保存。
 import uuid
 
@@ -2078,7 +2085,7 @@ APK_EXT_STATE_FIELDS = (
     "hfi_harmonic_proportional", "hfi_amplitude_proportional",
     "swa_ep_edge_deg",
     "dtc_model", "dtc_edges", "dtc_band_hz",
-    "dtc_classic_mod", "dtc_jitter",
+    "dtc_jitter",
 )
 # APK 原生但无编辑器控件的字段：原样保留源值。
 APK_EXT_PASSTHROUGH_FIELDS = (

@@ -1050,7 +1050,6 @@ class MainActivity : Activity() {
             } else {
                 "当前加速策略 DTC 频段：${dtcFluxTypeLabel(dtc)}（${edges} 顶点），滞环模型 ${dtcModelLabel(dtc.dtcModel)}，" +
                     "目标开关频率 ${"%.1f".format(Locale.US, dtc.dtcBandHz)} Hz，" +
-                    "调制比模式 ${dtcClassicModLabel(dtc.dtcClassicMod)}，" +
                     "抖动 ${"%.2f".format(Locale.US, dtc.dtcJitter)}。"
             }
         }
@@ -1185,12 +1184,12 @@ class MainActivity : Activity() {
         private val hfiAmplitude = edit("HFI 幅度 (0～2)", model.hfiAmplitude.toString(), numericInput())
         private val hfiHarmonic = CheckBox(this@MainActivity).apply { text = "HFI 谐波阶次模式"; isChecked = model.hfiHarmonic }
         private val hfiAmpProp = CheckBox(this@MainActivity).apply { text = "HFI 幅度按比例变化"; isChecked = model.hfiAmplitudeProportional }
-        // DTC（DSC 核心）：仅 HTML 暴露的 5 个参数，与固件 DTCConfig_t / 5 列 DTCFG 一一对应。
+        // DTC（DSC 核心）：4 个 DTCFG 参数，与固件 DTCConfig_t / 4 列 DTCFG 一一对应；
+        // 调制比一律使用本段调制比曲线。
         private val dtcModelSpinner = spinner(DTC_MODEL_LABELS)
         private val dtcEdgesSpinner = spinner(DTC_EDGES_CHOICES.map { dtcEdgesText(it) })
         private val dtcBand = edit("目标开关频率 Hz（0.1～5000.0）",
             model.dtcBandHz.toString(), numericInput())
-        private val dtcClassicModSpinner = spinner(DTC_CLASSIC_MOD_LABELS)
         private val dtcJitter = edit("滞环抖动强度（0～1.6）", model.dtcJitter.toString(), numericInput())
         private val dtcBoundaryPreview = FluxGeometryPreviewView(this@MainActivity)
         private val chmEpEdge = edit("EP 边缘角 EDGE °（0～30，仅 EP 生效）",
@@ -1220,7 +1219,6 @@ class MainActivity : Activity() {
             ratioMode.onItemSelectedListener = rebuildListener
             waveform.onItemSelectedListener = rebuildListener
             chmFamilySpinner.onItemSelectedListener = rebuildListener
-            dtcClassicModSpinner.onItemSelectedListener = rebuildListener
             ratioLimit.addTextChangedListener(object : TextWatcher {
                 override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) = Unit
                 override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) = Unit
@@ -1250,8 +1248,6 @@ class MainActivity : Activity() {
             dtcModelSpinner.setSelection(model.dtcModel.coerceIn(0, DTC_MODEL_LABELS.size - 1))
             if (!dtcEdgesValid(model.dtcEdges)) model.dtcEdges = DTC_EDGES_18
             dtcEdgesSpinner.selectValue(dtcEdgesText(model.dtcEdges))
-            dtcClassicModSpinner.setSelection(
-                model.dtcClassicMod.coerceIn(0, DTC_CLASSIC_MOD_LABELS.size - 1))
             suppressListener = false
             rebuildDynamic()
         }
@@ -1295,7 +1291,7 @@ class MainActivity : Activity() {
                     random, randomRange, randomInterval,
                     hfi, hfiFrequency, hfiAmplitude, hfiHarmonic, hfiAmpProp,
                     dtcModelSpinner, dtcEdgesSpinner, dtcBand,
-                    dtcClassicModSpinner, dtcJitter,
+                    dtcJitter,
                     dtcBoundaryPreview, chmEpEdge, cascadeContainer)
                 dynamicContainer.removeAllViews()
                 when (mode.selectedItem?.toString() ?: "ASYNC") {
@@ -1388,24 +1384,19 @@ class MainActivity : Activity() {
             addSpinnerRow(dynamicContainer, "磁链状态数（18 态/6 态）", dtcEdgesSpinner,
                 dtcEdgesSpinner.selectedItem?.toString() ?: DTC_EDGES_18.toString())
             addInputRow(dynamicContainer, dtcBand)
-            addSpinnerRow(dynamicContainer, "调制比模式", dtcClassicModSpinner,
-                dtcClassicModLabel(model.dtcClassicMod))
             addInputRow(dynamicContainer, dtcJitter)
-            // 经典调制比模式才显示本段调制比参数（固定/自动曲线 + 补偿），与协议行一致。
-            if ((dtcClassicModSpinner.selectedItem?.toString()
-                    ?: DTC_CLASSIC_MOD_LABELS[0]) == DTC_CLASSIC_MOD_LABELS[1]) {
-                dynamicContainer.addView(label(
-                    "经典调制比参数（使用本段调制比作为 DTC 调制比，固件钳位到磁链几何上限）：",
-                    12f, false), matchWrap())
-                addRatioBlock(dynamicContainer)
-            }
+            // DTC 调制比一律使用本段调制比曲线，恒显示调制比参数块。
+            dynamicContainer.addView(label(
+                "调制比参数（使用本段调制比作为 DTC 调制比，固件钳位到磁链几何上限）：",
+                12f, false), matchWrap())
+            addRatioBlock(dynamicContainer)
             dynamicContainer.addView(dtcBoundaryPreview, LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT, dp(220)))
             refreshDtcBoundaryPreview()
             dynamicContainer.addView(label(
-                "DTCFG 固定 5 列：模型/状态数/目标开关频率/调制比模式/抖动强度。"
+                "DTCFG 固定 4 列：模型/状态数/目标开关频率/抖动强度。"
                     + "目标开关频率 0.1～5000.0 Hz（线协议按 0.1 Hz 标度）；"
-                    + "调制比模式 V/f 自动按 68 Hz 满调制基频线性映射到几何上限，经典调制比使用本段调制比参数；"
+                    + "调制比使用本段调制比参数（固定/自动曲线 + 补偿）；"
                     + "抖动强度 0～1.6 叠加频率抖动。"
                     + "18 态为 6 重对称削角十八边形边界，6 态为正六边形边界；运行中修改后需停止并重新启动 DTC 才生效。", 12f, false), matchWrap())
         }
@@ -1456,8 +1447,6 @@ class MainActivity : Activity() {
                 dtcModel = dtcModelSpinner.selectedItemPosition.coerceIn(0, DTC_MODEL_LABELS.size - 1),
                 dtcEdges = dtcEdgesFromText(dtcEdgesSpinner.selectedItem?.toString()),
                 dtcBandHz = dtcBand.number("DTC 目标开关频率"),
-                dtcClassicMod = dtcClassicModSpinner.selectedItemPosition
-                    .coerceIn(0, DTC_CLASSIC_MOD_LABELS.size - 1),
                 dtcJitter = dtcJitter.number("DTC 抖动强度"),
                 chmBankFamily = chmFamilySpinner.selectedItem?.toString() ?: BANK_FAMILY_LOOKUP,
                 chmEpEdgeDeg = chmEpEdge.text.toString().trim().toIntOrNull() ?: 12

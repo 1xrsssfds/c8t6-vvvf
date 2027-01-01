@@ -107,30 +107,29 @@ class StrategyModelsTest {
     }
 
     @Test
-    fun dtcProtocolRoundTripsFiveColumnConfig() {
+    fun dtcProtocolRoundTripsFourColumnConfig() {
         val seg = StrategySegment(mode = "DTC", frequencyStartHz = 0.0, frequencyEndHz = 100.0)
         val line = seg.toProtocolLine("ASEG", 0, emptyList())
         val fields = line.split(',')
         val dtcIndex = fields.indexOf("DTCFG")
         assertTrue(dtcIndex > 0)
         assertEquals(
-            listOf("DTCFG", "0", "18", "5000", "0", "1000"),
-            fields.subList(dtcIndex, dtcIndex + 6)
+            listOf("DTCFG", "0", "18", "5000", "1000"),
+            fields.subList(dtcIndex, dtcIndex + 5)
         )
         val parsed = StrategySegment.parseProtocolLine(line, emptyList())
         assertEquals(0, parsed.dtcModel)
         assertEquals(18, parsed.dtcEdges)
         close(parsed.dtcBandHz, 500.0)
-        assertEquals(0, parsed.dtcClassicMod)
         close(parsed.dtcJitter, 1.0)
         assertEquals(line, parsed.toProtocolLine("ASEG", 0, emptyList()))
 
         val custom = seg.copy(
             dtcModel = DTC_MODEL_TIGHT, dtcEdges = DTC_EDGES_6,
-            dtcBandHz = 750.0, dtcClassicMod = DTC_CLASSIC_MOD_CLASSIC, dtcJitter = 0.25
+            dtcBandHz = 750.0, dtcJitter = 0.25
         )
         val customLine = custom.toProtocolLine("ASEG", 0, emptyList())
-        // 经典调制比模式的行在 DTCFG 后附加调制比块（默认 AUTO 曲线）。
+        // DTC 调制比一律使用本段调制比曲线：DTCFG 后恒附加调制比块（默认 AUTO 曲线）。
         assertTrue(customLine.substringAfter("DTCFG").contains(",AUTO,"))
         assertEquals(customLine, StrategySegment.parseProtocolLine(customLine, emptyList())
             .toProtocolLine("ASEG", 0, emptyList()))
@@ -139,7 +138,6 @@ class StrategyModelsTest {
         val legacy = StrategySegment.parseProtocolLine(
             "ASEG,0,DTC,0,1000,DTCFG,0,18,500,680,1000", emptyList())
         close(legacy.dtcBandHz, 500.0)
-        assertEquals(DTC_CLASSIC_MOD_AUTO, legacy.dtcClassicMod)
     }
 
     @Test
@@ -152,7 +150,6 @@ class StrategyModelsTest {
         assertTrue(fails(base.copy(dtcEdges = 12)))
         assertTrue(fails(base.copy(dtcBandHz = 0.0)))
         assertTrue(fails(base.copy(dtcBandHz = 5000.1)))
-        assertTrue(fails(base.copy(dtcClassicMod = 2)))
         assertTrue(fails(base.copy(dtcJitter = 1.8)))
         // 放宽后的边界值可用：0.1 Hz 与 5000.0 Hz。
         assertTrue(!fails(base.copy(dtcBandHz = 0.1)))

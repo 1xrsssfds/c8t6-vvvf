@@ -502,7 +502,6 @@ static bool Modifiy_IsValidParameter(const ModifiyParameter_t *parameter)
          (parameter->dtc.edges != DTC_EDGES_6 && parameter->dtc.edges != DTC_EDGES_18) ||
          parameter->dtc.band_hz < DTC_BAND_HZ_X10_MIN ||
          parameter->dtc.band_hz > DTC_BAND_HZ_X10_MAX ||
-         parameter->dtc.classic_mod > 1U ||
          parameter->dtc.jitter_x1000 > 1600U)) return false;
     return true;
 }
@@ -610,10 +609,10 @@ bool Modifiy_EncodePackedParameter(const ModifiyParameter_t *source, ModifiyPack
         (source->hfi_amplitude_proportional ? 0x10U : 0U) |
         square_flags);
     packed->dtc_band_hz = source->dtc.band_hz;
-    packed->dtc_classic_mod = source->dtc.classic_mod;
     packed->dtc_jitter_x1000 = source->dtc.jitter_x1000;
     packed->dtc_model = source->dtc.model;
     packed->dtc_edges = source->dtc.edges;
+    packed->dtc_reserved = 0U;
     return true;
 }
 
@@ -667,7 +666,6 @@ static bool Modifiy_DecodePackedParameter(const ModifiyPackedParameter_t *packed
         }
     }
     parameter->dtc.band_hz = packed->dtc_band_hz;
-    parameter->dtc.classic_mod = (packed->dtc_classic_mod != 0U) ? 1U : 0U;
     parameter->dtc.jitter_x1000 = packed->dtc_jitter_x1000;
     parameter->dtc.model = packed->dtc_model;
     parameter->dtc.edges = (packed->dtc_edges == DTC_EDGES_6) ?

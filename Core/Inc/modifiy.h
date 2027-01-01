@@ -198,12 +198,13 @@ typedef struct
     uint8_t control; /* 位 0-2 模式，位 3-6 波形，位 7 比例模式 */
     uint8_t flags;   /* 位 0 自动载波，位 1 随机载波，位 2 HFI 使能，
                         位 3 谐波比例，位 4 幅度比例 */
-    /* DTC/DSC 参数：仅 HTML 的 5 项，紧凑排列，无填充字节。 */
+    /* DTC/DSC 参数：紧凑排列；dtc_reserved 保留原 classic_mod 字节位，
+       维持 68 B 记录尺寸稳定。 */
     uint16_t dtc_band_hz;       /* 目标开关频率 ×0.1 Hz */
-    uint16_t dtc_classic_mod;   /* 1=经典调制比模式 0=V/f 自动 */
     uint16_t dtc_jitter_x1000;
     uint8_t  dtc_model;         /* 0 宽滞环 1 紧滞环 */
     uint8_t  dtc_edges;         /* 6 / 18 磁链状态数 */
+    uint16_t dtc_reserved;      /* 保留，恒为 0 */
 } ModifiyPackedParameter_t;
 
 #if defined(__STDC_VERSION__) && (__STDC_VERSION__ >= 201112L)

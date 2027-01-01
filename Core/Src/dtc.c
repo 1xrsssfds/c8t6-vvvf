@@ -48,10 +48,6 @@
 #define DSC_FX10_COEF        914116801ULL   /* 6*sqrt(3)*65536*2^28/(20000*10) */
 #define DSC_BOUNDARY_MIN_Q28 26844L         /* 1e-4 */
 
-/* HTML TN28 配方内置的宽滞环频率闭环守旧上下限，非上位机可调项。 */
-#define DSC_RECIPE_BAND_MIN_HZ 400U
-#define DSC_RECIPE_BAND_MAX_HZ 800U
-
 /* 三角函数多项式系数（Q30，[-pi/4, pi/4] 泰勒展开） */
 #define DSC_S3_Q30           (-178956971LL)
 #define DSC_S5_Q30           (8947849LL)
@@ -383,24 +379,17 @@ void dsc_core_prepare(DscCoreCfg *cfg, const DscCoreParams *p)
         cfg->step_b_q28[v] = (int32_t)sb;
     }
 
-    /* 40 ms 开关频率窗口上下限（6*f 的 Q16）。band_hz 为 0.1 Hz 单位。 */
+    /* 40 ms 开关频率窗口上下限（6*f 的 Q16）。band_hz 为 0.1 Hz 单位，
+       窗口全范围取目标的 ±20%（宽）/ ±8%（紧），不再保留配方窗口守卫。 */
     if (p->model == DSC_CORE_MODEL_WIDE) {
         uint32_t fhi_q16 = (uint32_t)(((uint64_t)p->band_hz * DSC_BAND_WIDE_UP + 5U) / 10U);
         uint32_t flo_q16 = (uint32_t)(((uint64_t)p->band_hz * DSC_BAND_WIDE_DN + 5U) / 10U);
-        /* TN28 配方（目标 ≤750 Hz）保留 HTML 的 400..800 Hz 窗口守卫；
-           超出原配方范围的目标改用随目标浮动的 ±20% 窗口。 */
-        if (p->band_hz <= 7500U) {
-            uint32_t fhi_alt = (uint32_t)DSC_RECIPE_BAND_MAX_HZ << 16;
-            uint32_t flo_alt = (uint32_t)DSC_RECIPE_BAND_MIN_HZ << 16;
-            if (fhi_alt > fhi_q16) fhi_q16 = fhi_alt;
-            if (flo_alt < flo_q16) flo_q16 = flo_alt;
-        }
         cfg->thr_hi6_q16 = 6U * fhi_q16;
         cfg->thr_lo6_q16 = 6U * flo_q16;
 
-        /* H = pi * max(30, baseFreq) * psi / (4 * fPeakZero)，baseFreq 固定为
-           DTC_VF_BASE_FREQ_X10（68.0 Hz，HTML 默认值）。 */
-        uint32_t base_hz_q16 = (DTC_VF_BASE_FREQ_X10 * 65536U + 5U) / 10U;
+        /* H = pi * max(30, baseFreq) * psi / (4 * fPeakZero)，baseFreq 为内部
+           常量 DSC_H_BASE_FREQ_X10（68.0 Hz，HTML 默认值），不对外暴露。 */
+        uint32_t base_hz_q16 = (DSC_H_BASE_FREQ_X10 * 65536U + 5U) / 10U;
         int32_t band_eff = (int32_t)p->band_hz - (int32_t)(base_sw_order * 300U);
         if (band_eff < 600) band_eff = 600;
         uint32_t fpeak_x10 = 3U * (uint32_t)band_eff;
@@ -732,7 +721,6 @@ void DTC_GetDefaultConfig(DTCConfig_t *out)
 #define DTC_MUTE_FREQ_X10       5U     /* 静音频率 0.5 Hz */
 #define DTC_MUTE_MOD_Q16        1311U  /* 静音调制比 0.020，Q16 */
 #define DTC_SOFTSTART_MS        5U     /* 软启动 5 ms */
-#define DTC_VF_BOOST_Q16        2294U  /* V/f 偏置 0.035 */
 
 /* 运行状态与中断节拍计时。 */
 typedef struct {
@@ -742,7 +730,7 @@ typedef struct {
     DscCoreCfg core_cfg;
     DscCoreState core_state;
     uint32_t modulation_q16;        /* 当前调制比 m，Q16 */
-    int32_t  classic_ratio_scaled;  /* 当前段经典调制比（1e-6 定标） */
+    int32_t  ratio_scaled;          /* 当前段调制比曲线输出（1e-6 定标） */
     uint32_t frequency_x10;         /* 指令基波频率，0.1 Hz */
     volatile uint8_t switch_state;  /* TIM1 上桥逻辑状态 bit0=U bit1=V bit2=W，波形流前台读取 */
     uint8_t  core_is6;              /* 1=6 态，0=18 态 */
@@ -761,29 +749,18 @@ static uint16_t s_dtc_tim3_arr = 1U;
 
 static void dtc_recompute_modulation(void);
 
-/* 指令调制比 m（Q16）：经典调制比模式直接取当前段的经典调制比并钳到
-   当前几何满调制上限 topM；否则按 HTML 的 V/f 线性段升到 topM。 */
-static uint32_t dtc_commanded_modulation_q16(uint32_t frequency_x10)
+/* 指令调制比 m（Q16）：取当前段调制比曲线的输出（1e-6 定标）换算为 Q16，
+   并钳到当前几何满调制上限 topM；无调制比（≤0）时输出 0。 */
+static uint32_t dtc_commanded_modulation_q16(void)
 {
     uint32_t top = s_dtc.core_is6 ? DSC_MMAX6_Q16 : DSC_MMAX18_Q16;
-    if (s_dtc.config.classic_mod != 0U) {
-        int64_t scaled = (int64_t)s_dtc.classic_ratio_scaled;
-        int64_t mq16;
-        if (scaled <= 0) return 0U;
-        mq16 = (scaled * 65536LL + 500000LL) / 1000000LL;
-        if (mq16 > (int64_t)top) mq16 = (int64_t)top;
-        return (uint32_t)mq16;
-    }
-    uint32_t boost = (DTC_VF_BOOST_Q16 > top) ? top : DTC_VF_BOOST_Q16;
-    uint32_t denom = (uint32_t)DTC_VF_BASE_FREQ_X10;
-    uint32_t span = top - boost;
-    uint32_t mq16;
+    int64_t scaled = (int64_t)s_dtc.ratio_scaled;
+    int64_t mq16;
 
-    if (denom < 200U) denom = 200U;
-    mq16 = boost + (uint32_t)(((uint64_t)span * (uint32_t)frequency_x10 +
-                               denom / 2U) / denom);
-    if (mq16 > top) mq16 = top;
-    return mq16;
+    if (scaled <= 0) return 0U;
+    mq16 = (scaled * 65536LL + 500000LL) / 1000000LL;
+    if (mq16 > (int64_t)top) mq16 = (int64_t)top;
+    return (uint32_t)mq16;
 }
 
 static uint8_t dtc_resolve_is6(const DTCConfig_t *config)
@@ -814,7 +791,7 @@ static void dtc_build_core_cfg(DscCoreCfg *out, uint32_t mq16)
 /* 计算并原子替换运行中的调制比与核心参数；不重置磁链状态。 */
 static void dtc_recompute_modulation(void)
 {
-    uint32_t mq16 = dtc_commanded_modulation_q16(s_dtc.frequency_x10);
+    uint32_t mq16 = dtc_commanded_modulation_q16();
     DscCoreCfg next_cfg;
 
     dtc_build_core_cfg(&next_cfg, mq16);
@@ -992,7 +969,7 @@ void DTC_Init(void)
     s_dtc.running = false;
     s_dtc.frequency_x10 = 0U;
     s_dtc.modulation_q16 = 65536U;
-    s_dtc.classic_ratio_scaled = 0;
+    s_dtc.ratio_scaled = 0;
     s_dtc.phase_reverse = false;
     s_dtc.phase_q32 = 0U;
     s_dtc.phase_step_q32 = 0U;
@@ -1018,7 +995,6 @@ void DTC_SetCommand(uint32_t frequency_x10, bool phase_reverse,
     else DTC_GetDefaultConfig(&next_config);
     if (next_config.model > DTC_MODEL_TIGHT) next_config.model = DTC_MODEL_WIDE;
     if (next_config.edges != DTC_EDGES_6) next_config.edges = DTC_EDGES_18;
-    if (next_config.classic_mod > 1U) next_config.classic_mod = 0U;
     if (next_config.band_hz < DTC_BAND_HZ_X10_MIN) next_config.band_hz = DTC_BAND_HZ_X10_MIN;
     if (next_config.band_hz > DTC_BAND_HZ_X10_MAX) next_config.band_hz = DTC_BAND_HZ_X10_MAX;
     next_is6 = dtc_resolve_is6(&next_config);
@@ -1040,7 +1016,7 @@ void DTC_SetCommand(uint32_t frequency_x10, bool phase_reverse,
     s_dtc.phase_step_q32 = new_phase_step_q32;
     s_dtc.core_is6 = next_is6;
     s_dtc.core_model = next_model;
-    s_dtc.classic_ratio_scaled = modulation_ratio_scaled;
+    s_dtc.ratio_scaled = modulation_ratio_scaled;
     __set_PRIMASK(pm);
 
     dtc_recompute_modulation();

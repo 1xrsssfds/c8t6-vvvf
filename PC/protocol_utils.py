@@ -604,15 +604,13 @@ def set_csv_bank_catalog(csv_names, flash_names) -> None:
     set_flash_table_catalog(flash_names if flash_names is not None else csv_names)
 
 
-# DTC 参数（DSC 核心）：仅 HTML 暴露的 5 项。目标开关频率 0.1～5000 Hz
+# DTC 参数（DSC 核心）：4 项 DTCFG 列。目标开关频率 0.1～5000 Hz
 # （线协议按 0.1 Hz 标度，上限受 20 kHz 控制拍与 100 µs 最小驻留约束，约为
-# 5 kHz 开关周期极限）；原 V/f 满调制基频选项替换为经典调制比模式选项。
+# 5 kHz 开关周期极限）；调制比一律取本段调制比曲线（FIXED/AUTO 调制比块）。
 DTC_MODEL_LABELS = ["宽滞环", "紧滞环"]
 DTC_EDGES_CHOICES = (18, 6)
 DTC_BAND_HZ_RANGE = (0.1, 5000.0)
 DTC_BAND_HZ_X10_RANGE = (1, 50000)
-DTC_CLASSIC_MOD_LABELS = ["V/f 自动", "经典调制比"]
-DTC_CLASSIC_MOD_CHOICES = (0, 1)
 DTC_JITTER_RANGE = (0.0, 1.6)
 
 

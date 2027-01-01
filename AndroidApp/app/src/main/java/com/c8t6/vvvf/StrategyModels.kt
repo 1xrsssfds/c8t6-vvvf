@@ -101,16 +101,8 @@ const val DTC_BAND_HZ_MIN = 0.1
 const val DTC_BAND_HZ_MAX = 5000.0
 const val DTC_BAND_HZ_X10_MIN = 1
 const val DTC_BAND_HZ_X10_MAX = 50000
-/** DTC 调制比模式：0=V/f 自动（固定 68 Hz 基频），1=经典调制比（用本段调制比参数）。 */
-const val DTC_CLASSIC_MOD_AUTO = 0
-const val DTC_CLASSIC_MOD_CLASSIC = 1
-val DTC_CLASSIC_MOD_LABELS = listOf("V/f 自动", "经典调制比")
 const val DTC_JITTER_MIN = 0.0
 const val DTC_JITTER_MAX = 1.6
-
-/** 调制比模式索引转界面标签；未知值退回 V/f 自动。 */
-fun dtcClassicModLabel(mode: Int): String =
-    DTC_CLASSIC_MOD_LABELS.getOrNull(mode) ?: DTC_CLASSIC_MOD_LABELS[0]
 
 /** 滞环模型索引转界面标签；未知值退回宽滞环。 */
 fun dtcModelLabel(model: Int): String = DTC_MODEL_LABELS.getOrNull(model) ?: DTC_MODEL_LABELS[0]
@@ -277,11 +269,11 @@ data class StrategySegment(
     var bankId: Int = 65535,
     val cascadeTiers: MutableList<CascadeTier> = mutableListOf(),
 
-    // DSC 核心的 5 个 DTCFG 参数（与 HTML / 固件 DTCConfig_t 一一对应）。
+    // DSC 核心的 4 个 DTCFG 参数（与固件 DTCConfig_t 一一对应）；调制比
+    // 一律取本段调制比曲线（FIXED/AUTO 调制比块）。
     var dtcModel: Int = DTC_MODEL_WIDE,
     var dtcEdges: Int = DTC_EDGES_18,
     var dtcBandHz: Double = 500.0,
-    var dtcClassicMod: Int = DTC_CLASSIC_MOD_AUTO,
     var dtcJitter: Double = 1.0,
 
     var chmBankFamily: String = BANK_FAMILY_LOOKUP,
@@ -396,8 +388,8 @@ data class StrategySegment(
             }
             "DTC" -> {
                 fields += dtcFields()
-                // 经典调制比模式附加本段调制比块；V/f 自动模式省略，固件按固定 68 Hz 基频计算。
-                if (dtcClassicMod == DTC_CLASSIC_MOD_CLASSIC) fields += ratioFields()
+                // DTC 调制比一律取本段调制比曲线：DTCFG 后恒附加调制比块。
+                fields += ratioFields()
             }
             "CASCADE" -> {
                 fields += ratioFields()
@@ -428,16 +420,13 @@ data class StrategySegment(
         return fields.joinToString(",")
     }
 
-    /** 序列化为线协议定长 5 列 DTCFG 块；范围与 HTML / PC / 固件一致。 */
+    /** 序列化为线协议定长 4 列 DTCFG 块；范围与 PC / 固件一致。 */
     private fun dtcFields(): List<String> {
         require(dtcModel == DTC_MODEL_WIDE || dtcModel == DTC_MODEL_TIGHT) { "DTC 滞环模型无效" }
         require(dtcEdgesValid(dtcEdges)) { "DTC 磁链状态数只支持 18/6" }
         val bandX10 = scale(dtcBandHz, 10, "DTC 目标开关频率")
         require(bandX10 in DTC_BAND_HZ_X10_MIN..DTC_BAND_HZ_X10_MAX) {
             "DTC 目标开关频率超出允许范围（$DTC_BAND_HZ_MIN～$DTC_BAND_HZ_MAX Hz）"
-        }
-        require(dtcClassicMod == DTC_CLASSIC_MOD_AUTO || dtcClassicMod == DTC_CLASSIC_MOD_CLASSIC) {
-            "DTC 调制比模式无效"
         }
         val jitterX1000 = scale(dtcJitter, 1000, "DTC 抖动强度")
         require(jitterX1000 in (DTC_JITTER_MIN * 1000).toInt()..(DTC_JITTER_MAX * 1000).toInt()) {
@@ -448,37 +437,44 @@ data class StrategySegment(
             dtcModel.toString(),
             dtcEdges.toString(),
             bandX10.toString(),
-            dtcClassicMod.toString(),
             jitterX1000.toString()
         )
     }
 
-    /** 解析定长 5 列 DTCFG 块，返回下一个待解析字段下标；无 DTCFG 时原样返回。 */
+    /**
+     * 解析 DTCFG 块，返回下一个待解析字段下标；无 DTCFG 时原样返回。
+     * 新协议为 4 列数值（model, edges, band_x10, jitter_x1000），其后必附
+     * 调制比块；兼容旧协议 5 列（第 5 列为调制比模式列，band 为 0.1 Hz
+     * 标度；更早的满调制基频变体 band 为整数 Hz、第 4 列为基频×10），
+     * 旧格式按 V/f 自动等效解析（调制比模式不再回读）。
+     */
     private fun parseDtcFields(t: List<String>, position: Int): Int {
         if (position >= t.size || t[position] != "DTCFG") return position
-        require(t.size - position >= 6) { "DTC 参数字段不完整" }
-        val v = t.subList(position + 1, position + 6).map { it.toInt() }
+        require(t.size - position >= 5) { "DTC 参数字段不完整" }
+        // 第 5 个数值列（索引 position+5）：新协议该位置是调制比块首列
+        // FIXED/AUTO（非数字）；旧协议该位置是抖动列（数字）。
+        val legacy = t.size - position >= 6 &&
+            t[position + 5].all { it.isDigit() || it == '-' || it == '+' }
+        val count = if (legacy) 5 else 4
+        val v = t.subList(position + 1, position + 1 + count).map { it.toInt() }
         require((v[0] == DTC_MODEL_WIDE || v[0] == DTC_MODEL_TIGHT) &&
             dtcEdgesValid(v[1])) { "DTC 枚举字段无效" }
         var bandX10 = v[2]
-        var classic = v[3]
-        if (classic > 1) {
+        if (legacy && v[3] > 1) {
             // 旧版固件行：第 4 列为满调制基频×10（48.0～85.0 Hz），第 3 列为整数 Hz；
             // 按 V/f 自动兼容，频率换算到 0.1 Hz 标度。
-            require(classic in 480..850 && bandX10 in 250..750) { "DTC 参数超出范围" }
+            require(v[3] in 480..850 && bandX10 in 250..750) { "DTC 参数超出范围" }
             bandX10 *= 10
-            classic = DTC_CLASSIC_MOD_AUTO
         }
         require(bandX10 in DTC_BAND_HZ_X10_MIN..DTC_BAND_HZ_X10_MAX &&
-            v[4] in (DTC_JITTER_MIN * 1000).toInt()..(DTC_JITTER_MAX * 1000).toInt()) {
+            v[count - 1] in (DTC_JITTER_MIN * 1000).toInt()..(DTC_JITTER_MAX * 1000).toInt()) {
             "DTC 参数超出范围"
         }
         dtcModel = v[0]
         dtcEdges = v[1]
         dtcBandHz = bandX10 / 10.0
-        dtcClassicMod = classic
-        dtcJitter = v[4] / 1000.0
-        return position + 6
+        dtcJitter = v[count - 1] / 1000.0
+        return position + 1 + count
     }
 
     private fun ratioFields(): List<String> {
@@ -609,9 +605,9 @@ data class StrategySegment(
                 }
                 "DTC" -> {
                     p = segment.parseDtcFields(t, p)
-                    // 经典调制比模式的行在 DTCFG 后带调制比块；V/f 自动模式没有该块。
-                    if (p < t.size && (t[p] == "FIXED" || t[p] == "AUTO") &&
-                        segment.dtcClassicMod == DTC_CLASSIC_MOD_CLASSIC) parseRatio()
+                    // 新协议 DTCFG 后恒带调制比块；旧协议行可能没有，按
+                    // 调制比块首列令牌（FIXED/AUTO）判定。
+                    if (p < t.size && (t[p] == "FIXED" || t[p] == "AUTO")) parseRatio()
                 }
                 "CASCADE" -> parseRatio()
                 "SQUARE" -> {

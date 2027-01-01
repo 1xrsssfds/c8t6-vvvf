@@ -6181,7 +6181,7 @@ class UpperComputer(tk.Tk):
         """按 APK 调度 JSON 格式保存（唯一格式，不存在第二套 schema）。
 
         文件结构与 APK 的 accelSchedule/decelSchedule 完全一致：频段以 startHz
-        锚定，下一段起点即本段终点；DTC 段的 5 列 DTCFG 参数存入 c8t6Ext。
+        锚定，下一段起点即本段终点；DTC 段的 4 列 DTCFG 参数存入 c8t6Ext。
         每个 band 额外带一个 c8t6Ext 对象，保存 APK schema 无法表达的字段
         （CP/EP 型号与 EDGE、DTC 参数、HFI 频率幅度、补偿、原始波形编码等）。
         APK 会忽略未知键，C8T6 回读时再原样取回，因此往返无损。

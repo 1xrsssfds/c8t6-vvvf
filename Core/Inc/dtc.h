@@ -19,33 +19,31 @@ extern "C" {
 #define DTC_EDGES_18            18U
 #define DTC_EDGES_6             6U
 
-/* 单个策略频段的 DTC 参数：目标开关频率（0.1 Hz 单位）、滞环模型、磁链状态数、
- * 经典调制比模式与滞环抖动强度，对应 HTML 的 DSC 可调量，由线协议 DTCFG 块
- * 下发并随参数表固化。 */
+/* 单个策略频段的 DTC 参数：目标开关频率（0.1 Hz 单位）、滞环模型、磁链状态数
+ * 与滞环抖动强度，对应 HTML 的 DSC 可调量，由线协议 DTCFG 块下发并随参数表
+ * 固化。指令调制比 m 一律取自本段调制比曲线，不再提供 V/f 自动路径。 */
 typedef struct
 {
     uint16_t band_hz;                    /* 目标开关频率 ×0.1 Hz（1..50000） */
     uint16_t jitter_x1000;               /* 滞环抖动强度 ×1000 */
     uint8_t  model;                      /* DTC_MODEL_* */
     uint8_t  edges;                      /* DTC_EDGES_* */
-    uint8_t  classic_mod;                /* 1=经典调制比模式，0=V/f 自动曲线 */
 } DTCConfig_t;
 
 #define DTC_BAND_HZ_X10_MIN     1U
 /* 目标开关频率上限由 20 kHz 控制拍与 100 µs 最小矢量驻留决定：
- * 一次插零加一次退出至少 200 µs，等效开关频率最高 5 kHz。 */
+ * 一次插零加一次退出至少 200 µs，等效开关频率最高 5 kHz，
+ * 5000.0 Hz 即物理可达成上限（20000 Hz 不可达）。 */
 #define DTC_BAND_HZ_X10_MAX     50000U
-/* 非经典调制比模式时 V/f 曲线的满调制基频（68.0 Hz，HTML 默认值）。 */
-#define DTC_VF_BASE_FREQ_X10    680U
+/* 宽滞环 H 公式的基准频率内部常量（68.0 Hz，HTML 默认值），不对外暴露。 */
+#define DSC_H_BASE_FREQ_X10     680U
 
-/* 默认参数：TN28 配方，18 态宽滞环，目标 500.0 Hz，
-   V/f 自动曲线，抖动 1.0。 */
+/* 默认参数：TN28 配方，18 态宽滞环，目标 500.0 Hz，抖动 1.0。 */
 #define DTC_CONFIG_DEFAULT { \
     .band_hz = 5000U, \
     .jitter_x1000 = 1000U, \
     .model = DTC_MODEL_WIDE, \
-    .edges = DTC_EDGES_18, \
-    .classic_mod = 0U \
+    .edges = DTC_EDGES_18 \
 }
 
 /* 返回默认 DTC 配置，供协议解析、参数初始化与封包解码共用。 */
@@ -57,8 +55,8 @@ void DTC_GetDefaultConfig(DTCConfig_t *out);
 #define DTC_CONTROL_HZ             20000U
 
 void DTC_Init(void);
-/* modulation_ratio_scaled 为当前段经典调制比（1e-6 定标），
-   仅 classic_mod=1 时作为指令调制比 m，其它情况仍由 V/f 曲线给出。 */
+/* modulation_ratio_scaled 为当前段调制比曲线的输出（1e-6 定标），
+   作为指令调制比 m，按当前几何满调制上限钳位后进入 DSC 核心。 */
 void DTC_SetCommand(uint32_t frequency_x10, bool phase_reverse,
                     const DTCConfig_t *config, int32_t modulation_ratio_scaled);
 bool DTC_Start(void);
