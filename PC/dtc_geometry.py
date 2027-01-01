@@ -2,8 +2,7 @@
 """
 DSC 磁链边界轨迹预览 —— 上位机侧模块。
 
-与固件 Core/Src/dtc.c 的 DSC 核心入口分区（dsc_core_start / dsc_reference_entry）
-同构：
+按 DSC 磁链参考矢量的入口分区计算边界：
   * 18 态（edges=18）：参考矢量经 (1+K)、√3(1−K) 变换后按 main/part 分区，
     边界半径 R(θ) = 1 / boundary(θ)，形成 6 重对称的十八边形（削角六边形）；
   * 6 态（edges=6）：正六边形，内切圆半径 1、外接圆半径 2/√3。
@@ -28,10 +27,10 @@ TRAJECTORY_SAMPLES = 720
 
 
 def dsc_entry(alpha, beta, reverse=False, is6=False):
-    """与固件 dsc_core_start() 入口分区同构，返回 (state, boundary)。
+    """按入口分区公式返回 (state, boundary)。
 
     alpha/beta 为单位参考矢量在定子磁链平面的分量（模 1，Q28 浮点化）。
-    reverse=True 时先旋转 −120° 再分区并重映射状态编号，与固件一致。
+    reverse=True 时先旋转 −120° 再分区并重映射状态编号。
     """
     a, b = float(alpha), float(beta)
     if reverse:
