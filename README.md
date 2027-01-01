@@ -158,7 +158,7 @@
 | `poly_model_generator.py` | 开关角 CSV 拟合、`poly_model.c/.h` 生成与表镜像构造 |
 | `embedded_swa_tables_gen.py` | 由指定 CSV 生成 `Core/Src/embedded_swa_tables.c` |
 | `current_waveform_window.py` | 三相电流与母线电压示波窗口 |
-| `dtc_geometry.py` | DSC 磁链边界轨迹生成（`dsc_entry` 入口分区同构：18 态十八边形 / 6 态正六边形） |
+| `dtc_geometry.py` | DSC 磁链边界轨迹生成（入口分区公式：18 态十八边形 / 6 态正六边形） |
 | `interaction_widgets.py` | 操作手柄与实时 U-V 波形窗口 |
 | `speed_model.py` | 电机—齿轮箱—车轮速度模型 |
 | `square_wave_model.py` | 上位机侧六步方波换相与斩波模型 |
@@ -179,7 +179,7 @@
 | `PolyModelCatalog.kt` | 解析 assets 中只读的 `poly_model.c/.h` 并合并 `STRATEGY,CATALOG` 目录 |
 | `SignalViews.kt` | PWM/事件/电流/DTC 波形绘制 |
 | `CabViews.kt` | 手柄与仪表控件 |
-| `FluxGeometry.kt` | DSC 磁链边界计算与策略页边界预览控件（`dsc_entry` 同构） |
+| `FluxGeometry.kt` | DSC 磁链边界计算与策略页边界预览控件（入口分区公式） |
 | `StrategyCurveView.kt` | 策略曲线绘制 |
 | `ReverseBridgeServer.kt` | 网络反向桥接服务（手机监听 TCP，供 PC 经手机链路通信） |
 
@@ -383,7 +383,7 @@ gradle --no-daemon :app:testDebugUnitTest --offline --console=plain
 - 调制策略：加速 A / 减速 D 独立或相同；频段增删与频率范围；ASYNC、SYNC、CHM、DTC、SQUARE、CASCADE 模式参数；DTC 频段编辑 4 列 DTCFG（滞环模型、磁链状态数 18/6、目标开关频率 0.1–5000.0 Hz、抖动强度）并恒带本段调制比曲线；固定/变化载波、参考波形、固定/自动调制比曲线、限幅与补偿、随机载波、HFI；动态开关角模型清单由 assets 中只读的 `poly_model.c/.h` 解析并与固件目录合并；读取固件参数、本机配置保存/恢复、完整 `PARAM` 事务写入与曲线预览。
 - 实时 U-V 波形：接收 CRC16 校验的二进制 PWM/事件帧并重建 U-V 线电压，相位标记锁定显示窗口，0–100 ms 窗口，触发窗口保屏、断口与丢帧标注，CSV 导出（含 `duty_w_x255` 列）。
 - 三相电流与母线：Iu、Iv、Iw、Vdc 四通道滚动曲线，遥测周期与时间窗可设，自动/手动量程，CSV 导出。
-- DTC 与磁链：磁链轨迹显示与 CSV 导出；DSC 磁链边界预览（18 态削角十八边形 / 6 态正六边形，与固件 `dsc_entry()` 入口分区同构，策略页与 DTC 频段内同步显示）；DTC 频段 4 列 DTCFG 完整编辑、校验与往返编解码（兼容旧协议行）。
+- DTC 与磁链：磁链轨迹显示与 CSV 导出；DSC 磁链边界预览（18 态削角十八边形 / 6 态正六边形，按入口分区公式生成，策略页与 DTC 频段内同步显示）；DTC 频段 4 列 DTCFG 完整编辑、校验与往返编解码（兼容旧协议行）。
 - 硬件与遥测：TIM1 死区读写、VOFA+ FireWater 格式 UDP 转发（IP/端口/周期可设）、波特率选择/切换（切换后按固件试运行窗口校验，失败自动回退）、HELLO 握手、自动重连、重试设置、通信日志与策略目录查询。
 
 ## 通信协议
