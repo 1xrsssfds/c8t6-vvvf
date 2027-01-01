@@ -446,7 +446,7 @@ data class StrategySegment(
      * 新协议为 4 列数值（model, edges, band_x10, jitter_x1000），其后必附
      * 调制比块；兼容旧协议 5 列（第 5 列为调制比模式列，band 为 0.1 Hz
      * 标度；更早的满调制基频变体 band 为整数 Hz、第 4 列为基频×10），
-     * 旧格式按 V/f 自动等效解析（调制比模式不再回读）。
+     * 旧格式按 V/f 自动等效解析，不回读调制比模式。
      */
     private fun parseDtcFields(t: List<String>, position: Int): Int {
         if (position >= t.size || t[position] != "DTCFG") return position
