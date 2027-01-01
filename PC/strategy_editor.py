@@ -96,9 +96,8 @@ HFI_MAX_AMPLITUDE = 2.0
 import dtc_geometry  # 上位机侧 DSC 磁链边界轨迹（18 态 / 6 态）
 
 # DTC 参数（DSC 核心，4 列 DTCFG）：滞环模型、磁链状态数、目标开关频率、
-# 滞环抖动强度；调制比一律使用本段「调制比模式/调制比参数」控件的曲线输出，
-# 原 V/f 满调制基频与调制比模式选项已移除（宽滞环 H 公式基准频率固化为固件
-# 内部常量 68 Hz，不再对外暴露）。
+# 滞环抖动强度；调制比使用本段「调制比模式/调制比参数」控件的曲线输出，
+# 宽滞环 H 公式的基准频率为固件内部常量 68 Hz。
 # 数值字段不携带默认值：只有从固件 DTCFG 回读或用户手工填满全部数值后才整块
 # 下发；固件行里没有 DTCFG 时保持空值、下发时不附加该块，本机不编造参数写回设备。
 DTC_DEFAULTS = {
@@ -917,15 +916,14 @@ class SegmentEditor(ttk.Frame):
             f"DSC 核心：{model}，{note}（K = {dtc_geometry.DSC_K}）。"
             f"目标开关频率 {band} Hz，抖动强度 {jitter}。"
             "固件按这组 DSC 参数在 20 kHz 控制节拍上运行 18 态/6 态磁链状态机，"
-            "上位机边界预览与固件 dsc_core_start() 入口分区同构。"
+            "边界预览按 18 态削角十八边形 / 6 态正六边形的入口分区公式生成。"
             "运行中修改 DTC 参数后，停止并重新启动 DTC 生效。")
 
     def _draw_dtc_trajectory(self, canvas=None):
         """在 DTC 面板内实时绘制 DSC 磁链边界预览（18 态 / 6 态）。
 
-        边界由 dtc_geometry.build_dsc_trajectory() 按固件 dsc_core_start()
-        的入口分区公式生成，与固件 18 态/6 态磁链状态机同构；线协议只下发
-        4 列 DTCFG，不下发顶点表。
+        边界由 dtc_geometry.build_dsc_trajectory() 按入口分区公式生成
+        18 态十八边形 / 6 态正六边形；线协议只下发 4 列 DTCFG，不下发顶点表。
         """
         if canvas is not None:
             self._dtc_preview_canvas = canvas
@@ -1027,8 +1025,8 @@ class SegmentEditor(ttk.Frame):
         return row + 1
 
     def _add_dtc_fields(self, row):
-        # DTC 参数保留 4 项 DSC 核心参数；调制比一律由下方「调制比模式/
-        # 调制比参数」控件的曲线输出提供（原 V/f 满调制基频选项已移除）。
+        # DTC 参数含 4 项 DSC 核心参数；调制比由下方「调制比模式/
+        # 调制比参数」控件的曲线输出提供。
         ttk.Label(self.detail, foreground="#1f5fa9", text=(
             "DSC 核心参数（4 列 DTCFG）：滞环模型、磁链状态数、"
             "目标开关频率、滞环抖动强度。"),
@@ -1050,7 +1048,7 @@ class SegmentEditor(ttk.Frame):
             wraplength=900).grid(row=row, column=0, columnspan=4, sticky="w", padx=3, pady=2)
         row += 1
 
-        # 磁链边界预览按固件 dsc_core_start() 入口分区同构生成，跟随磁链状态数。
+        # 磁链边界预览按入口分区公式生成，跟随磁链状态数。
         preview = ttk.LabelFrame(self.detail, text="DSC 磁链边界预览（跟随磁链状态数）", padding=4)
         preview.grid(row=row, column=0, columnspan=4, sticky="w", padx=3, pady=4)
         row += 1
