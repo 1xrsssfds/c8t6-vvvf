@@ -20,8 +20,8 @@ extern "C" {
 #define DTC_EDGES_6             6U
 
 /* 单个策略频段的 DTC 参数：目标开关频率（0.1 Hz 单位）、滞环模型、磁链状态数
- * 与滞环抖动强度，对应 HTML 的 DSC 可调量，由线协议 DTCFG 块下发并随参数表
- * 固化。指令调制比 m 一律取自本段调制比曲线，不再提供 V/f 自动路径。 */
+ * 与滞环抖动强度，由线协议 DTCFG 块下发并随参数表固化。
+ * 指令调制比 m 取自本段调制比曲线。 */
 typedef struct
 {
     uint16_t band_hz;                    /* 目标开关频率 ×0.1 Hz（1..50000） */
@@ -35,7 +35,7 @@ typedef struct
  * 一次插零加一次退出至少 200 µs，等效开关频率最高 5 kHz，
  * 5000.0 Hz 即物理可达成上限（20000 Hz 不可达）。 */
 #define DTC_BAND_HZ_X10_MAX     50000U
-/* 宽滞环 H 公式的基准频率内部常量（68.0 Hz，HTML 默认值），不对外暴露。 */
+/* 宽滞环 H 公式的基准频率内部常量（68.0 Hz），不对外暴露。 */
 #define DSC_H_BASE_FREQ_X10     680U
 
 /* 默认参数：TN28 配方，18 态宽滞环，目标 500.0 Hz，抖动 1.0。 */
@@ -95,7 +95,7 @@ enum {
 #define DSC_MMAX6_Q16       83443U                     /* 满调制 m 上限（6 态） */
 
 /* 控制拍时长（Q32 秒），按 20 kHz 标称拍长取整。 */
-#define DSC_CORE_DT_Q32         214748U     /* 1 / 20000 s，与 HTML ctrlDt 一致 */
+#define DSC_CORE_DT_Q32         214748U     /* 1 / 20000 s，20 kHz 控制拍 */
 #define DSC_CORE_CTRL_DT_Q32    214748U     /* 50 us，滞环控制更新周期 */
 #define DSC_CORE_MIN_DWELL_Q32  429497U     /* 100 us，最小矢量驻留 */
 #define DSC_CORE_JIT_PERIOD_Q32 4294967U    /* 1 ms，抖动噪声更新周期 */
