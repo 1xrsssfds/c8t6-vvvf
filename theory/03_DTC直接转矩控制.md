@@ -1,6 +1,6 @@
 # DTC 直接转矩控制逻辑（DSC 核心）
 
-固件 DTC 的波形生成完整实现：`Core/Src/dtc.c` 内联的 DSC（Direct Self-Control 滞环）核心算法，以及同文件的命令解析、参数映射、TIM3/TIM1 控制、相位交接与采样调度。核心逐函数对应《DSC还原.html》的 `dscEntry` / `dsc18NextSector` / `dsc18ActiveVec` / `dsc6NextSector` / `dsc6ActiveVec` / `minZeroVector` 与 `hyst_wide` / `hyst_tight` 分支，以纯整数定点实现。旧 DTC 兼容层与独立文件 `dtc_dsc_core.c/h` 已移除，核心仅保留在 `dtc.c`（可用 `DSC_HOST_CORE_ONLY` 裁掉 HAL 依赖做主机对拍）。
+固件 DTC 的波形生成完整实现位于 `Core/Src/dtc.c`：以 Q4.28 磁链、Q32 时间与 Q30 三角函数作纯整数定点运算，按 18 态削角六边形或 6 态六边形的邻接扇区表逐拍推进磁链，以宽滞环（固定带宽）或紧滞环（随频率与调制比变化）判决插入零矢量，并按上桥开通数选择零矢量 000/111。同文件还实现命令解析、参数映射、TIM3/TIM1 强制电平输出、相位交接与采样调度；`DSC_HOST_CORE_ONLY` 宏可裁掉 HAL 依赖供主机对拍。
 
 ---
 
@@ -10,7 +10,7 @@
 
 直接转矩控制不生成连续参考波，也不使用载波。三相逆变器的 8 个开关状态给出 6 个有源电压矢量与 2 个零矢量（000、111）。每个控制拍选一个电压矢量施加到电机，让定子磁链沿对应方向推进或被零矢量“停住”，以滞环方式跟踪给定磁链轨迹。
 
-固件控制拍为 20 kHz（TIM3 中断），与 HTML 的滞环更新周期 `ctrlDt = 1/20000 s` 一致。DSC 核心有两种磁链几何与两种带宽模型：
+固件控制拍为 20 kHz（TIM3 中断），滞环更新周期为 50 µs。DSC 核心有两种磁链几何与两种带宽模型：
 
 | 项目 | 取值 | 来源 |
 |---|---|---|
@@ -18,7 +18,7 @@
 | 滞环模型 | `hyst_wide` 固定带宽 / `hyst_tight` 随频率与调制比 | `DTCConfig_t.model`：`DTC_MODEL_WIDE` → wide，`DTC_MODEL_TIGHT` → tight |
 | 目标开关频率 | 默认 500.0 Hz（0.1–5000.0 Hz） | `DTCConfig_t.band_hz`（×0.1 Hz，1..50000），基波与其他模式共用 20000 Hz 全局上限 |
 | 抖动强度 | 默认 1.0（0～1.6） | `DTCConfig_t.jitter_x1000`（×1000，默认 1000） |
-| 闭环窗口 | 宽滞环 ±20% / 紧滞环 ±8%（无配方守旧带） | `DSC_BAND_WIDE_UP/DN`、`DSC_BAND_TIGHT_UP/DN` |
+| 闭环窗口 | 宽滞环 ±20% / 紧滞环 ±8% | `DSC_BAND_WIDE_UP/DN`、`DSC_BAND_TIGHT_UP/DN` |
 | 满调制调制比 | 18 态 1.232994 / 6 态 1.273240 | `DSC_MMAX18_Q16=80805` / `DSC_MMAX6_Q16=83443` |
 
 ![图 1 两电平逆变器六个有源电压矢量](https://raw.githubusercontent.com/1xrsssfds/c8t6-vvvf/main/theory/images/dtc_01_active_vectors.png)
@@ -33,7 +33,7 @@ state = ((vec >> 2) & 1) | ((vec >> 1) & 2) | ((vec & 1) << 2)
 
 ### 1.2 配置参数映射
 
-`DTCConfig_t` 含 4 项 DSC 参数，每个策略频段以固定 4 列 `DTCFG` 下发并随 68 B 参数打包记录固化；指令调制比一律取自本段调制比曲线，V/f 自动路径、满调制基频字段、`DTCADV` 全局参数均不再保留：
+`DTCConfig_t` 含 4 项 DSC 参数，每个策略频段以固定 4 列 `DTCFG` 下发并随 68 B 参数打包记录固化；指令调制比取自本段调制比曲线：
 
 | 字段 | DTCFG 列 | 默认（TN28） | DSC 含义 |
 |---|---|---|---|
@@ -44,11 +44,11 @@ state = ((vec >> 2) & 1) | ((vec >> 1) & 2) | ((vec & 1) << 2)
 
 线协议行格式：`,DTCFG,model,edges,band_hz,jitter_x1000`，其后必附本段调制比块（`FIXED` / `AUTO`）。上位机对旧 5 列协议行保留兼容解析。
 
-固件内部固化的运行常量（不向上位机暴露）：静音频率 0.5 Hz、静音调制比 0.020、软启动 5 ms、宽滞环 H 公式基准频率 68.0 Hz（`DSC_H_BASE_FREQ_X10=680`）。参数打包记录总长 68 B，其中 `dtc_reserved` 为原 `classic_mod` 字节位保留占位。
+固件内部固化的运行常量（不向上位机暴露）：静音频率 0.5 Hz、静音调制比 0.020、软启动 5 ms、宽滞环 H 公式基准频率 68.0 Hz（`DSC_H_BASE_FREQ_X10=680`）。参数打包记录总长 68 B，其中 `dtc_reserved` 为保留占位字节。
 
 ### 1.3 调制比 m 与调制深度 D
 
-DTC 段的指令调制比不再由 V/f 公式自动计算，而是直接取本段调制比曲线（`FIXED` 定值或 `AUTO` 起止值+指数插值）的输出。固件 `dtc_commanded_modulation_q16()` 将 1e−6 定标的曲线值换算为 Q16，并钳位到当前几何满调制上限：
+DTC 段的指令调制比取本段调制比曲线（`FIXED` 定值或 `AUTO` 起止值+指数插值）的输出。固件 `dtc_commanded_modulation_q16()` 将 1e−6 定标的曲线值换算为 Q16，并钳位到当前几何满调制上限：
 
 ```
 top = edges == 6 ? 83443 : 80805                           （Q16，1.273240 / 1.232994）
@@ -67,14 +67,14 @@ step_scale = 6·√3·f·dt / D                  (f = freq_x10/10，dt = 1/20000
 step_a/b_q28[vec] = round(step_scale × VEC_UA/UB[vec])   (命令期预计算 8 个矢量)
 ```
 
-其中 `vGain = 6√3·f/D` 与网页一致，磁链积分直接用预计算好的 `step_a/b_q28[8]`。
+磁链步进系数为 `vGain = 6√3·f/D`，磁链积分直接使用预计算好的 `step_a/b_q28[8]`。
 
 ### 1.4 入口映射：dsc_core_start()
 
-每个运行段开始时（首次启动、反向/几何切换、静音或交接保持结束后），按当前基波相位计算磁链初值与扇区，对应网页 `initDscAtCurrentPhase()` 与 `dscEntry()`：
+每个运行段开始时（首次启动、反向/几何切换、静音或交接保持结束后），按当前基波相位计算磁链初值与扇区：
 
 ```
-thetaR = reverse ? phase_q32 : (phase_q32 + 180°)     （网页：elecDeg−180°）
+thetaR = reverse ? phase_q32 : (phase_q32 + 180°)
 ca = cos(thetaR), sb = sin(thetaR)
 
 反向时先对 (ca, sb) 做相序镜像：
@@ -195,13 +195,13 @@ edge_count += edges，edge_time += dt
 | 带宽、kh、抖动 | Q28 / Q16 | H 计算全程 64 位中间量 |
 | 相位 | Q32 一圈 2^32 | 与 SPWM/开关角共用同一电角度基准 |
 
-核心状态 `DscCoreState` 共 60 字节（磁链 8、抖动 12、计时/统计 32、扇区与矢量 8）；`DTC_State_t` 含核心配置与状态，随 `DTCConfig_t` 精简相应缩小。
+核心状态 `DscCoreState` 共 60 字节（磁链 8、抖动 12、计时/统计 32、扇区与矢量 8）；`DTC_State_t` 含核心配置与状态。
 
 ### 1.6 相位、相序与引擎交接
 
 `DTC_State_t.phase_q32` 与 SPWM 的 U 相参考相位同义：正向递增；反向时递减（`phase_step_q32` 按 `freq_x10 × 2^32 / 200000` 四舍五入计算）。
 
-网页在 reverse 时 `elecDeg` 递减且 `thetaR = elecDeg`，因此核心在反向模式直接使用传入相位。F103 的 SPWM 反向则是“相位仍递增、通过交换 V/W 表示逆序”，两者相差 180°：
+反向运行时 DTC 的基波相位 `phase_q32` 递减，核心直接使用传入相位。F103 的 SPWM 反向为“相位仍递增、通过交换 V/W 表示逆序”，两者相差 180°：
 
 - 正向：`dtc.c` 把 `phase_q32` 直接送入核心，核心输出 U 相基波 ≈ `sin(phase_q32)`，线电压 `uab ≈ √3·sin(phase_q32+30°)`（相对基波相位 −60°），与 SPWM 正向一致。
 - 反向：`main.c` 在交接前将捕获相位关于零镜像（`phase = 0 − phase_src`），`dtc.c` 的 `dtc_core_phase()` 再对核心输入补 180°，即 `core_phase = phase_q32 + 180°`。核心输出 U 相基波 = `sin(180°−phase_src) = sin(phase_src)`，V/W 相序与 SPWM 反向（U 相保持 `sin(phase_src)`、交换 V、W 相位）一致，`uab ≈ √3·sin(phase_src−30°)`（相对基波相位 −120°）。
@@ -258,8 +258,8 @@ if (ADC_MeasurementRequestInjected()) s_sample_div = 0;
 
 ## 要点归纳
 
-- DTC 的全部波形生成由 `Core/Src/dtc.c` 内联的 DSC 核心完成：18/6 态磁链状态机 + 滞环零矢量调制，纯整数定点（Q4.28 磁链、Q32 时间、Q30 三角函数），逐拍对应《DSC还原.html》的算法；`DSC_HOST_CORE_ONLY` 宏可裁掉 HAL 依赖供主机对拍。
-- 参数模型：每个策略频段仅以 4 列 `DTCFG` 映射 `DTCConfig_t`（model/edges/band_hz/jitter_x1000，目标开关频率 0.1–5000.0 Hz），其后恒附本段调制比块；基波频率与其他模式共用 20000 Hz 全局上限，`DTCADV` 全局参数、满调制基频字段与配方守旧带已删除。
+- DTC 的全部波形生成由 `Core/Src/dtc.c` 内联的 DSC 核心完成：18/6 态磁链状态机 + 滞环零矢量调制，纯整数定点（Q4.28 磁链、Q32 时间、Q30 三角函数）；`DSC_HOST_CORE_ONLY` 宏可裁掉 HAL 依赖供主机对拍。
+- 参数模型：每个策略频段仅以 4 列 `DTCFG` 映射 `DTCConfig_t`（model/edges/band_hz/jitter_x1000，目标开关频率 0.1–5000.0 Hz），其后恒附本段调制比块；基波频率与其他模式共用 20000 Hz 全局上限。
 - 调制比直接取本段调制比曲线输出并钳到几何上限 `MMAX18/MMAX6`；`D` 与 `full_mod` 控制零矢量插入。
 - 每 50 µs（20 kHz 每拍）根据转矩偏差与自适应带宽 `H = H_base·kh·jitScale` 在零矢量/有源矢量间切换；40 ms 窗口统计三相边沿率，闭环修调 `kh` 使开关频率收敛到 band（wide ±20%，tight ±8%）。
 - 输出用 TIM1 强制比较模式，TIM3 20 kHz 中断驱动，经 DTG 与输出控制生成互补门极；反向时 `phase_q32` 递减并在核心输入补 180°，保证与 SPWM 反向同相及三相参考顺序一致。
