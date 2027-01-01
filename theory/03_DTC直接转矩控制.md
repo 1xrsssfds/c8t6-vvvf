@@ -16,10 +16,9 @@
 |---|---|---|
 | 磁链几何 | 18 态削角六边形（默认）/ 6 态六边形 | `DTCConfig_t.edges`：`DTC_EDGES_18` → 18 态，`DTC_EDGES_6` → 6 态 |
 | 滞环模型 | `hyst_wide` 固定带宽 / `hyst_tight` 随频率与调制比 | `DTCConfig_t.model`：`DTC_MODEL_WIDE` → wide，`DTC_MODEL_TIGHT` → tight |
-| 目标开关频率 | 默认 500 Hz（250～750） | `DTCConfig_t.band_hz` |
-| 满调制基频 | 默认 68 Hz（48～85 Hz） | `DTCConfig_t.base_freq_x10`（×0.1 Hz，默认 680） |
+| 目标开关频率 | 默认 500.0 Hz（0.1–5000.0 Hz） | `DTCConfig_t.band_hz`（×0.1 Hz，1..50000），基波与其他模式共用 20000 Hz 全局上限 |
 | 抖动强度 | 默认 1.0（0～1.6） | `DTCConfig_t.jitter_x1000`（×1000，默认 1000） |
-| 闭环保守带 | TN28 配方内置 400～800 Hz | 固件内部常量 `DSC_RECIPE_BAND_MIN_HZ` / `MAX_HZ` |
+| 闭环窗口 | 宽滞环 ±20% / 紧滞环 ±8%（无配方守旧带） | `DSC_BAND_WIDE_UP/DN`、`DSC_BAND_TIGHT_UP/DN` |
 | 满调制调制比 | 18 态 1.232994 / 6 态 1.273240 | `DSC_MMAX18_Q16=80805` / `DSC_MMAX6_Q16=83443` |
 
 ![图 1 两电平逆变器六个有源电压矢量](https://raw.githubusercontent.com/1xrsssfds/c8t6-vvvf/main/theory/images/dtc_01_active_vectors.png)
@@ -34,39 +33,29 @@ state = ((vec >> 2) & 1) | ((vec >> 1) & 2) | ((vec & 1) << 2)
 
 ### 1.2 配置参数映射
 
-`DTCConfig_t` 仅含 HTML 暴露的 5 项 DSC 参数，每个策略频段以固定 5 列 `DTCFG` 下发并随 68 B 参数打包记录固化；HTML 之外的 1/f 钳位、拐点 K、环宽上下限、DTC 调制比块与 `DTCADV` 全局参数均不再保留：
+`DTCConfig_t` 含 4 项 DSC 参数，每个策略频段以固定 4 列 `DTCFG` 下发并随 68 B 参数打包记录固化；指令调制比一律取自本段调制比曲线，V/f 自动路径、满调制基频字段、`DTCADV` 全局参数均不再保留：
 
 | 字段 | DTCFG 列 | 默认（TN28） | DSC 含义 |
 |---|---|---|---|
 | `model` | 1 | 0（宽滞环） | `DTC_MODEL_WIDE` → `hyst_wide`；`DTC_MODEL_TIGHT` → `hyst_tight` |
 | `edges` | 2 | 18 | `DTC_EDGES_18` → 18 态；`DTC_EDGES_6` → 6 态 |
-| `band_hz` | 3 | 500 | 目标开关频率（250–750 Hz） |
-| `base_freq_x10` | 4 | 680（68.0 Hz） | V/f 满调制基频（480–850，即 48–85 Hz） |
-| `jitter_x1000` | 5 | 1000（1.0） | 抖动强度（0–1600，即 0–1.6） |
+| `band_hz` | 3 | 5000（500.0 Hz） | 目标开关频率 ×0.1 Hz（1..50000，即 0.1–5000.0 Hz） |
+| `jitter_x1000` | 4 | 1000（1.0） | 抖动强度（0–1600，即 0–1.6） |
 
-线协议行格式：`,DTCFG,model,edges,band_hz,base_freq_x10,jitter_x1000`。
+线协议行格式：`,DTCFG,model,edges,band_hz,jitter_x1000`，其后必附本段调制比块（`FIXED` / `AUTO`）。上位机对旧 5 列协议行保留兼容解析。
 
-固件内部固化的运行门限（不向上位机暴露）：静音频率 0.5 Hz、静音调制比 0.020、软启动 5 ms、V/f 偏置 0.035（`DTC_VF_BOOST_Q16=2294`）、宽滞环 40 ms 闭环守旧带 400～800 Hz（`DSC_RECIPE_BAND_MIN/MAX_HZ`）。参数打包记录不含任何填充字节，DTC 的 5 个字段紧凑排列，记录总长 68 B。
+固件内部固化的运行常量（不向上位机暴露）：静音频率 0.5 Hz、静音调制比 0.020、软启动 5 ms、宽滞环 H 公式基准频率 68.0 Hz（`DSC_H_BASE_FREQ_X10=680`）。参数打包记录总长 68 B，其中 `dtc_reserved` 为原 `classic_mod` 字节位保留占位。
 
 ### 1.3 调制比 m 与调制深度 D
 
-网页的 `computeVfMod(freq)` 为
+DTC 段的指令调制比不再由 V/f 公式自动计算，而是直接取本段调制比曲线（`FIXED` 定值或 `AUTO` 起止值+指数插值）的输出。固件 `dtc_commanded_modulation_q16()` 将 1e−6 定标的曲线值换算为 Q16，并钳位到当前几何满调制上限：
 
 ```
-m = boost + (topM − boost) × freq / max(20, baseFreq)，并限幅到 [0, topM]
-boost 默认 0.035，topM 随几何取 1.232994（18 态）或 1.273240（6 态），baseFreq 默认 68 Hz
-```
-
-固件 `dtc_commanded_modulation_q16()` 直接复现该线性段：
-
-```
-base_freq_x10 = max(200, config.base_freq_x10)            （20.0 Hz 下限，与网页 max(20, baseFreq) 一致）
-boost_q16 = DTC_VF_BOOST_Q16 = 2294                        （0.035，钳位不超过 top）
 top = edges == 6 ? 83443 : 80805                           （Q16，1.273240 / 1.232994）
-m = boost + (top − boost) × freq_x10 / base_freq_x10，钳位到 top
+m = clamp(round(ratio_scaled × 65536 / 1e6), 0, top)
 ```
 
-18 态在 68 Hz 处达到 1.232994，6 态在 68 Hz 处达到 1.273240（主机 DFT 验证最大误差 18 态 1.39e−5、6 态 1.06e−5）。
+调制比命令变化时仅原子替换 `core_cfg` 与 `modulation_q16`，不重置磁链状态。
 
 核心收到 `m_q16` 后由 `dsc_core_prepare()` 计算：
 
@@ -166,7 +155,7 @@ H = H_base × kh × jitScale，下限 0.008，上限 4.0
 `H_base` 由模型决定（`dsc_core_prepare` 命令期计算）：
 
 ```
-hyst_wide :  H_base = π·max(30, baseFreq)·psi / (4·fPeakZero)
+hyst_wide :  H_base = π·max(30, 68.0)·psi / (4·fPeakZero)  （68.0 Hz 为内部常量 DSC_H_BASE_FREQ_X10）
              fPeakZero = max(200, 3·max(60, band − baseSwOrder·30))
 hyst_tight:  H_base = π·f·psi·(1 − D) / (3·fZeroTgt)
              fZeroTgt = 3·max(35, band − baseSwOrder·f)
@@ -189,7 +178,7 @@ edge_count += edges，edge_time += dt
 若 edge_time ≥ 40 ms：
     fsw = edge_count / (6·edge_time)
     边沿率阈值以 6×频率 的 Q16 表示：
-      hyst_wide : 上限 max(band×1.2, bandMax)，下限 min(band×0.8, bandMin)
+      hyst_wide : 上限 band×1.20，下限 band×0.80
       hyst_tight: 上限 band×1.08，下限 band×0.92
     高于上限 -> kh ×= 1.06（wide）/ 1.07（tight）
     低于下限且 d0_filt > 0.08 -> kh ×= 0.94（wide）/ 0.93（tight）
@@ -270,8 +259,8 @@ if (ADC_MeasurementRequestInjected()) s_sample_div = 0;
 ## 要点归纳
 
 - DTC 的全部波形生成由 `Core/Src/dtc.c` 内联的 DSC 核心完成：18/6 态磁链状态机 + 滞环零矢量调制，纯整数定点（Q4.28 磁链、Q32 时间、Q30 三角函数），逐拍对应《DSC还原.html》的算法；`DSC_HOST_CORE_ONLY` 宏可裁掉 HAL 依赖供主机对拍。
-- 参数模型：每个策略频段仅以 5 列 `DTCFG` 映射 `DTCConfig_t`（model/edges/band_hz/base_freq_x10/jitter_x1000），与 HTML 暴露参数一致；HTML 之外的 1/f 钳位、拐点 K、环宽上下限、DTC 调制比块与 `DTCADV` 全局参数均已删除。
-- 调制比按 V/f 复现网页 `computeVfMod`（boost 0.035、满调制基频取频段 DTCFG 的 `base_freq` 默认 68 Hz、18/6 态分别取几何上限 `MMAX18/MMAX6`）；`D` 与 `full_mod` 控制零矢量插入。
-- 每 50 µs（20 kHz 每拍）根据转矩偏差与自适应带宽 `H = H_base·kh·jitScale` 在零矢量/有源矢量间切换；40 ms 窗口统计三相边沿率，闭环修调 `kh` 使开关频率收敛到 band（wide 用配方内置 400～800 Hz 守旧带，tight ±8%）。
+- 参数模型：每个策略频段仅以 4 列 `DTCFG` 映射 `DTCConfig_t`（model/edges/band_hz/jitter_x1000，目标开关频率 0.1–5000.0 Hz），其后恒附本段调制比块；基波频率与其他模式共用 20000 Hz 全局上限，`DTCADV` 全局参数、满调制基频字段与配方守旧带已删除。
+- 调制比直接取本段调制比曲线输出并钳到几何上限 `MMAX18/MMAX6`；`D` 与 `full_mod` 控制零矢量插入。
+- 每 50 µs（20 kHz 每拍）根据转矩偏差与自适应带宽 `H = H_base·kh·jitScale` 在零矢量/有源矢量间切换；40 ms 窗口统计三相边沿率，闭环修调 `kh` 使开关频率收敛到 band（wide ±20%，tight ±8%）。
 - 输出用 TIM1 强制比较模式，TIM3 20 kHz 中断驱动，经 DTG 与输出控制生成互补门极；反向时 `phase_q32` 递减并在核心输入补 180°，保证与 SPWM 反向同相及三相参考顺序一致。
 - 电流采样用软件触发，2.5 kHz，要求至少两个下桥导通，第三相由三相电流和为零推出；静音/软启动期间保持 000 零矢量。
