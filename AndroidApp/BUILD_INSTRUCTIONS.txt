@@ -3,14 +3,13 @@ C8T6 VVVF Android 上位机
 
 一、工程定位
 ------------
-本目录是原 PC 上位机的 Android 原生功能移植工程，不是只提供频率/方向的简化串口遥控器。
-Android 客户端和 PC 上位机共用 STM32 固件 UART 文本协议、PARAM 分组事务协议、CRC16 二进制波形帧和 10 字段遥测数据格式。
-界面按手机/平板触控重新布局，但保留控制、参数编辑、实时监视、波形采集、导出和日志功能。
+本目录是 Android 原生客户端工程，提供控制、参数编辑、实时监视、波形采集、导出和日志功能。
+客户端使用 STM32 固件 UART 文本协议、PARAM 分组事务协议、CRC16 二进制波形帧和 10 字段遥测数据格式。
+界面按手机/平板触控布局。
 
 电压显示计算边界：STM32 只发送原始调制比 m、调制模式 ID 和参考波形 ID；不在固件中换算 100% 基准或电压百分比。Windows PC 与 Android 分别在各自客户端实现显示换算，公式和边界规则一致。
 
-开关角模型的唯一数据源仍然是工程中的 Core/Inc/poly_model.h 与 Core/Src/poly_model.c。
-本工程没有修改这两个文件。Android assets/poly_model.h/.c 是从固件源文件复制的原始只读副本，PolyModelCatalog 在运行时解析它们；固件策略目录通过串口回报 ID 和模型维度，应用再用本地原始模型文件补充名称。不要在 Kotlin 文件中手工维护 L2Chm 模型名称，也不要修改 poly_model.c/.h 来配合 Android。
+开关角模型数据源为 assets/poly_model.h/.c（从固件源文件复制的只读副本），PolyModelCatalog 在运行时解析；固件策略目录通过串口回报 ID 和模型维度，应用再用本地原始模型文件补充名称。Kotlin 代码不维护 L2Chm 模型名称。
 
 二、Android 页面及功能
 ----------------------
@@ -26,7 +25,7 @@ Android 客户端和 PC 上位机共用 STM32 固件 UART 文本协议、PARAM �
    - 从 STM32 接收 CRC16 校验的二进制 PWM 占空比帧或引脚事件帧。
    - 按 U/V 实际开关状态重建 U-V 线电压阶梯波形，不使用软件合成正弦曲线代替硬件采样。
    - 根据固件相位标记锁定显示窗口；触发等待按当前基波周期保留低频历史数据。
-   - 绘制终点不超过最新真实采样点，采样中断时右侧留白标注「等待采样」，不再把最后电平外推成假的长脉冲；丢帧与 RESET 以橙色虚线标出断口；RESET mode=0 归零电平基线。
+   - 绘制终点不超过最新真实采样点，采样中断时右侧留白标注「等待采样」；丢帧与 RESET 以橙色虚线标出断口；RESET mode=0 归零电平基线。
    - 可设显示窗口、启动/停止采集，导出 U-V 波形 CSV（含 duty_w_x255 列）与磁链轨迹 CSV；波形页状态行显示丢帧、断口、CRC 错误与轨迹点数。
 
 3. 三相电流
@@ -39,7 +38,7 @@ Android 客户端和 PC 上位机共用 STM32 固件 UART 文本协议、PARAM �
    - 加速策略 A、减速策略 D；支持两组相同或分别配置。
    - 可增删频段并编辑频率起点/终点。
    - 支持 ASYNC、SYNC、CHM、DTC、SQUARE、CASCADE 模式。
-   - DTC 频段编辑 HTML 暴露的 DSC 核心 5 列 DTCFG：滞环模型（宽/紧）、磁链状态数（18/6）、目标开关频率、满调制基频、抖动强度；磁链边界预览与固件 dsc_entry() 入口分区同构。
+   - DTC 频段编辑 4 列 DTCFG：滞环模型（宽/紧）、磁链状态数（18/6）、目标开关频率（0.1–5000.0 Hz）、抖动强度（0–1.6），并恒附本段调制比曲线；磁链边界预览按入口分区公式生成 18 态削角十八边形 / 6 态正六边形。
    - 异步策略支持固定/变化载波、参考波形、固定/自动调制比曲线、调制比限幅与补偿、随机载波和 HFI 参数。
    - 同步策略支持同步载波比和参考波形。
    - 开关角策略 ID/名称/开关角数量/多项式段数由 poly_model.c/.h 与固件目录动态解析，不固定四个模型。
@@ -136,6 +135,6 @@ Debug APK 用于功能验证。要正式分发，使用 Build → Generate Signe
 
 八、当前构建状态和验证边界
 --------------------------
-本源码包包含完整 Android Studio 工程。2026-12-31 的交付环境已具备 JDK 17、Android SDK 35（build-tools 35.0.1），并已通过 :app:testDebugUnitTest 与 :app:assembleDebug 生成 app-debug.apk；16 个 JVM 用例全部通过（C8ProtocolVoltageTest 6 + StrategyModelsTest 10），0 失败。
-已完成的本地检查：Kotlin 编译、JVM 单元测试（协议 / 策略 / 5 列 DTCFG 编解码与范围校验 / 电压换算 / DSC 18-6 态边界几何）、APK 打包。尚未完成的是实机联调：蓝牙 SPP（JDY-31 / HC-05）、CH340 USB-OTG、目标 STM32 固件，以及长时间采集下的屏幕性能与链路丢帧率测试。安装 APK 后请重点观察「波形」页状态行的丢帧 / 断口 / CRC 错误计数。
-固件侧另有本次配套修复（Core/Src/wave_capture.c：环形缓冲满时不再吞掉真实边沿），需用 STM32 工具链重新编译并烧录后才生效；仅更新 APK 也可消除假长脉冲并把真实采样缺口显式标出。
+本源码包包含完整 Android Studio 工程。在 JDK 17、Android SDK 35（build-tools 35.0.1）下可完成 :app:testDebugUnitTest 与 :app:assembleDebug 生成 app-debug.apk；16 个 JVM 用例全部通过（C8ProtocolVoltageTest 6 + StrategyModelsTest 10），0 失败。
+本地检查范围：Kotlin 编译、JVM 单元测试（协议 / 策略 / 4 列 DTCFG 编解码与范围校验 / 电压换算 / DSC 18-6 态边界几何）、APK 打包。实机联调范围：蓝牙 SPP（JDY-31 / HC-05）、CH340 USB-OTG、目标 STM32 固件，以及长时间采集下的屏幕性能与链路丢帧率测试。安装 APK 后可观察「波形」页状态行的丢帧 / 断口 / CRC 错误计数。
+波形绘制以真实采样点为终点并显式标注采样缺口；固件 Core/Src/wave_capture.c 在环形缓冲满时保留真实边沿。
