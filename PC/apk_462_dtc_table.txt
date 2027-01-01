@@ -1,11 +1,11 @@
 # APK TIMES_DTC aligned table for the MCU
 # row 0: 0-18 Hz  ASYNC 462.5 Hz fixed carrier, THI-sine reference, MI 0.5->1.5 (clamp 1.274)
-# row 1: 18-200 Hz DTC (DSC 20 kHz tick), 18-state wide hysteresis, fsw 500 Hz, base 68 Hz, jitter 1.0
-# row 2: 200-600 Hz SQUARE, kept so the high end still runs
+# row 1: 18-200 Hz DTC (DSC 20 kHz tick), 18-state wide hysteresis, fsw 500.0 Hz, jitter 1.0, FIXED m=1.0
+# row 2: 200-600 Hz SQUARE, HFI 0, 3500 Hz, 200000 us
 STOP
 PARAM,BEGIN,3,3,1,0,0
 PARAM,SEG,A,0,ASYNC,0,180,FIXED,4625,6,AUTO,500000,1500000,1000,1274000,0,0
-PARAM,SEG,A,1,DTC,180,2000,DTCFG,0,18,500,680,1000
+PARAM,SEG,A,1,DTC,180,2000,DTCFG,0,18,5000,1000,FIXED,1000000,1274000,0
 PARAM,SEG,A,2,SQUARE,2000,6000,HFI,0,3500,200000,0,0
 PARAM,GROUP,COMMIT,A
 PARAM,COMMIT
