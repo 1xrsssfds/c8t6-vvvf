@@ -1030,7 +1030,7 @@ class MainActivity : Activity() {
         strategyCarrierCurveView = carrierCurve
         page.addView(carrierCurve, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp(240)))
 
-        // DSC 磁链边界预览：18 态削角十八边形 / 6 态正六边形，与固件 dsc_entry() 入口分区同构。
+        // DSC 磁链边界预览：18 态削角十八边形 / 6 态正六边形，按入口分区公式生成。
         page.addView(section("DSC 磁链边界预览（18 态/6 态）"))
         page.addView(label("DSC 核心按磁链矢量落在哪条边界上决定开关状态：18 态为 6 重对称削角十八边形（半径 0.9584～1.0680），"
             + "6 态为正六边形（半径 1.0000～1.1547）。边界形状由 DTC 频段的“磁链状态数”决定，预览随当前加速策略刷新。", 12f), matchWrap())
