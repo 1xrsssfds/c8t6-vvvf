@@ -29,11 +29,11 @@ object DscGeometry {
     const val DSC_K = 0.83
     private val SQRT3 = sqrt(3.0)
     private val SQRT3_BY_2 = SQRT3 / 2.0
-    // 入口分区单位向量表，与 dtc.c::s_entry_cs_q28 / s_entry_sn_q28 一致。
+    // 入口分区单位向量表。
     private val ENTRY_CS = doubleArrayOf(1.0, 0.5, -0.5, -1.0, -0.5, 0.5)
     private val ENTRY_SN = doubleArrayOf(0.0, SQRT3_BY_2, SQRT3_BY_2, 0.0, -SQRT3_BY_2, -SQRT3_BY_2)
 
-    /** 与固件 dsc_entry() 入口分区同构，返回 (state, boundary)。 */
+    /** 按入口分区公式返回 (state, boundary)。 */
     fun entry(alpha: Double, beta: Double, reverse: Boolean = false, is6: Boolean = false): Pair<Int, Double> {
         var a = alpha
         var b = beta
@@ -165,7 +165,7 @@ object DscGeometry {
     }
 }
 
-/** 策略页 DSC 磁链边界预览，镜像 PC/dtc_geometry.py 与固件 dsc_entry()。 */
+/** 策略页 DSC 磁链边界预览，按入口分区公式生成 18 态十八边形 / 6 态正六边形。 */
 class FluxGeometryPreviewView(context: Context) : View(context) {
     /* 跟随当前 DTC 频段的磁链状态数：18 态或 6 态。 */
     var edges: Int = DTC_EDGES_18
@@ -243,6 +243,6 @@ class FluxGeometryPreviewView(context: Context) : View(context) {
         canvas.drawText("%s边界（%d 顶点）".format(Locale.US, title, vertices.size), cx, h - 20f, p)
         p.color = Color.GRAY
         p.textSize = 9f
-        canvas.drawText("与固件 dsc_entry() 入口分区同构：18 态削角十八边形 / 6 态正六边形", cx, h - 6f, p)
+        canvas.drawText("入口分区：18 态削角十八边形 / 6 态正六边形", cx, h - 6f, p)
     }
 }
