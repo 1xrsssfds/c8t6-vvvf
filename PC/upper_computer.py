@@ -2385,7 +2385,7 @@ class UpperComputer(tk.Tk):
             self._telemetry_subscribe_retry_at = now + 0.4
 
     def _sync_carrier_lock_state(self):
-        """整数载波比锁定已移除，载波自由运行。"""
+        """载波自由运行，无整数载波比锁定。"""
         return
 
     def on_vofa_interval_changed(self):
