@@ -2175,27 +2175,62 @@ class MainActivity : Activity() {
         thread(name = if (automatic) "C8T6-Bluetooth-Reconnect" else "C8T6-Bluetooth-SPP") {
             var candidate: BluetoothSocket? = null
             try {
-                try {
-                    candidate = device.createRfcommSocketToServiceRecord(sppUuid)
-                    candidate.connect()
-                } catch (first: IOException) {
-                    runCatching { candidate?.close() }
-                    candidate = device.createInsecureRfcommSocketToServiceRecord(sppUuid)
-                    candidate.connect()
+                for (rfcommAttempt in 1..2) {
+                    bluetoothAdapter?.cancelDiscovery()
+                    candidate = openBluetoothSocket(device)
+                    socket = candidate
+                    connected = true
+                    activeTransport = "BLUETOOTH"
+                    readerRunning = true
+                    responseLines.clear(); decoder.reset(); helloReady = false
+                    startBluetoothReader(candidate!!)
+                    startReverseBridge()
+                    try {
+                        handshakeAndInitialize(
+                            "${device.name ?: device.address} SPP / 模块 UART 波特率需为 $baud",
+                            closeOnFailure = false
+                        )
+                        if (connected) appendLog(if (automatic) "蓝牙自动重连成功" else "蓝牙 SPP 已连接")
+                        break
+                    } catch (error: Exception) {
+                        val helloFailure = error.message?.contains("HELLO", ignoreCase = true) == true ||
+                            error.message?.contains("等待应答超时") == true
+                        if (rfcommAttempt == 1 && helloFailure && !activityClosing) {
+                            appendLog("蓝牙 SPP 未收到 HELLO，重建 RFCOMM 承载后重试")
+                            readerRunning = false
+                            runCatching { candidate?.close() }
+                            socket = null; connected = false; activeTransport = null
+                            Thread.sleep(400L)
+                            continue
+                        }
+                        throw error
+                    }
                 }
-                socket = candidate
-                connected = true
-                activeTransport = "BLUETOOTH"
-                readerRunning = true
-                startBluetoothReader(candidate!!)
-                startReverseBridge()
-                handshakeAndInitialize("${device.name ?: device.address} SPP / 模块 UART 波特率需为 $baud")
-                if (connected) appendLog(if (automatic) "蓝牙自动重连成功" else "蓝牙 SPP 已连接")
             } catch (error: Exception) {
                 runCatching { candidate?.close() }
                 socket = null; connected = false; readerRunning = false; activeTransport = null
                 mainHandler.post { connectionFailed(error) }
                 if (automatic) scheduleBluetoothReconnect(error.message ?: "重连失败")
+            }
+        }
+    }
+
+    @Suppress("MissingPermission")
+    private fun openBluetoothSocket(device: BluetoothDevice): BluetoothSocket {
+        var candidate: BluetoothSocket? = null
+        try {
+            candidate = device.createRfcommSocketToServiceRecord(sppUuid)
+            candidate.connect()
+            return candidate
+        } catch (first: IOException) {
+            runCatching { candidate?.close() }
+            val insecure = device.createInsecureRfcommSocketToServiceRecord(sppUuid)
+            try {
+                insecure.connect()
+                return insecure
+            } catch (second: Exception) {
+                runCatching { insecure.close() }
+                throw second
             }
         }
     }
@@ -2630,18 +2665,35 @@ class MainActivity : Activity() {
         return helloReady && connected
     }
 
-    private fun handshakeAndInitialize(label: String) {
+    private fun handshakeAndInitialize(label: String, closeOnFailure: Boolean = true) {
         try {
+            if (activeTransport != "BRIDGE") {
+                for (stopper in listOf("VOFA,0", "CAPTURE,STREAM,STOP")) {
+                    runCatching {
+                        synchronized(requestLock) {
+                            if (connected) sendLine(stopper)
+                        }
+                    }
+                }
+                Thread.sleep(60L)
+                responseLines.clear(); decoder.reset(); helloReady = false
+            }
             var handshake = false
             var lastError: Exception? = null
             val retryCount = preferences().getInt("hello_retry_count", 12).coerceIn(1, 20)
             val retryIntervalMs = preferences().getInt("hello_retry_interval_ms", 180).coerceIn(50, 5000)
             for (attempt in 0 until retryCount) {
                 try {
-                    sendAndWait("HELLO", 900, ignoreUnknownCommand = true) { C8Protocol.isHello(it) }
+                    val reply = sendAndWait("HELLO", 900, ignoreUnknownCommand = true) {
+                        C8Protocol.isHello(it) || C8Protocol.isBootloaderHello(it)
+                    }
+                    if (C8Protocol.isBootloaderHello(reply)) {
+                        throw IOException("控制器处于 Bootloader 模式，需复位或由 PC 上位机完成固件更新")
+                    }
                     handshake = true
                     break
                 } catch (error: Exception) {
+                    if (error.message?.contains("Bootloader") == true) throw error
                     lastError = error
                     if (attempt < retryCount - 1) Thread.sleep(retryIntervalMs.toLong())
                 }
@@ -2654,7 +2706,9 @@ class MainActivity : Activity() {
             }
             appendLog("HELLO 握手成功；开始查询策略目录、频率、方向、GAIN、死区和遥测状态")
             val initQueries: List<Triple<String, Long, (String) -> Boolean>> = listOf(
+                Triple("INIT", 1200L, { s -> s.startsWith("I,") }),
                 Triple("STRATEGY,CATALOG", 1000L, { s -> s.startsWith("STRATEGY,CATALOG,") }),
+                Triple("STRATEGY,DYNAMIC", 1000L, { s -> s.startsWith("STRATEGY,DYNAMIC") }),
                 Triple("BAUD,GET", 1200L, { s -> s.startsWith("BAUD,") }),
                 Triple("FREQ,GET", 1500L, { s -> s.startsWith("FREQ,") }),
                 Triple("DIR,GET", 1500L, { s -> s.startsWith("DIR,") }),
@@ -2664,7 +2718,12 @@ class MainActivity : Activity() {
                 Triple("DEADTIME,GET", 1500L, { s -> s.startsWith("DEADTIME,") }),
                 Triple("VOFA,GET", 1500L, { s -> s.startsWith("VOFA,") })
             )
-            initQueries.forEach { (cmd, timeout, matcher) -> runCatching { sendAndWait(cmd, timeout, matcher = matcher) } }
+            initQueries.forEach { (cmd, timeout, matcher) ->
+                runCatching {
+                    val reply = sendAndWait(cmd, timeout, matcher = matcher)
+                    if (cmd == "INIT") applyInitReply(reply)
+                }
+            }
             // 每次连接都从固件读取调制策略。
             readStrategiesFromFirmware()
             startLiveStatePolling()
@@ -2675,7 +2734,21 @@ class MainActivity : Activity() {
                 val window = preferences().getInt("wave_window_ms", 100)
                 mainHandler.postDelayed({ if (connected && captureDesired) startScope(window) }, 800L)
             }
-        } catch (error: Exception) { onTransportLost(error) }
+        } catch (error: Exception) {
+            if (closeOnFailure) onTransportLost(error) else throw error
+        }
+    }
+
+    private fun applyInitReply(line: String) {
+        val f = line.split(',')
+        if (f.size != 7 || f[0] != "I") return
+        f[1].toDoubleOrNull()?.let { currentFrequencyHz = it / 10.0 }
+        f[2].toIntOrNull()?.let { currentDirection = it }
+        f[6].toIntOrNull()?.let {
+            lastAppliedGainRaw = it
+            currentGain = it / 100.0
+        }
+        mainHandler.post { updateLiveLabels() }
     }
 
     private fun startLiveStatePolling() {
@@ -2880,11 +2953,19 @@ class MainActivity : Activity() {
         ignoreUnknownCommand: Boolean = false,
         matcher: (String) -> Boolean
     ): String = synchronized(requestLock) {
-        sendLine(command)
         val token = command.substringBefore(',').trim().uppercase()
         val deadline = SystemClock.elapsedRealtime() + timeoutMs
+        val retryable = C8Protocol.isRetryableCommand(command)
+        val resendAt = deadline - timeoutMs / 2
+        var resent = false
+        sendLine(command)
         while (SystemClock.elapsedRealtime() < deadline) {
+            if (retryable && !resent && SystemClock.elapsedRealtime() >= resendAt) {
+                resent = true
+                runCatching { sendLine(command) }
+            }
             val line = responseLines.poll(100, java.util.concurrent.TimeUnit.MILLISECONDS) ?: continue
+            if (line == command || C8Protocol.isTelemetryLine(line)) continue
             if (line == "ERR,UNKNOWN_COMMAND" && ignoreUnknownCommand) continue
             if (line.startsWith("ERR,")) {
                 // 桥接模式下 PC 的查询也在同一条串口上：只把与本命令相关的
