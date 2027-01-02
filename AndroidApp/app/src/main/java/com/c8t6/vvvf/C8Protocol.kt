@@ -7,22 +7,19 @@ import kotlin.math.sqrt
 /**
  * Wire protocol shared with the STM32F103C8T6 firmware.
  *
- * Two transports share one UART:
- *  - ASCII lines for commands, replies and parameter transactions;
- *  - A5 5A frames for PWM records, switching events, flux data and currents.
- *
- * Scaling constants and frame layouts mirror PC/protocol_utils.py and
- * Core/Src/uart_wave_stream.c. Values here are deliberately integer-safe:
- * the firmware stores frequencies in 0.1 Hz and ratios in 1e-6 units.
+ * 所有命令与文本应答封装在 VESC 帧内（COMM_TERMINAL_CMD 0x14 / COMM_PRINT 0x15），
+ * 波形数据流为 A5 5A 二进制帧，二者共用一条 UART。
+ * 频率以 0.1 Hz、调制比以 1e-6 定标传输，解析过程保持整数安全。
  */
 object C8Protocol {
 
     const val HELLO = "HELLO,C8T6_VVVF,READY"
-    /** 固件当前应答（VESC 命名兼容）；旧固件与文档仍为 C8T6_VVVF。 */
     const val HELLO_VESC = "HELLO,VESC_VVVF,READY"
+    const val HELLO_BOOTLOADER = "HELLO,VESC_VVVF,BOOTLOADER"
 
-    /** 两种 HELLO 前缀均视为固件就绪；bootloader 的 BOOTLOADER 应答不匹配。 */
-    fun isHello(line: String): Boolean = line == HELLO || line == HELLO_VESC
+    /** 应用就绪应答以 HELLO, 开头，排除 Bootloader 状态行。 */
+    fun isBootloaderHello(line: String): Boolean = line == HELLO_BOOTLOADER
+    fun isHello(line: String): Boolean = line.startsWith("HELLO,") && !isBootloaderHello(line)
     val BAUD_RATES = listOf(9600, 19200, 38400, 57600, 115200, 230400, 460800, 921600)
     const val DEFAULT_BAUD = 115200
 
@@ -91,6 +88,7 @@ object C8Protocol {
     private const val MAX_PENDING_BYTES = 8192
     private const val KEEP_BYTES = 4096
     private const val MAX_ASCII_BYTES = 4096
+    const val VESC_MAX_PAYLOAD = 4096
 
     data class WavePacket(
         val type: Int,
@@ -129,19 +127,53 @@ object C8Protocol {
     /** 固件只接受 VESC COMM_TERMINAL_CMD(0x14) 文本帧；桥接路径仍发文本行由 PC 封装。 */
     fun vescTerminalFrame(command: String): ByteArray {
         val body = command.toByteArray(Charsets.US_ASCII)
-        require(body.size <= 254) { "VESC 终端命令过长" }
+        require(body.size in 1 until VESC_MAX_PAYLOAD) { "VESC 终端命令长度超出范围" }
         val payload = ByteArray(body.size + 1)
         payload[0] = 0x14
         System.arraycopy(body, 0, payload, 1, body.size)
         val crc = vescCrc16(payload)
-        val frame = ByteArray(payload.size + 5)
-        frame[0] = 0x02
-        frame[1] = payload.size.toByte()
-        System.arraycopy(payload, 0, frame, 2, payload.size)
-        frame[2 + payload.size] = ((crc shr 8) and 0xFF).toByte()
-        frame[3 + payload.size] = (crc and 0xFF).toByte()
-        frame[4 + payload.size] = 0x03
+        val headerSize = if (payload.size <= 255) 2 else 3
+        val frame = ByteArray(headerSize + payload.size + 3)
+        if (headerSize == 2) {
+            frame[0] = 0x02
+            frame[1] = payload.size.toByte()
+        } else {
+            frame[0] = 0x03
+            frame[1] = (payload.size shr 8).toByte()
+            frame[2] = payload.size.toByte()
+        }
+        System.arraycopy(payload, 0, frame, headerSize, payload.size)
+        val crcOffset = headerSize + payload.size
+        frame[crcOffset] = ((crc shr 8) and 0xFF).toByte()
+        frame[crcOffset + 1] = (crc and 0xFF).toByte()
+        frame[crcOffset + 2] = 0x03
         return frame
+    }
+
+    /** 数值遥测行判别：波形字段为名字，SWAngle 模式载波字段为 bank 名。 */
+    fun isTelemetryLine(line: String): Boolean {
+        val fields = line.split(',').map { it.trim() }
+        if (fields.size !in 10..12 || fields.any { it.isEmpty() }) return false
+        if (waveformIdFromWire(fields[3]) == null) return false
+        val numeric = ArrayList<String>(fields.size + 1)
+        numeric.addAll(fields.subList(0, 3))
+        if (fields[2] != "2") numeric.add(fields[4])
+        numeric.addAll(fields.subList(5, fields.size))
+        return numeric.all { it.toDoubleOrNull()?.isFinite() == true }
+    }
+
+    /** 只读/幂等命令允许在同一应答窗口内补发一次。 */
+    fun isRetryableCommand(command: String): Boolean {
+        val text = command.trim().uppercase()
+        if (text.startsWith("CFG,GET,") || text.startsWith("MOD,FLASH,GET,") ||
+            text.startsWith("STRATEGY,START,")
+        ) return true
+        return text in setOf(
+            "HELLO", "INIT", "STATE,GET", "FREQ,GET", "DIR,GET", "MOD,GET",
+            "RATIO,GET", "GAIN,GET", "VOFA,GET", "DEADTIME,GET", "ENC,INFO",
+            "FAULT,INFO", "CURRENT,GET", "CSENSE,GET",
+            "STRATEGY,CATALOG", "STRATEGY,DYNAMIC", "CAPTURE,STATUS"
+        )
     }
 
     /** Incremental mixed ASCII/binary decoder with byte-level resynchronisation. */
@@ -183,7 +215,7 @@ object C8Protocol {
                     }
                     continue
                 }
-                if (current == 0x02 || current == 0x03) {
+                if (current == 0x02) {
                     val frameSize = parseVescFrame(bytes, pos, onLine, onWave)
                     if (frameSize == 0) {
                         // VESC 帧尚未收齐：保留剩余字节到下一次 feed。
@@ -261,21 +293,10 @@ object C8Protocol {
         private fun parseVescFrame(bytes: ByteArray, pos: Int,
                                    onLine: (String) -> Unit,
                                    onWave: (WavePacket) -> Unit): Int {
-            val first = bytes[pos].toInt() and 0xFF
-            val headerSize: Int
-            val payloadSize: Int
-            if (first == 0x02) {
-                if (pos + 2 > bytes.size) return 0
-                headerSize = 2
-                payloadSize = bytes[pos + 1].toInt() and 0xFF
-                if (payloadSize == 0) return -1
-            } else {
-                if (pos + 3 > bytes.size) return 0
-                headerSize = 3
-                payloadSize = ((bytes[pos + 1].toInt() and 0xFF) shl 8) or
-                    (bytes[pos + 2].toInt() and 0xFF)
-                if (payloadSize < 255 || payloadSize > MAX_ASCII_BYTES) return -1
-            }
+            if (pos + 2 > bytes.size) return 0
+            val headerSize = 2
+            val payloadSize = bytes[pos + 1].toInt() and 0xFF
+            if (payloadSize == 0) return -1
             val total = headerSize + payloadSize + 3
             if (pos + total > bytes.size) return 0
             val crcOffset = pos + headerSize + payloadSize
